@@ -883,7 +883,17 @@ export function createMenus(host) {
     savePanelLoading = false;
     openMenu([
       { heading: 'Enregistré dans' },
-      { label: LIKED_NAME, thumb: thumbOf({ id: LIKED_ID, name: LIKED_NAME }), checked: true, onSelect: () => actions.changeLiked(uri, false) },
+      {
+        label: LIKED_NAME,
+        thumb: thumbOf({ id: LIKED_ID, name: LIKED_NAME }),
+        checked: true,
+        keepOpen: true,
+        // Ce panneau sert à ajouter : recliquer une liste déjà cochée ne retire rien, le cœur du titre s'en charge.
+        onSelect: () => {
+          notify(`Déjà dans ${quoted(LIKED_NAME)}`);
+          return null;
+        },
+      },
       SEPARATOR,
       { heading: 'Ajouter à une playlist' },
       { label: NEW_PLAYLIST, icon: 'plus', onSelect: () => actions.createPlaylist((playlist) => actions.addToPlaylist(playlist, uri)) },

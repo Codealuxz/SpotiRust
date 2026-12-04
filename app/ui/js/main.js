@@ -7,11 +7,12 @@ import { clearLibrary, loadProfile, loadPlaylists } from './library.js';
 import { isLiked, showSaved, onLikedChange } from './actions.js';
 import { isOverlayOpen, openMenu } from './menu.js';
 import { fillPlaylists } from './sidebar-playlists.js';
-import { createEffectsButton, addSpotifyApp, listSpotifyApps, useSpotifyApp } from './fx-ui.js';
+import { createEffectsButton, addSpotifyApp, listSpotifyApps, useSpotifyApp, APP_STEPS } from './fx-ui.js';
 import { createSidePanel } from './sidepanel.js';
 import { createFlowBackground } from './flow-bg.js';
 import { applyTheme } from './theme.js';
 import { initToast } from './toast.js';
+import { initHaptics } from './haptics.js';
 import { createJamButton } from './jam-ui.js';
 import { SEEK_STEP_MS, shortcutFor } from './shortcuts.js';
 
@@ -196,9 +197,12 @@ function renderLogin() {
   const button = el('button', { class: 'button login-button', on: { click: () => (hasApp ? send('login') : addSpotifyApp()) } }, [buttonLabel, icon('play', 14)]);
   listSpotifyApps().then((data) => {
     hasApp = Boolean(data.apps?.some((entry) => entry.active));
-    if (!hasApp) buttonLabel.textContent = 'Relier mon app Spotify';
+    if (hasApp) return;
+    buttonLabel.textContent = 'Relier mon app Spotify';
+    pointsList.replaceWith(loginSetup(data.redirectUri));
   });
   const points = LOGIN_POINTS.map((text) => el('li', {}, [icon('check', 16), el('span', { text })]));
+  const pointsList = el('ul', { class: 'login-points' }, points);
   app.append(titlebar(), el('main', { class: 'login' }, [
     createFlowBackground('login-flow'),
     el('div', { class: 'login-card' }, [
@@ -206,10 +210,31 @@ function renderLogin() {
       el('h1', {}, [document.createTextNode('Spoti'), el('span', { text: 'Rust' })]),
       el('p', { text: 'Ton Spotify, dans une app légère : effets audio, paroles mot par mot, radios et miniatures à ta façon.' }),
       button,
-      el('ul', { class: 'login-points' }, points),
+      pointsList,
       loginApp(),
     ]),
   ]));
+}
+
+const COPY_RESET_MS = 1600;
+
+// Sans aucune app Spotify, rien ne peut se connecter : la page dit quoi créer, avec l'adresse de retour à coller.
+function loginSetup(redirectUri) {
+  const copy = el('button', { class: 'login-app-link', text: 'Copier', attrs: { type: 'button' } });
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(redirectUri);
+      copy.textContent = 'Copiée';
+    } catch {
+      copy.textContent = 'Sélectionne-la à la main';
+    }
+    setTimeout(() => { copy.textContent = 'Copier'; }, COPY_RESET_MS);
+  });
+  return el('div', { class: 'login-setup' }, [
+    el('h2', { class: 'login-setup-title', text: 'Il te faut une app Spotify' }),
+    el('ol', { class: 'login-steps' }, APP_STEPS.map((text) => el('li', { text }))),
+    el('div', { class: 'login-uri' }, [el('code', { text: redirectUri }), copy]),
+  ]);
 }
 
 // Sans app reliée, la page de connexion reste le seul endroit d'où en choisir une autre.
@@ -513,6 +538,7 @@ function renderShell() {
 
   sidePanel = createSidePanel({ router, toast });
   initToast();
+  initHaptics();
   const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings' }) });
   shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons])]);
   app.append(titlebar(), el('div', { class: 'history' }, [goBack, goForward]), shell);

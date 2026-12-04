@@ -7,6 +7,7 @@ mod audio;
 mod auth;
 mod config;
 mod genres;
+mod haptic;
 mod liked;
 mod lyrics;
 mod probe;
@@ -80,6 +81,7 @@ enum AppEvent {
     Radio(ProbeMessage),
     Fx(FxEvent),
     Toast(ToastEvent),
+    Haptic(haptic::Haptic),
 }
 
 #[derive(Deserialize)]
@@ -111,6 +113,7 @@ enum IpcMessage {
     ToastConfig(ToastConfig),
     ToastShow { title: String, artist: String, image: Option<String>, #[serde(default)] force: bool },
     ToastClear,
+    Haptic { kind: haptic::Haptic },
 }
 
 #[derive(Clone)]
@@ -248,6 +251,7 @@ impl Bridge {
             }
             IpcMessage::ToastConfig(config) => self.send(AppEvent::Toast(ToastEvent::Config(config))),
             IpcMessage::ToastClear => self.send(AppEvent::Toast(ToastEvent::Clear)),
+            IpcMessage::Haptic { kind } => self.send(AppEvent::Haptic(kind)),
             IpcMessage::ToastShow { title, artist, image, force } => {
                 let order = TOAST_ORDER.fetch_add(1, Ordering::SeqCst) + 1;
                 thread::spawn(move || {
@@ -449,6 +453,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // tao ne réapplique le décalage que sur un changement de titre.
             Event::UserEvent(AppEvent::Toast(event)) => {
                 toast.handle(event);
+                return;
+            }
+            Event::UserEvent(AppEvent::Fx(FxEvent::Beat(pulse))) => {
+                haptic::pulse(pulse);
+                return;
+            }
+            Event::UserEvent(AppEvent::Haptic(kind)) => {
+                haptic::play(kind);
                 return;
             }
             Event::WindowEvent {

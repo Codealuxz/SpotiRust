@@ -2,12 +2,14 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/dist/SpotiRust.app"
+# SPOTIRUST_RELEASE=1 : version à distribuer, sans Client ID intégré, rangée à part du build personnel.
+RELEASE="${SPOTIRUST_RELEASE:-}"
+APP="$ROOT/dist/${RELEASE:+release/}SpotiRust.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 
 cd "$ROOT"
 # Le Client ID Spotify à intégrer se met dans .env (hors dépôt) ; sans lui, l'app le demande au premier lancement.
-if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
+if [ -n "$RELEASE" ]; then unset SPOTIFY_CLIENT_ID; elif [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
 cargo build --release
 
 rm -rf "$APP"
@@ -37,5 +39,12 @@ PLIST
 codesign --force --sign - "$APP"
 # Le Dock garde l'icône en mémoire par chemin : sans cela, un paquet recréé reste avec l'icône générique.
 touch "$APP"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
-echo "$APP"
+[ -n "$RELEASE" ] || /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+if [ -n "$RELEASE" ]; then
+  ARCHIVE="$ROOT/dist/release/SpotiRust-$VERSION-macos-$(uname -m).zip"
+  rm -f "$ARCHIVE"
+  ditto -c -k --keepParent "$APP" "$ARCHIVE"
+  echo "$ARCHIVE"
+else
+  echo "$APP"
+fi

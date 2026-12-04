@@ -26,7 +26,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 38] = [
+const ASSETS: [Asset; 39] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -57,6 +57,7 @@ const ASSETS: [Asset; 38] = [
     Asset { path: "/js/jam.js", file: "js/jam.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/jam.js") },
     Asset { path: "/js/jam-ui.js", file: "js/jam-ui.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/jam-ui.js") },
     Asset { path: "/js/platform.js", file: "js/platform.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/platform.js") },
+    Asset { path: "/js/haptics.js", file: "js/haptics.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/haptics.js") },
     Asset { path: "/js/toast.js", file: "js/toast.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/toast.js") },
     Asset { path: "/js/stage-prefs.js", file: "js/stage-prefs.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/stage-prefs.js") },
     Asset { path: "/js/flow-bg.js", file: "js/flow-bg.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/flow-bg.js") },

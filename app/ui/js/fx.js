@@ -84,6 +84,7 @@ const tempoListeners = new Set();
 const rateListeners = new Set();
 const rateShiftListeners = new Set();
 let mixEngine = false;
+let musicHaptics = { on: false, full: true, delay: 0 };
 // Une app pas encore reconstruite ignore les demandes d'enchaînement : seule la réception d'un tempo prouve que le moteur les connaît.
 let transitionsSupported = false;
 const status = { linked: false, audio: 'idle', reason: null, rate: null };
@@ -157,7 +158,7 @@ function commit() {
 }
 
 function nativeRequest() {
-  const request = { enabled: state.engine && (usesAudioProcessing() || state.meters || mixEngine || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine };
+  const request = { enabled: state.engine && (usesAudioProcessing() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay };
   for (const key of NATIVE_KEYS) request[key] = state[key];
   request.reverb = state.reverb * REVERB_SCALE;
   return request;
@@ -427,6 +428,12 @@ export function setPlaying(value) {
 // Après un refus, le moteur n'insiste plus tant qu'il n'a pas été coupé puis redemandé.
 export function retryAudio() {
   send('fx', { ...nativeRequest(), enabled: false });
+  pushNative();
+}
+
+// Le son haptique fait battre le trackpad sur les temps forts : le moteur doit tourner pour les entendre.
+export function setMusicHaptics(next) {
+  musicHaptics = next;
   pushNative();
 }
 

@@ -33,6 +33,7 @@
 | **Paroles** | Synchronisées, avec un plein écran (pochette ou fond uni) |
 | **Jam** | Écoute à plusieurs en temps réel, par un petit serveur WebSocket |
 | **Pastille de titre** | L'annonce du titre en cours en haut à droite de l'écran, même app en arrière-plan |
+| **Retour haptique** (macOS) | Le trackpad répond aux boutons et aux curseurs, et vibre avec la musique : grosse caisse, caisse claire, charleston, graves tenus |
 | **Hors ligne partiel** | Les playlists déjà ouvertes s'affichent depuis le disque, puis se mettent à jour en glissant |
 | **Ressources** | Une page qui montre ce que l'app consomme réellement |
 
