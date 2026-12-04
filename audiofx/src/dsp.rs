@@ -1,0 +1,806 @@
+//! Chaîne d'effets stéréo en Rust pur. Toute la mémoire est réservée dans `Processor::new` :
+//! `process` et `set_settings` peuvent être appelés depuis un rappel audio temps réel.
+
+use std::array;
+use std::f32::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
+
+use crate::params::{MAX_BANDS, Settings};
+
+pub const CEILING: f32 = 1.0;
+
+const BLOCK_FRAMES: usize = 16;
+const SMOOTHING_SECONDS: f32 = 0.05;
+const DELAY_SMOOTHING_SECONDS: f32 = 0.15;
+const SETTLED_RATIO: f32 = 1e-5;
+const INPUT_LIMIT: f32 = 8.0;
+
+const MIN_FILTER_HZ: f32 = 10.0;
+const MAX_FILTER_RATE_RATIO: f32 = 0.45;
+const BASS_FREQUENCY_HZ: f32 = 110.0;
+const LOWPASS_OPEN_HZ: f32 = 20_000.0;
+const LOWPASS_CLOSED_HZ: f32 = 350.0;
+
+const DRY_LOSS_WITH_REVERB: f32 = 0.35;
+const ECHO_FEEDBACK: f32 = 0.55;
+const MAX_ECHO_SECONDS: f32 = 1.0;
+
+const COMB_TUNINGS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+const ALLPASS_TUNINGS: [usize; 4] = [556, 441, 341, 225];
+const TUNING_SAMPLE_RATE: f32 = 44_100.0;
+const STEREO_SPREAD: usize = 23;
+const COMB_DAMPING: f32 = 0.25;
+const ALLPASS_FEEDBACK: f32 = 0.5;
+
+const LIMITER_LOOKAHEAD_SECONDS: f32 = 0.002;
+const LIMITER_RELEASE_SECONDS: f32 = 0.25;
+
+const UNPANNED: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
+
+#[derive(Clone, Copy)]
+struct Smoothed {
+    value: f32,
+    target: f32,
+    rate: f32,
+}
+
+impl Smoothed {
+    fn new(value: f32, seconds: f32, steps_per_second: f32) -> Self {
+        Self { value, target: value, rate: 1.0 - (-1.0 / (seconds * steps_per_second)).exp() }
+    }
+
+    fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.value == self.target {
+            return false;
+        }
+        let gap = self.target - self.value;
+        if gap.abs() <= SETTLED_RATIO * self.target.abs().max(1.0) {
+            self.value = self.target;
+        } else {
+            self.value += gap * self.rate;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    LowShelf,
+    HighShelf,
+    Peaking { quality: f64 },
+    LowPass,
+}
+
+/// Filtre du second ordre (formules RBJ), forme directe II transposée, état par canal.
+#[derive(Clone, Copy)]
+struct Biquad {
+    feedforward: [f64; 3],
+    feedback: [f64; 2],
+    state: [[f64; 2]; 2],
+    active: bool,
+}
+
+impl Biquad {
+    const BYPASSED: Self = Self { feedforward: [1.0, 0.0, 0.0], feedback: [0.0; 2], state: [[0.0; 2]; 2], active: false };
+
+    fn tune(&mut self, shape: Shape, sample_rate: f32, frequency: f32, gain_db: f32) {
+        let frequency = frequency.clamp(MIN_FILTER_HZ, sample_rate * MAX_FILTER_RATE_RATIO);
+        let (sin, cos) = (TAU * f64::from(frequency) / f64::from(sample_rate)).sin_cos();
+        let amplitude = 10f64.powf(f64::from(gain_db) / 40.0);
+        let shelf_slope = 2.0 * amplitude.sqrt() * (sin / 2.0 * SQRT_2);
+        let (above, below) = (amplitude + 1.0, amplitude - 1.0);
+
+        let (feedforward, feedback) = match shape {
+            Shape::LowShelf => (
+                [
+                    amplitude * (above - below * cos + shelf_slope),
+                    2.0 * amplitude * (below - above * cos),
+                    amplitude * (above - below * cos - shelf_slope),
+                ],
+                [above + below * cos + shelf_slope, -2.0 * (below + above * cos), above + below * cos - shelf_slope],
+            ),
+            Shape::HighShelf => (
+                [
+                    amplitude * (above + below * cos + shelf_slope),
+                    -2.0 * amplitude * (below + above * cos),
+                    amplitude * (above + below * cos - shelf_slope),
+                ],
+                [above - below * cos + shelf_slope, 2.0 * (below - above * cos), above - below * cos - shelf_slope],
+            ),
+            Shape::Peaking { quality } => {
+                let alpha = sin / (2.0 * quality);
+                (
+                    [1.0 + alpha * amplitude, -2.0 * cos, 1.0 - alpha * amplitude],
+                    [1.0 + alpha / amplitude, -2.0 * cos, 1.0 - alpha / amplitude],
+                )
+            }
+            Shape::LowPass => {
+                let alpha = sin / (2.0 * FRAC_1_SQRT_2);
+                ([(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha])
+            }
+        };
+        self.feedforward = feedforward.map(|coefficient| coefficient / feedback[0]);
+        self.feedback = [feedback[1] / feedback[0], feedback[2] / feedback[0]];
+        self.active = true;
+    }
+
+    fn bypass(&mut self) {
+        self.state = [[0.0; 2]; 2];
+        self.active = false;
+    }
+
+    fn process(&mut self, frame: [f64; 2]) -> [f64; 2] {
+        if !self.active {
+            return frame;
+        }
+        array::from_fn(|channel| {
+            let input = frame[channel];
+            let state = &mut self.state[channel];
+            let output = self.feedforward[0] * input + state[0];
+            state[0] = self.feedforward[1] * input - self.feedback[0] * output + state[1];
+            state[1] = self.feedforward[2] * input - self.feedback[1] * output;
+            output
+        })
+    }
+}
+
+fn band_shape(index: usize, count: usize) -> Shape {
+    let quality = match count {
+        0..=4 => 0.7,
+        5..=8 => 1.1,
+        _ => 1.6,
+    };
+    if index == 0 {
+        Shape::LowShelf
+    } else if index + 1 == count {
+        Shape::HighShelf
+    } else {
+        Shape::Peaking { quality }
+    }
+}
+
+/// Balayage gauche/droite à puissance constante (même loi que le `StereoPannerNode` du Web Audio) :
+/// le canal qui s'efface est reporté sur l'autre au lieu d'être perdu.
+struct Panner {
+    phase: f64,
+    gains: [f32; 4],
+    targets: [f32; 4],
+    steps: [f32; 4],
+}
+
+impl Panner {
+    fn new() -> Self {
+        Self { phase: 0.0, gains: UNPANNED, targets: UNPANNED, steps: [0.0; 4] }
+    }
+
+    fn retarget(&mut self, depth: f32, period_seconds: f32, block_seconds: f32) {
+        self.gains = self.targets;
+        self.phase = (self.phase + TAU * f64::from(block_seconds / period_seconds)) % TAU;
+        let position = depth * self.phase.sin() as f32;
+        self.targets = if position == 0.0 {
+            UNPANNED
+        } else if position < 0.0 {
+            let (sin, cos) = ((position + 1.0) * FRAC_PI_2).sin_cos();
+            [1.0, cos, sin, 0.0]
+        } else {
+            let (sin, cos) = (position * FRAC_PI_2).sin_cos();
+            [cos, 0.0, 1.0, sin]
+        };
+        self.steps = array::from_fn(|index| (self.targets[index] - self.gains[index]) / BLOCK_FRAMES as f32);
+    }
+
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let [left_to_left, right_to_left, right_to_right, left_to_right] = self.gains;
+        for (gain, step) in self.gains.iter_mut().zip(self.steps) {
+            *gain += step;
+        }
+        (left * left_to_left + right * right_to_left, right * right_to_right + left * left_to_right)
+    }
+}
+
+struct Echo {
+    lines: [Box<[f32]>; 2],
+    write: usize,
+}
+
+impl Echo {
+    fn new(sample_rate: f32) -> Self {
+        let length = (MAX_ECHO_SECONDS * sample_rate).ceil() as usize + 2;
+        Self { lines: array::from_fn(|_| vec![0.0; length].into_boxed_slice()), write: 0 }
+    }
+
+    fn process(&mut self, input: [f32; 2], delay_frames: f32) -> [f32; 2] {
+        let length = self.lines[0].len();
+        let delay_frames = delay_frames.clamp(1.0, (length - 2) as f32);
+        let whole = delay_frames as usize;
+        let fraction = delay_frames - whole as f32;
+        // `whole` est borné à `length - 2` : une soustraction suffit, sans division par échantillon.
+        let mut newer = self.write + length - whole;
+        if newer >= length {
+            newer -= length;
+        }
+        let older = if newer == 0 { length - 1 } else { newer - 1 };
+
+        let wet = array::from_fn(|channel| {
+            let line = &mut self.lines[channel];
+            let delayed = line[newer] + (line[older] - line[newer]) * fraction;
+            line[self.write] = input[channel] + delayed * ECHO_FEEDBACK;
+            delayed
+        });
+        self.write += 1;
+        if self.write == length {
+            self.write = 0;
+        }
+        wet
+    }
+
+    fn clear(&mut self) {
+        self.lines.iter_mut().for_each(|line| line.fill(0.0));
+    }
+}
+
+struct DelayLine {
+    samples: Box<[f32]>,
+    position: usize,
+}
+
+impl DelayLine {
+    fn new(length: usize) -> Self {
+        Self { samples: vec![0.0; length.max(1)].into_boxed_slice(), position: 0 }
+    }
+
+    fn exchange(&mut self, write: impl FnOnce(f32) -> f32) -> f32 {
+        let delayed = self.samples[self.position];
+        self.samples[self.position] = write(delayed);
+        self.position += 1;
+        if self.position == self.samples.len() {
+            self.position = 0;
+        }
+        delayed
+    }
+}
+
+struct Comb {
+    line: DelayLine,
+    feedback: f32,
+    damped: f32,
+}
+
+struct ReverbChannel {
+    combs: [Comb; COMB_TUNINGS.len()],
+    allpasses: [DelayLine; ALLPASS_TUNINGS.len()],
+}
+
+impl ReverbChannel {
+    fn new(sample_rate: f32, spread: usize) -> Self {
+        let scaled = |tuning: usize| ((tuning + spread) as f32 * sample_rate / TUNING_SAMPLE_RATE).round() as usize;
+        Self {
+            combs: COMB_TUNINGS.map(|tuning| Comb { line: DelayLine::new(scaled(tuning)), feedback: 0.0, damped: 0.0 }),
+            allpasses: ALLPASS_TUNINGS.map(|tuning| DelayLine::new(scaled(tuning))),
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let mut output = 0.0;
+        for comb in &mut self.combs {
+            let Comb { line, feedback, damped } = comb;
+            output += line.exchange(|delayed| {
+                *damped = delayed * (1.0 - COMB_DAMPING) + *damped * COMB_DAMPING;
+                input + *damped * *feedback
+            });
+        }
+        for allpass in &mut self.allpasses {
+            let entering = output;
+            output = allpass.exchange(|delayed| entering + delayed * ALLPASS_FEEDBACK) - entering;
+        }
+        output
+    }
+}
+
+/// Réverbération de type Freeverb : peignes amortis en parallèle puis passe-tout en série,
+/// lignes décalées entre gauche et droite pour décorréler les deux canaux.
+struct Reverb {
+    channels: [ReverbChannel; 2],
+    sample_rate: f32,
+    input_gain: f32,
+}
+
+impl Reverb {
+    fn new(sample_rate: f32, decay_seconds: f32) -> Self {
+        let mut reverb = Self {
+            channels: [ReverbChannel::new(sample_rate, 0), ReverbChannel::new(sample_rate, STEREO_SPREAD)],
+            sample_rate,
+            input_gain: 0.0,
+        };
+        reverb.set_decay(decay_seconds);
+        reverb
+    }
+
+    /// Règle chaque peigne pour que sa queue perde 60 dB en `seconds`, et compense le niveau :
+    /// plus la queue est longue, plus les peignes accumulent d'énergie.
+    fn set_decay(&mut self, seconds: f32) {
+        let mut energy = 0.0;
+        for comb in self.channels.iter_mut().flat_map(|channel| &mut channel.combs) {
+            let loop_seconds = comb.line.samples.len() as f32 / self.sample_rate;
+            comb.feedback = 10f32.powf(-3.0 * loop_seconds / seconds);
+            energy += 1.0 / (1.0 - comb.feedback * comb.feedback);
+        }
+        self.input_gain = (self.channels.len() as f32 / energy).sqrt();
+    }
+
+    fn process(&mut self, input: [f32; 2]) -> [f32; 2] {
+        let mono = (input[0] + input[1]) * 0.5 * self.input_gain;
+        array::from_fn(|channel| self.channels[channel].process(mono))
+    }
+
+    fn clear(&mut self) {
+        for channel in &mut self.channels {
+            for comb in &mut channel.combs {
+                comb.line.samples.fill(0.0);
+                comb.damped = 0.0;
+            }
+            channel.allpasses.iter_mut().for_each(|allpass| allpass.samples.fill(0.0));
+        }
+    }
+}
+
+/// Limiteur à anticipation : le gain nécessaire est tenu pendant la fenêtre puis moyenné sur elle,
+/// de sorte qu'il est déjà atteint quand la crête sort de la ligne à retard.
+struct Limiter {
+    delayed: Box<[[f32; 2]]>,
+    window: Box<[f32]>,
+    window_sum: f64,
+    position: usize,
+    held: f32,
+    hold_frames: usize,
+    release_rate: f32,
+}
+
+impl Limiter {
+    fn new(sample_rate: f32) -> Self {
+        let lookahead = ((LIMITER_LOOKAHEAD_SECONDS * sample_rate).round() as usize).max(1);
+        Self {
+            delayed: vec![[0.0; 2]; lookahead].into_boxed_slice(),
+            window: vec![1.0; lookahead].into_boxed_slice(),
+            window_sum: lookahead as f64,
+            position: 0,
+            held: 1.0,
+            hold_frames: 0,
+            release_rate: 1.0 - (-1.0 / (LIMITER_RELEASE_SECONDS * sample_rate)).exp(),
+        }
+    }
+
+    fn lookahead(&self) -> usize {
+        self.delayed.len()
+    }
+
+    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let peak = frame[0].abs().max(frame[1].abs());
+        let required = if peak > CEILING { CEILING / peak } else { 1.0 };
+        if required <= self.held {
+            self.held = required;
+            self.hold_frames = self.lookahead();
+        } else if self.hold_frames > 0 {
+            self.hold_frames -= 1;
+        } else {
+            self.held = (self.held + (1.0 - self.held) * self.release_rate).min(required);
+        }
+
+        self.window_sum += f64::from(self.held) - f64::from(self.window[self.position]);
+        self.window[self.position] = self.held;
+        let gain = (self.window_sum / self.window.len() as f64) as f32;
+        let leaving = std::mem::replace(&mut self.delayed[self.position], frame);
+        self.position += 1;
+        if self.position == self.delayed.len() {
+            self.position = 0;
+        }
+
+        // Garde-fou : une crête plus basse arrivée pendant le relâchement peut dépasser de peu.
+        leaving.map(|sample| (sample * gain).clamp(-CEILING, CEILING))
+    }
+
+    fn clear(&mut self) {
+        self.delayed.fill([0.0; 2]);
+        self.window.fill(1.0);
+        self.window_sum = self.window.len() as f64;
+        self.held = 1.0;
+        self.hold_frames = 0;
+    }
+}
+
+pub struct Processor {
+    sample_rate: f32,
+    target: Settings,
+    block_position: usize,
+    layout_count: usize,
+    band_gain_db: [Smoothed; MAX_BANDS],
+    band_frequency: [Smoothed; MAX_BANDS],
+    bands: [Biquad; MAX_BANDS],
+    bass_db: Smoothed,
+    bass: Biquad,
+    lowpass_amount: Smoothed,
+    lowpass: Biquad,
+    pan_depth: Smoothed,
+    panner: Panner,
+    reverb_size: Smoothed,
+    reverb_mix: Smoothed,
+    reverb: Reverb,
+    echo_mix: Smoothed,
+    echo_delay_frames: Smoothed,
+    echo: Echo,
+    limiter: Limiter,
+    // Un effet dosé à zéro n'est pas calculé ; ses lignes à retard sont vidées une fois en s'arrêtant.
+    reverb_live: bool,
+    echo_live: bool,
+}
+
+impl Processor {
+    pub fn new(sample_rate: f32) -> Self {
+        let neutral = Settings::from(&crate::params::Params::default());
+        let block_rate = sample_rate / BLOCK_FRAMES as f32;
+        let per_block = |value| Smoothed::new(value, SMOOTHING_SECONDS, block_rate);
+        let per_frame = |value| Smoothed::new(value, SMOOTHING_SECONDS, sample_rate);
+        Self {
+            sample_rate,
+            target: neutral,
+            block_position: 0,
+            layout_count: 0,
+            band_gain_db: [per_block(0.0); MAX_BANDS],
+            band_frequency: array::from_fn(|index| per_block(neutral.bands[index].frequency)),
+            bands: [Biquad::BYPASSED; MAX_BANDS],
+            bass_db: per_block(0.0),
+            bass: Biquad::BYPASSED,
+            lowpass_amount: per_block(0.0),
+            lowpass: Biquad::BYPASSED,
+            pan_depth: per_block(0.0),
+            panner: Panner::new(),
+            reverb_size: per_block(neutral.reverb_size),
+            reverb_mix: per_frame(0.0),
+            reverb: Reverb::new(sample_rate, neutral.reverb_size),
+            echo_mix: per_frame(0.0),
+            echo_delay_frames: Smoothed::new(neutral.echo_time * sample_rate, DELAY_SMOOTHING_SECONDS, sample_rate),
+            echo: Echo::new(sample_rate),
+            limiter: Limiter::new(sample_rate),
+            reverb_live: false,
+            echo_live: false,
+        }
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        self.limiter.lookahead()
+    }
+
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.target = settings;
+        self.bass_db.target = settings.bass_db;
+        self.lowpass_amount.target = settings.lowpass;
+        self.pan_depth.target = settings.pan8d;
+        self.reverb_size.target = settings.reverb_size;
+        self.reverb_mix.target = settings.reverb;
+        self.echo_mix.target = settings.echo;
+        self.echo_delay_frames.target = settings.echo_time * self.sample_rate;
+    }
+
+    pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        if self.block_position == 0 {
+            self.update_block();
+        }
+        self.block_position = (self.block_position + 1) % BLOCK_FRAMES;
+
+        let mut frame = [left, right].map(|sample| {
+            if sample.is_finite() { f64::from(sample.clamp(-INPUT_LIMIT, INPUT_LIMIT)) } else { 0.0 }
+        });
+        for band in &mut self.bands[..self.layout_count] {
+            frame = band.process(frame);
+        }
+        frame = self.lowpass.process(self.bass.process(frame));
+        let (left, right) = self.panner.process(frame[0] as f32, frame[1] as f32);
+
+        self.reverb_mix.advance();
+        self.echo_mix.advance();
+        self.echo_delay_frames.advance();
+        let echo = if self.echo_mix.value == 0.0 && self.echo_mix.target == 0.0 {
+            if self.echo_live {
+                self.echo_live = false;
+                self.echo.clear();
+            }
+            [0.0; 2]
+        } else {
+            self.echo_live = true;
+            self.echo.process([left, right], self.echo_delay_frames.value)
+        };
+        let reverb = if self.reverb_mix.value == 0.0 && self.reverb_mix.target == 0.0 {
+            if self.reverb_live {
+                self.reverb_live = false;
+                self.reverb.clear();
+            }
+            [0.0; 2]
+        } else {
+            self.reverb_live = true;
+            self.reverb.process([left, right])
+        };
+        let dry_gain = 1.0 - DRY_LOSS_WITH_REVERB * self.reverb_mix.value;
+        let mixed = array::from_fn(|channel| {
+            [left, right][channel] * dry_gain + reverb[channel] * self.reverb_mix.value + echo[channel] * self.echo_mix.value
+        });
+
+        let [left, right] = self.limiter.process(mixed);
+        if left.is_finite() && right.is_finite() {
+            (left, right)
+        } else {
+            self.clear();
+            (0.0, 0.0)
+        }
+    }
+
+    fn update_block(&mut self) {
+        self.update_equalizer();
+        if self.bass_db.advance() {
+            if self.bass_db.value == 0.0 {
+                self.bass.bypass();
+            } else {
+                self.bass.tune(Shape::LowShelf, self.sample_rate, BASS_FREQUENCY_HZ, self.bass_db.value);
+            }
+        }
+        if self.lowpass_amount.advance() {
+            if self.lowpass_amount.value == 0.0 {
+                self.lowpass.bypass();
+            } else {
+                let cutoff = LOWPASS_OPEN_HZ * (LOWPASS_CLOSED_HZ / LOWPASS_OPEN_HZ).powf(self.lowpass_amount.value);
+                self.lowpass.tune(Shape::LowPass, self.sample_rate, cutoff, 0.0);
+            }
+        }
+        if self.reverb_size.advance() {
+            self.reverb.set_decay(self.reverb_size.value);
+        }
+        self.pan_depth.advance();
+        self.panner.retarget(self.pan_depth.value, self.target.pan8d_period, BLOCK_FRAMES as f32 / self.sample_rate);
+    }
+
+    /// Le nombre de bandes fixe la forme de chaque filtre (étagère ou cloche) : pour en changer
+    /// sans clic, tous les gains reviennent d'abord à 0 dB, où la forme n'a plus d'effet.
+    fn update_equalizer(&mut self) {
+        let wanted_count = self.target.band_count;
+        if self.layout_count != wanted_count && self.band_gain_db.iter().all(|gain| gain.value == 0.0) {
+            self.layout_count = wanted_count;
+        }
+        let layout_changing = self.layout_count != wanted_count;
+
+        for index in 0..MAX_BANDS {
+            let wanted = self.target.bands[index];
+            let gain = &mut self.band_gain_db[index];
+            let frequency = &mut self.band_frequency[index];
+            gain.target = if layout_changing || index >= wanted_count { 0.0 } else { wanted.gain_db };
+            if gain.value == 0.0 {
+                frequency.snap(wanted.frequency);
+            } else {
+                frequency.target = wanted.frequency;
+            }
+            if gain.advance() | frequency.advance() {
+                if gain.value == 0.0 {
+                    self.bands[index].bypass();
+                } else {
+                    let shape = band_shape(index, self.layout_count);
+                    self.bands[index].tune(shape, self.sample_rate, frequency.value, gain.value);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bands.iter_mut().chain([&mut self.bass, &mut self.lowpass]).for_each(|filter| filter.state = [[0.0; 2]; 2]);
+        self.echo.clear();
+        self.reverb.clear();
+        self.limiter.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{Band, Params};
+
+    const SAMPLE_RATE: f32 = 48_000.0;
+
+    fn processor(params: &Params) -> Processor {
+        let mut processor = Processor::new(SAMPLE_RATE);
+        processor.set_settings(Settings::from(params));
+        processor
+    }
+
+    fn sine(frequency: f32, amplitude: f32, frame: usize) -> f32 {
+        amplitude * (std::f32::consts::TAU * frequency * frame as f32 / SAMPLE_RATE).sin()
+    }
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / (1 << 23) as f32 - 1.0
+    }
+
+    fn gain_db(processor: &mut Processor, frequency: f32) -> f32 {
+        let amplitude = 0.02;
+        let total = SAMPLE_RATE as usize * 2;
+        let (mut input_energy, mut output_energy) = (0.0f64, 0.0f64);
+        for frame in 0..total {
+            let input = sine(frequency, amplitude, frame);
+            let (left, _) = processor.process(input, input);
+            if frame >= total / 2 {
+                input_energy += f64::from(input * input);
+                output_energy += f64::from(left * left);
+            }
+        }
+        (10.0 * (output_energy / input_energy).log10()) as f32
+    }
+
+    #[test]
+    fn low_shelf_boosts_bass_and_leaves_treble() {
+        let params = Params { bass_db: 12.0, ..Params::default() };
+
+        let at_50_hz = gain_db(&mut processor(&params), 50.0);
+        let at_5_khz = gain_db(&mut processor(&params), 5_000.0);
+
+        assert!((10.0..=12.2).contains(&at_50_hz), "gain à 50 Hz : {at_50_hz} dB");
+        assert!(at_5_khz.abs() < 0.2, "gain à 5 kHz : {at_5_khz} dB");
+    }
+
+    #[test]
+    fn equalizer_bands_shape_the_spectrum() {
+        let bands = vec![
+            Band { frequency: 80.0, gain_db: -9.0 },
+            Band { frequency: 1_000.0, gain_db: 6.0 },
+            Band { frequency: 10_000.0, gain_db: 9.0 },
+        ];
+        let params = Params { bands, ..Params::default() };
+
+        let at_30_hz = gain_db(&mut processor(&params), 30.0);
+        let at_1_khz = gain_db(&mut processor(&params), 1_000.0);
+        let at_18_khz = gain_db(&mut processor(&params), 18_000.0);
+
+        assert!((-9.5..=-7.0).contains(&at_30_hz), "gain à 30 Hz : {at_30_hz} dB");
+        assert!((5.0..=7.0).contains(&at_1_khz), "gain à 1 kHz : {at_1_khz} dB");
+        assert!((7.0..=9.5).contains(&at_18_khz), "gain à 18 kHz : {at_18_khz} dB");
+    }
+
+    #[test]
+    fn lowpass_closes_the_treble() {
+        let params = Params { lowpass: 1.0, ..Params::default() };
+
+        let at_100_hz = gain_db(&mut processor(&params), 100.0);
+        let at_5_khz = gain_db(&mut processor(&params), 5_000.0);
+
+        assert!(at_100_hz.abs() < 0.5, "gain à 100 Hz : {at_100_hz} dB");
+        assert!(at_5_khz < -40.0, "gain à 5 kHz : {at_5_khz} dB");
+    }
+
+    #[test]
+    fn neutral_settings_only_delay_the_signal() {
+        let mut processor = processor(&Params::default());
+        let latency = processor.latency_frames();
+        let mut seed = 7;
+        let input: Vec<(f32, f32)> = (0..20_000).map(|_| (noise(&mut seed), noise(&mut seed))).collect();
+
+        let output: Vec<(f32, f32)> = input.iter().map(|&(left, right)| processor.process(left, right)).collect();
+
+        assert_eq!(&output[latency..], &input[..input.len() - latency]);
+    }
+
+    #[test]
+    fn extreme_settings_never_produce_nan_or_overshoot() {
+        let bands = (0..MAX_BANDS).map(|index| Band { frequency: 30.0 * 1.8f32.powi(index as i32), gain_db: 12.0 }).collect();
+        let params = Params {
+            bass_db: 15.0,
+            reverb: 1.0,
+            reverb_size: 6.0,
+            echo: 1.0,
+            echo_time: 0.08,
+            pan8d: 1.0,
+            pan8d_period: 3.0,
+            lowpass: 0.3,
+            bands,
+        };
+        let mut processor = processor(&params);
+        let mut seed = 99;
+
+        for frame in 0..SAMPLE_RATE as usize * 4 {
+            let hostile = match frame % 5_000 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -1e30,
+                _ => 4.0 * noise(&mut seed),
+            };
+            let (left, right) = processor.process(hostile, 4.0 * noise(&mut seed));
+            assert!(left.is_finite() && right.is_finite(), "échantillon non fini à la trame {frame}");
+            assert!(left.abs() <= CEILING && right.abs() <= CEILING, "crête dépassée à la trame {frame}");
+        }
+    }
+
+    #[test]
+    fn limiter_holds_the_peak_without_crushing_the_level() {
+        let mut processor = processor(&Params { bass_db: 15.0, ..Params::default() });
+        let total = SAMPLE_RATE as usize * 2;
+        let mut late_peak = 0.0f32;
+        let (mut flat_run, mut longest_flat_run) = (0, 0);
+
+        for frame in 0..total {
+            let input = sine(60.0, 1.0, frame);
+            let (left, right) = processor.process(input, input);
+            assert!(left.abs() <= CEILING && right.abs() <= CEILING, "crête dépassée à la trame {frame}");
+            if frame >= total / 2 {
+                late_peak = late_peak.max(left.abs());
+                flat_run = if left.abs() >= CEILING { flat_run + 1 } else { 0 };
+                longest_flat_run = longest_flat_run.max(flat_run);
+            }
+        }
+
+        assert!(late_peak > 0.9, "niveau écrasé : crête {late_peak}");
+        assert!(longest_flat_run <= 2, "sommets aplatis sur {longest_flat_run} trames : le gain doit baisser avant la crête");
+    }
+
+    #[test]
+    fn parameter_changes_do_not_click() {
+        const PUSH_FRAME: usize = 24_000;
+        const RELEASE_FRAME: usize = 60_000;
+        const TRANSITION_FRAMES: usize = 9_600;
+        let mut processor = processor(&Params::default());
+        let pushed = Params {
+            bass_db: 15.0,
+            reverb: 0.8,
+            echo: 0.6,
+            lowpass: 0.7,
+            bands: vec![Band { frequency: 200.0, gain_db: 12.0 }, Band { frequency: 3_000.0, gain_db: -12.0 }],
+            ..Params::default()
+        };
+        let mut previous = 0.0f32;
+        let (mut settled_step, mut transition_step) = (0.0f32, 0.0f32);
+
+        for frame in 0..SAMPLE_RATE as usize * 2 {
+            match frame {
+                PUSH_FRAME => processor.set_settings(Settings::from(&pushed)),
+                RELEASE_FRAME => processor.set_settings(Settings::from(&Params::default())),
+                _ => {}
+            }
+            let input = sine(100.0, 0.01, frame);
+            let (left, _) = processor.process(input, input);
+            let step = (left - previous).abs();
+            previous = left;
+            let since_change = frame.checked_sub(RELEASE_FRAME).or(frame.checked_sub(PUSH_FRAME));
+            match since_change {
+                Some(frames) if frames < TRANSITION_FRAMES => transition_step = transition_step.max(step),
+                Some(_) if frame < RELEASE_FRAME => settled_step = settled_step.max(step),
+                _ => {}
+            }
+        }
+
+        assert!(
+            transition_step <= settled_step * 1.25,
+            "saut de {transition_step} pendant une transition, pente naturelle {settled_step}"
+        );
+    }
+
+    #[test]
+    fn full_pan_depth_sweeps_between_both_sides() {
+        let mut processor = processor(&Params { pan8d: 1.0, pan8d_period: 3.0, ..Params::default() });
+        let window = SAMPLE_RATE as usize / 10;
+        let (mut most_left, mut most_right) = (0.0f32, 0.0f32);
+
+        for start in (0..SAMPLE_RATE as usize * 3).step_by(window) {
+            let (mut left_energy, mut right_energy) = (0.0f32, 0.0f32);
+            for frame in start..start + window {
+                let input = sine(440.0, 0.1, frame);
+                let (left, right) = processor.process(input, input);
+                left_energy += left * left;
+                right_energy += right * right;
+            }
+            let balance = (right_energy - left_energy) / (right_energy + left_energy);
+            most_left = most_left.min(balance);
+            most_right = most_right.max(balance);
+        }
+
+        assert!(most_left < -0.95 && most_right > 0.95, "balayage de {most_left} à {most_right}");
+    }
+}

@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APP="$ROOT/dist/SpotiRust.app"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+
+cd "$ROOT"
+# Le Client ID Spotify à intégrer se met dans .env (hors dépôt) ; sans lui, l'app le demande au premier lancement.
+if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
+cargo build --release
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$ROOT/assets/SpotiRust.icns" "$APP/Contents/Resources/SpotiRust.icns"
+cp "$ROOT/target/release/spotirust" "$APP/Contents/MacOS/spotirust"
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>SpotiRust</string>
+  <key>CFBundleDisplayName</key><string>SpotiRust</string>
+  <key>CFBundleIdentifier</key><string>fr.codealuxz.spotirust</string>
+  <key>CFBundleExecutable</key><string>spotirust</string>
+  <key>CFBundleIconFile</key><string>SpotiRust</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAudioCaptureUsageDescription</key><string>SpotiRust capte le son de son lecteur pour lui appliquer vos effets (égaliseur, graves, réverbération) et le rejouer aussitôt. Rien n'est enregistré.</string>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$APP"
+# Le Dock garde l'icône en mémoire par chemin : sans cela, un paquet recréé reste avec l'icône générique.
+touch "$APP"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+echo "$APP"

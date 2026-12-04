@@ -1,0 +1,1076 @@
+import { get, put } from './api.js';
+import { log, send } from './bridge.js';
+import { el, cover, fuse, pickImage, formatDuration, artistNames } from './dom.js';
+import { icon } from './icons.js';
+import * as player from './player.js';
+import { onQueueChange, isLiked, showSaved, onLikedChange } from './actions.js';
+import { createLyricsPane, lyricsAvailable } from './lyrics.js';
+import { isOverlayOpen } from './menu.js';
+import { watchPulse } from './fx.js';
+import { readStagePrefs, textScaleOf, BACKDROP_COVER } from './stage-prefs.js';
+
+const STORAGE_KEY = 'spotirust.sidepanel';
+const TABS = ['now', 'queue', 'lyrics', 'devices'];
+const HANDLE_LABEL = 'Afficher le panneau';
+const DEFAULT_TAB = 'now';
+const TAB_LABELS = { now: 'En cours', queue: 'À suivre', lyrics: 'Paroles', devices: 'Appareils' };
+
+const PATH_PLAYER = '/v1/me/player';
+const PATH_QUEUE = '/v1/me/player/queue';
+const PATH_DEVICES = '/v1/me/player/devices';
+const OFFSET_REFUSED = [400, 404];
+
+const QUEUE_MIN_INTERVAL_MS = 2000;
+const QUEUE_SETTLE_MS = 600;
+const QUEUE_SLIDE_MS = 360;
+const QUEUE_SLIDE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const DEVICES_POLL_MS = 15000;
+const REMOTE_POLL_MS = 15000;
+const LYRICS_TICK_MS = 250;
+const REMOTE_CHECK_DELAY_MS = 600;
+const TRANSFER_SETTLE_MS = 900;
+const STAGE_LEAVE_MS = 260;
+const TITLE_SWAP_MS = 220;
+const PEEK_FOCUS_RATIO = 0.5;
+const STAGE_FOCUS_RATIO = 0.42;
+
+const COVER_NOW = 288;
+const COVER_STAGE = 480;
+const BACKDROP_SIZE = 300;
+const COVER_ROW = 36;
+const ICON_CONTROL = 17;
+const ICON_SMALL = 15;
+const ICON_DEVICE = 19;
+const ICON_EMPTY = 40;
+const ICON_PLACEHOLDER = 64;
+const SKELETON_ROWS = 4;
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+const EXPAND_PATHS = ['M4 9V4h5', 'M15 4h5v5', 'M20 15v5h-5', 'M9 20H4v-5'];
+
+const PANEL_LABEL = 'Lecture en cours, file d’attente, paroles et appareils';
+const CLOSE_LABEL = 'Fermer le panneau';
+const BACK_LABEL = 'Revenir à la lecture en cours';
+const HOME_TAB = 'now';
+const QUEUE_BUTTON_LABEL = 'File d’attente';
+const LYRICS_BUTTON_LABEL = 'Paroles';
+const DEVICES_BUTTON_LABEL = 'Appareils';
+const DEVICES_REMOTE_LABEL = 'Appareils (lecture sur un autre appareil)';
+const IDLE_TITLE = 'Rien en lecture';
+const IDLE_TEXT = 'Lance un titre : sa pochette, ses artistes et son album s’affichent ici.';
+const CONTEXT_LABEL = 'Lecture depuis';
+const REMOTE_LABEL = 'Écoute sur';
+const RESUME_LABEL = 'Reprendre ici';
+const UNKNOWN_DEVICE = 'un autre appareil';
+const QUEUE_CURRENT_LABEL = 'En lecture';
+const QUEUE_NEXT_LABEL = 'À suivre';
+const QUEUE_EMPTY_TITLE = 'File vide';
+const QUEUE_EMPTY_TEXT = 'Lance un album ou une playlist : les prochains titres apparaîtront ici.';
+const QUEUE_NOTHING_NEXT = 'Rien après ce titre.';
+const QUEUE_ERROR = 'File d’attente indisponible pour le moment.';
+const DEVICES_SEARCHING = 'Recherche';
+const DEVICES_ERROR = 'Liste des appareils indisponible pour le moment.';
+const DEVICES_EMPTY_TITLE = 'Aucun appareil';
+const DEVICES_EMPTY_TEXT = 'Ouvre Spotify sur l’appareil voulu (téléphone, enceinte, téléviseur) : il apparaîtra ici.';
+const REFRESH_LABEL = 'Actualiser';
+const THIS_COMPUTER = 'Cet ordinateur';
+const STATUS_CONNECTING = 'Connexion…';
+const STATUS_RESTRICTED = 'Non pilotable depuis cette app';
+const STATUS_ACTIVE = 'Lecture sur cet appareil';
+const TRANSFER_ERROR = 'Impossible de basculer la lecture sur cet appareil.';
+const PEEK_LABEL = 'Paroles';
+const EXPAND_LABEL = 'Paroles en plein écran';
+const SOLO_LABEL = 'Plein écran';
+// Pulsation du fond : poids des graves, médiums et aigus, montée franche puis retombée douce.
+const PULSE_WEIGHTS = [4, 3, 2.2];
+const PULSE_DECAY = 0.82;
+// Part de l'assombrissement que la pulsation peut lever quand l'intensité est au maximum.
+const PULSE_DEPTH_MAX = 0.84;
+const STAGE_LABEL = 'Paroles en plein écran';
+const STAGE_CLOSE_LABEL = 'Fermer les paroles';
+const ABOUT_LABEL = 'À propos de l’artiste';
+const ABOUT_PHOTO = 288;
+const ABOUT_GENRES = 3;
+const STAGE_PREVIOUS_LABEL = 'Titre précédent';
+const STAGE_NEXT_LABEL = 'Titre suivant';
+const STAGE_PLAY_LABEL = 'Lecture';
+const STAGE_PAUSE_LABEL = 'Pause';
+const ICON_STAGE_PLAY = 30;
+const ICON_STAGE_SKIP = 24;
+const FULLSCREEN_ON_LABEL = 'Plein écran';
+const FULLSCREEN_OFF_LABEL = 'Quitter le plein écran';
+const FULLSCREEN_KEY = 'f';
+const MORE_LABEL = 'Plus d’actions';
+const MORE_ICON = 18;
+const CARD_SAVE_ICON = 28;
+
+const DEFAULT_DEVICE_KIND = { icon: 'speaker', label: 'Appareil audio' };
+const DEVICE_KINDS = new Map([
+  ['computer', { icon: 'computer', label: 'Ordinateur' }],
+  ['smartphone', { icon: 'smartphone', label: 'Téléphone' }],
+  ['tablet', { icon: 'smartphone', label: 'Tablette' }],
+  ['speaker', { icon: 'speaker', label: 'Enceinte' }],
+  ['tv', { icon: 'tv', label: 'Téléviseur' }],
+  ['castvideo', { icon: 'tv', label: 'Téléviseur' }],
+  ['gameconsole', { icon: 'tv', label: 'Console' }],
+]);
+
+const idFromUri = (uri) => (typeof uri === 'string' ? uri.split(':')[2] ?? null : null);
+const statusOf = (error) => error?.status ?? 'sans statut';
+const isTrack = (item) => item?.type === 'track' && typeof item.uri === 'string';
+const deviceKind = (type) => DEVICE_KINDS.get(String(type ?? '').toLowerCase()) ?? DEFAULT_DEVICE_KIND;
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+function readStored() {
+  const fallback = { open: false, tab: DEFAULT_TAB };
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    return { open: parsed.open === true, tab: TABS.includes(parsed.tab) ? parsed.tab : DEFAULT_TAB };
+  } catch (error) {
+    log(`panneau : préférences illisibles (${error.name})`);
+    return fallback;
+  }
+}
+
+function emptyState(iconNode, title, text) {
+  return el('div', { class: 'side-empty' }, [iconNode, el('h2', { class: 'side-empty-title', text: title }), el('p', { class: 'side-empty-text', text })]);
+}
+
+function skeleton() {
+  const row = () => el('div', { class: 'side-skeleton-row' }, [el('i'), el('span')]);
+  return el('div', { class: 'side-skeleton', attrs: { 'aria-hidden': 'true' } }, Array.from({ length: SKELETON_ROWS }, row));
+}
+
+const note = (text) => el('p', { class: 'side-note', text, attrs: { role: 'status' } });
+const bars = () => el('span', { class: 'bars side-bars' }, [el('i'), el('i'), el('i')]);
+
+function toggleButton(iconName, label, onClick) {
+  return el('button', {
+    class: 'control side-toggle',
+    attrs: { title: label, 'aria-label': label, 'aria-pressed': 'false' },
+    on: { click: onClick },
+  }, [icon(iconName, ICON_CONTROL)]);
+}
+
+function artistLinks(artists, router) {
+  const nodes = [];
+  for (const artist of artists ?? []) {
+    if (nodes.length) nodes.push(document.createTextNode(', '));
+    const id = idFromUri(artist.uri);
+    nodes.push(id
+      ? el('button', { class: 'link', text: artist.name, on: { click: () => router.navigate({ name: 'artist', id }) } })
+      : el('span', { text: artist.name }));
+  }
+  return nodes;
+}
+
+function largeCover(images) {
+  const frame = cover(images, COVER_NOW, 'cover side-now-cover');
+  if (!frame.firstChild) {
+    frame.classList.add('is-placeholder');
+    frame.append(icon('disc', ICON_PLACEHOLDER));
+  }
+  return frame;
+}
+
+// Le « + » de la carte en cours suit l'état du titre, d'où qu'il soit aimé ou retiré.
+let cardSave = null;
+onLikedChange(({ uri, liked }) => {
+  if (cardSave && (uri === cardSave.track.uri || uri === cardSave.track.linkedUri)) showSaved(cardSave.button, liked);
+});
+
+function trackCard(track, router) {
+  const albumId = idFromUri(track.album?.uri);
+  const album = track.album?.name && (albumId
+    ? el('button', { class: 'link', text: track.album.name, on: { click: () => router.navigate({ name: 'album', id: albumId }) } })
+    : el('span', { text: track.album.name }));
+  const more = el('button', { class: 'side-now-more', attrs: { type: 'button', title: MORE_LABEL, 'aria-label': MORE_LABEL }, on: { click: (event) => {
+    event.stopPropagation();
+    router.menus.openFor(more, 'track', track);
+  } } }, [icon('more', MORE_ICON)]);
+  const save = router.menus.saveButton(track, { className: 'side-now-save', size: CARD_SAVE_ICON });
+  const card = el('article', { class: 'side-now-card' }, [
+    el('div', { class: 'side-now-art' }, [
+      el('div', { class: 'side-now-glow', attrs: { 'aria-hidden': 'true' } }, backdropImage(track.album?.images)),
+      largeCover(track.album?.images),
+      more,
+    ]),
+    el('div', { class: 'side-now-head' }, [
+      el('div', { class: 'side-now-text' }, [
+        el('h2', { class: 'side-now-title', text: track.name }),
+        el('div', { class: 'side-now-artists' }, artistLinks(track.artists, router)),
+        album ? el('div', { class: 'side-now-album' }, [album]) : null,
+      ]),
+      save,
+    ]),
+  ]);
+  router.menus.track(card, track);
+  cardSave = { track, button: save };
+  isLiked(track.uri).then((liked) => {
+    if (cardSave?.button === save && !save.dataset.busy) showSaved(save, liked);
+  }, (error) => log(`panneau : état du like indisponible (${error.status ?? error.name})`));
+  return card;
+}
+
+function idleCard() {
+  return el('div', { class: 'side-now-card' }, [
+    largeCover(null),
+    el('h2', { class: 'side-now-title', text: IDLE_TITLE }),
+    el('p', { class: 'side-empty-text', text: IDLE_TEXT }),
+  ]);
+}
+
+// Carte « À propos de l'artiste » : photo, nom et, quand Spotify les donne, abonnés et genres.
+function artistCard(artist, router) {
+  const photo = cover(artist.images, ABOUT_PHOTO, 'cover side-about-photo');
+  if (!photo.firstChild) photo.append(icon('user', ICON_PLACEHOLDER));
+  const followers = Number.isFinite(artist.followers?.total) ? `${new Intl.NumberFormat('fr-FR').format(artist.followers.total)} abonnés` : null;
+  const genres = (artist.genres ?? []).filter((genre) => typeof genre === 'string').slice(0, ABOUT_GENRES).join(', ');
+  return el('button', { class: 'side-about', attrs: { type: 'button', 'aria-label': `${ABOUT_LABEL} : ${artist.name}` }, on: { click: () => router.navigate({ name: 'artist', id: artist.id }) } }, [
+    photo,
+    el('span', { class: 'side-about-label', text: ABOUT_LABEL }),
+    el('span', { class: 'side-about-name', text: artist.name }),
+    followers ? el('span', { class: 'side-about-line', text: followers }) : null,
+    genres ? el('span', { class: 'side-about-line', text: genres }) : null,
+  ]);
+}
+
+function metaLine(label, value, action = null) {
+  return el('div', { class: action ? 'side-meta-line is-remote' : 'side-meta-line' }, [
+    el('span', { class: 'side-meta-label', text: label }),
+    el('span', { class: 'side-meta-value', text: value }),
+    action,
+  ]);
+}
+
+function createNowPane({ router, later, onResume, peek }) {
+  const stage = el('div', { class: 'side-now-stage fuse' });
+  const meta = el('div', { class: 'side-now-meta' });
+  const about = el('div', { class: 'side-about-slot' });
+  let cardKey = null;
+  let metaKey = null;
+  let aboutId = null;
+
+  async function showAbout(track) {
+    const id = idFromUri(track?.artists?.[0]?.uri);
+    if (id === aboutId) return;
+    aboutId = id;
+    if (!id) {
+      about.replaceChildren();
+      return;
+    }
+    try {
+      const artist = await get(`/v1/artists/${id}`);
+      if (aboutId === id) about.replaceChildren(artistCard(artist, router));
+    } catch (error) {
+      if (aboutId === id) about.replaceChildren();
+      log(`panneau : artiste indisponible (${statusOf(error)})`);
+    }
+  }
+
+  function swapCard(next, instant) {
+    if (instant) stage.replaceChildren(next);
+    else fuse(stage, next, { flip: '.side-now-art', reverse: player.wentBack() });
+  }
+
+  function resumeButton(resumable) {
+    const button = el('button', { class: 'side-button', attrs: { disabled: !resumable } }, [icon('computer', ICON_SMALL), el('span', { text: RESUME_LABEL })]);
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      await onResume();
+      button.disabled = false;
+    });
+    return button;
+  }
+
+  function show(model, { instant = false } = {}) {
+    peek.hidden = !model.track;
+    showAbout(model.track);
+    const nextCardKey = model.track?.uri ?? '';
+    if (nextCardKey !== cardKey) {
+      cardKey = nextCardKey;
+      swapCard(model.track ? trackCard(model.track, router) : idleCard(), instant);
+    }
+    const nextMetaKey = [model.contextName, model.deviceName, model.resumable].join('\n');
+    if (nextMetaKey === metaKey) return;
+    metaKey = nextMetaKey;
+    meta.replaceChildren(...[
+      model.contextName ? metaLine(CONTEXT_LABEL, model.contextName) : null,
+      model.deviceName ? metaLine(REMOTE_LABEL, model.deviceName, resumeButton(model.resumable)) : null,
+    ].filter(Boolean));
+  }
+
+  return { node: el('div', { class: 'side-now' }, [stage, peek, about, meta]), show };
+}
+
+function queueRow(track, index, menus, onPlay) {
+  const row = el(onPlay ? 'button' : 'div', { class: onPlay ? 'side-row' : 'side-row is-current', on: onPlay ? { click: onPlay } : {} }, [
+    cover(track.album?.images, COVER_ROW),
+    el('span', { class: 'side-row-text' }, [
+      el('span', { class: 'side-row-name', text: track.name }),
+      el('span', { class: 'side-row-sub', text: artistNames(track.artists) }),
+    ]),
+    onPlay ? el('span', { class: 'side-row-time', text: formatDuration(track.duration_ms) }) : bars(),
+  ]);
+  row.style.setProperty('--i', index);
+  menus.track(row, track);
+  return row;
+}
+
+async function playQueued(tracks, index) {
+  const uris = tracks.slice(index).map((track) => track.uri);
+  const contextUri = player.getState().context?.uri ?? null;
+  if (!contextUri) {
+    await player.play({ uris });
+    return;
+  }
+  try {
+    await player.play({ contextUri, offsetUri: tracks[index].uri });
+  } catch (error) {
+    // Un titre ajouté à la main dans la file n'appartient pas au contexte : Spotify refuse alors le décalage.
+    if (!OFFSET_REFUSED.includes(error.status)) throw error;
+    await player.play({ uris });
+  }
+}
+
+function createQueuePane({ toast, later, isVisible, menus }) {
+  const node = el('div', { class: 'side-queue' });
+  let token = 0;
+  let lastCall = Number.NEGATIVE_INFINITY;
+  let scheduled = false;
+  let signature = null;
+  let upcoming = [];
+  let starting = false;
+
+  async function start(index) {
+    if (starting) return;
+    starting = true;
+    try {
+      await playQueued(upcoming, index);
+    } catch (error) {
+      log(`lecture depuis la file refusée : ${statusOf(error)}`);
+      toast(error.message ?? String(error));
+    } finally {
+      starting = false;
+    }
+  }
+
+  const currentLabel = el('div', { class: 'side-label', text: QUEUE_CURRENT_LABEL });
+  const currentList = el('div', { class: 'side-list' });
+  const nextLabel = el('div', { class: 'side-label', text: QUEUE_NEXT_LABEL });
+  const nextList = el('div', { class: 'side-list' });
+  const nothingNext = el('p', { class: 'side-empty-text', text: QUEUE_NOTHING_NEXT });
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let rows = new Map();
+  let keys = [];
+  let currentUri = null;
+
+  // Un même titre peut revenir plusieurs fois dans la file : chaque occurrence a sa propre ligne.
+  function keysOf(tracks) {
+    const seen = new Map();
+    return tracks.map((track) => {
+      const count = seen.get(track.uri) ?? 0;
+      seen.set(track.uri, count + 1);
+      return `${track.uri} ${count}`;
+    });
+  }
+
+  // Les lignes déjà affichées restent en place dans le document : seules celles qui bougent glissent vers leur nouvelle position.
+  function slide(before) {
+    if (reducedMotion.matches) return;
+    for (const [key, row] of rows) {
+      const from = before.get(key);
+      if (from === undefined) continue;
+      const shift = from - row.getBoundingClientRect().top;
+      if (shift !== 0) row.animate([{ transform: `translateY(${shift}px)` }, { transform: 'none' }], { duration: QUEUE_SLIDE_MS, easing: QUEUE_SLIDE_EASING });
+    }
+  }
+
+  function showNext(next) {
+    const settled = nextList.isConnected;
+    const before = new Map([...rows].map(([key, row]) => [key, row.getBoundingClientRect().top]));
+    const nextKeys = keysOf(next);
+    const kept = new Map();
+    let fresh = 0;
+    nextKeys.forEach((key, index) => {
+      const known = rows.get(key);
+      if (known) {
+        known.classList.remove('is-new');
+        kept.set(key, known);
+        return;
+      }
+      const row = queueRow(next[index], settled ? fresh : index + 1, menus, () => start(keys.indexOf(key)));
+      if (settled) row.classList.add('is-new');
+      fresh += 1;
+      kept.set(key, row);
+    });
+    rows = kept;
+    keys = nextKeys;
+    nextList.classList.toggle('is-settled', settled);
+    nextList.replaceChildren(...rows.values());
+    if (settled) slide(before);
+  }
+
+  function render(data) {
+    const current = isTrack(data?.currently_playing) ? data.currently_playing : null;
+    const next = (Array.isArray(data?.queue) ? data.queue : []).filter(isTrack);
+    const nextSignature = [current?.uri ?? '', ...next.map((track) => track.uri)].join(' ');
+    if (nextSignature === signature) return;
+    signature = nextSignature;
+    upcoming = next;
+    log(`file d’attente : ${next.length} titres à suivre`);
+    if (!current && next.length === 0) {
+      rows = new Map();
+      keys = [];
+      currentUri = null;
+      node.replaceChildren(emptyState(icon('queue', ICON_EMPTY), QUEUE_EMPTY_TITLE, QUEUE_EMPTY_TEXT));
+      return;
+    }
+    if ((current?.uri ?? null) !== currentUri || !currentList.isConnected) {
+      currentUri = current?.uri ?? null;
+      currentList.classList.toggle('is-settled', false);
+      currentList.replaceChildren(...(current ? [queueRow(current, 0, menus, null)] : []));
+    }
+    showNext(next);
+    const parts = [current && currentLabel, current && currentList, nextLabel, next.length ? nextList : nothingNext].filter(Boolean);
+    if (parts.length !== node.children.length || parts.some((part, index) => node.children[index] !== part)) node.replaceChildren(...parts);
+  }
+
+  // Le lecteur vient de passer à un titre déjà listé : la file avance tout de suite, Spotify confirmera ensuite.
+  function advance(uri) {
+    const index = signature === null ? -1 : upcoming.findIndex((track) => track.uri === uri);
+    if (index >= 0) render({ currently_playing: upcoming[index], queue: upcoming.slice(index + 1) });
+  }
+
+  async function load() {
+    const current = ++token;
+    lastCall = performance.now();
+    if (signature === null) node.replaceChildren(skeleton());
+    try {
+      const data = await get(PATH_QUEUE);
+      if (current === token) render(data);
+    } catch (error) {
+      if (current !== token) return;
+      log(`file d’attente en erreur : ${statusOf(error)}`);
+      signature = null;
+      node.replaceChildren(note(QUEUE_ERROR));
+    }
+  }
+
+  function request(delay = 0) {
+    if (scheduled || !isVisible()) return;
+    scheduled = true;
+    const throttle = lastCall + QUEUE_MIN_INTERVAL_MS - performance.now();
+    later(() => {
+      scheduled = false;
+      if (isVisible()) load();
+    }, Math.max(delay, throttle, 0));
+  }
+
+  return { node, request, advance };
+}
+
+function deviceStatus(device, { isLocal, pending, kind }) {
+  if (pending) return STATUS_CONNECTING;
+  if (device.is_restricted) return STATUS_RESTRICTED;
+  if (device.is_active) return STATUS_ACTIVE;
+  return isLocal ? device.name : kind.label;
+}
+
+function deviceRow(device, index, { localId, pendingId, onPick }) {
+  const isLocal = Boolean(device.id) && device.id === localId;
+  const pending = Boolean(device.id) && device.id === pendingId;
+  const selectable = Boolean(device.id) && !device.is_restricted && !device.is_active && !pendingId;
+  const kind = deviceKind(device.type);
+  const classes = ['side-row', 'side-device', device.is_active && 'is-active', device.is_restricted && 'is-restricted', pending && 'is-pending'];
+  const row = el(selectable ? 'button' : 'div', {
+    class: classes.filter(Boolean).join(' '),
+    attrs: { 'aria-current': device.is_active ? 'true' : null },
+    on: selectable ? { click: () => onPick(device.id) } : {},
+  }, [
+    el('span', { class: 'side-device-icon' }, [icon(kind.icon, ICON_DEVICE)]),
+    el('span', { class: 'side-row-text' }, [
+      el('span', { class: 'side-row-name', text: isLocal ? THIS_COMPUTER : device.name }),
+      el('span', { class: 'side-row-sub', text: deviceStatus(device, { isLocal, pending, kind }) }),
+    ]),
+    device.is_active && !pending ? bars() : null,
+  ]);
+  row.style.setProperty('--i', index);
+  return row;
+}
+
+function countLabel(devices) {
+  if (devices === null) return DEVICES_SEARCHING;
+  return `${devices.length} appareil${devices.length > 1 ? 's' : ''}`;
+}
+
+function createDevicesPane({ getPendingId, onPick }) {
+  const count = el('div', { class: 'side-label' });
+  const refreshButton = el('button', { class: 'side-button side-refresh', on: { click: () => refresh() } }, [icon('refresh', ICON_SMALL), el('span', { text: REFRESH_LABEL })]);
+  const content = el('div', { class: 'side-devices-content' });
+  let devices = null;
+  let failed = false;
+  let token = 0;
+  let signature = null;
+  let shownIds = null;
+
+  function list(localId, pendingId) {
+    const ordered = [...devices].sort((a, b) => Number(Boolean(b.is_active)) - Number(Boolean(a.is_active)));
+    const ids = ordered.map((device) => device.id).join(' ');
+    // Même liste qu'avant (seul un état a changé) : on ne rejoue pas l'entrée en cascade.
+    const settled = ids === shownIds;
+    shownIds = ids;
+    return el('div', { class: settled ? 'side-list is-settled' : 'side-list' }, ordered.map((device, index) => deviceRow(device, index, { localId, pendingId, onPick })));
+  }
+
+  function parts(localId, pendingId) {
+    const warning = failed ? [note(DEVICES_ERROR)] : [];
+    if (devices === null) return failed ? warning : [skeleton()];
+    if (devices.length === 0) return [...warning, emptyState(icon('devices', ICON_EMPTY), DEVICES_EMPTY_TITLE, DEVICES_EMPTY_TEXT)];
+    return [...warning, list(localId, pendingId)];
+  }
+
+  function render() {
+    const localId = player.getState().deviceId;
+    const pendingId = getPendingId();
+    const nextSignature = JSON.stringify([failed, localId, pendingId, devices]);
+    if (nextSignature === signature) return;
+    signature = nextSignature;
+    count.textContent = countLabel(devices);
+    content.replaceChildren(...parts(localId, pendingId));
+  }
+
+  async function refresh() {
+    const current = ++token;
+    refreshButton.classList.add('is-loading');
+    try {
+      const data = await get(PATH_DEVICES);
+      if (current !== token) return;
+      devices = (Array.isArray(data?.devices) ? data.devices : []).filter(Boolean);
+      failed = false;
+      log(`appareils : ${devices.length} trouvés`);
+    } catch (error) {
+      if (current !== token) return;
+      failed = true;
+      log(`appareils en erreur : ${statusOf(error)}`);
+    }
+    refreshButton.classList.remove('is-loading');
+    render();
+  }
+
+  return { node: el('div', { class: 'side-devices' }, [el('div', { class: 'side-toolbar' }, [count, refreshButton]), content]), refresh, render };
+}
+
+function parseRemote(data, localId) {
+  const device = data?.device;
+  if (!device || (device.id && device.id === localId)) return null;
+  return { track: isTrack(data.item) ? data.item : null, deviceName: device.name || UNKNOWN_DEVICE, playing: data.is_playing === true };
+}
+
+// icons.js n'a pas d'icône « plein écran » : quatre coins tracés au trait.
+function expandIcon(size) {
+  const svg = document.createElementNS(SVG_NAMESPACE, 'svg');
+  for (const [name, value] of Object.entries({ viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })) {
+    svg.setAttribute(name, value);
+  }
+  svg.classList.add('icon', 'icon-expand');
+  for (const d of EXPAND_PATHS) {
+    const path = document.createElementNS(SVG_NAMESPACE, 'path');
+    path.setAttribute('d', d);
+    path.setAttribute('fill', 'none');
+    svg.append(path);
+  }
+  return svg;
+}
+
+const report = (error) => log(`paroles en grand : commande refusée (${error.status ?? error.name})`);
+
+// Commandes posées sur la pochette, visibles au survol ou au clavier.
+function stageControls() {
+  const button = (name, label, onClick, className = '') => el('button', { class: `lyrics-stage-control ${className}`.trim(), attrs: { type: 'button', title: label, 'aria-label': label }, on: { click: () => Promise.resolve(onClick()).catch(report) } }, [icon(name, name === 'play' ? ICON_STAGE_PLAY : ICON_STAGE_SKIP)]);
+  return el('div', { class: 'lyrics-stage-controls' }, [
+    button('previous', STAGE_PREVIOUS_LABEL, player.previous),
+    button('play', STAGE_PLAY_LABEL, player.toggle, 'is-toggle'),
+    button('next', STAGE_NEXT_LABEL, player.next),
+  ]);
+}
+
+function syncStageToggle(root, paused) {
+  const name = paused ? 'play' : 'pause';
+  const label = paused ? STAGE_PLAY_LABEL : STAGE_PAUSE_LABEL;
+  for (const toggle of root.querySelectorAll('.lyrics-stage-control.is-toggle')) {
+    if (toggle.dataset.shown === name) continue;
+    toggle.dataset.shown = name;
+    toggle.title = label;
+    toggle.setAttribute('aria-label', label);
+    toggle.replaceChildren(icon(name, ICON_STAGE_PLAY));
+  }
+}
+
+function stageInfo(track) {
+  const frame = cover(track?.album?.images, COVER_STAGE, 'cover lyrics-stage-cover');
+  if (!frame.firstChild) {
+    frame.classList.add('is-placeholder');
+    frame.append(icon('disc', ICON_PLACEHOLDER));
+  }
+  if (track) frame.append(stageControls());
+  return [
+    frame,
+    el('h2', { class: 'lyrics-stage-title', text: track?.name ?? IDLE_TITLE }),
+    track ? el('p', { class: 'lyrics-stage-artists', text: artistNames(track.artists) }) : null,
+    track?.album?.name ? el('p', { class: 'lyrics-stage-album', text: track.album.name }) : null,
+  ].filter(Boolean);
+}
+
+function backdropImage(images) {
+  const url = pickImage(images, BACKDROP_SIZE);
+  if (!url) return [];
+  const image = el('img', { attrs: { src: url, alt: '', decoding: 'async' } });
+  image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
+  return [image];
+}
+
+// Le plein écran vit hors du panneau : il reste ouvert même si le panneau se ferme derrière lui.
+function createLyricsStage({ later, onToggle }) {
+  const backdrop = el('div', { class: 'lyrics-stage-backdrop', attrs: { 'aria-hidden': 'true' } });
+  const info = el('div', { class: 'lyrics-stage-info fuse' });
+  const scroller = el('div', { class: 'lyrics-stage-scroller' });
+  let isOpen = false;
+  let infoKey;
+  let returnFocus = null;
+  let leaveToken = 0;
+  const lyrics = createLyricsPane({ getScroller: () => scroller, isLive: () => isOpen && !document.hidden, focusRatio: STAGE_FOCUS_RATIO });
+  scroller.append(lyrics.node);
+  const veil = el('div', { class: 'lyrics-stage-veil' });
+  let stopPulse = null;
+  let pulse = 0;
+  let prefs = readStagePrefs();
+
+  // Le voile s'éclaircit avec le son : seule son opacité change, ce que le compositeur gère sans redessiner la page.
+  function onPulse(levels) {
+    const loud = Math.min(1, Math.max(...levels.map((level, band) => level * PULSE_WEIGHTS[band])));
+    pulse = Math.max(loud, pulse * PULSE_DECAY);
+    veil.style.opacity = (1 - pulse * prefs.pulseLevel * PULSE_DEPTH_MAX).toFixed(3);
+  }
+
+  function setPulse(on) {
+    if (on === Boolean(stopPulse)) return;
+    if (on) {
+      stopPulse = watchPulse(onPulse);
+      return;
+    }
+    stopPulse();
+    stopPulse = null;
+    pulse = 0;
+    veil.style.removeProperty('opacity');
+  }
+  const closeButton = el('button', { class: 'control lyrics-stage-close', attrs: { title: STAGE_CLOSE_LABEL, 'aria-label': STAGE_CLOSE_LABEL }, on: { click: () => close() } }, [icon('close', ICON_CONTROL)]);
+  const fullscreenButton = el('button', { class: 'control lyrics-stage-fullscreen', on: { click: () => setFullscreen(!isFullscreen()) } }, [expandIcon(ICON_CONTROL)]);
+  let enteredFullscreen = false;
+
+  // La fenêtre peut aussi quitter le plein écran par le bouton vert de macOS : on mesure plutôt que de mémoriser.
+  function isFullscreen() {
+    return window.innerHeight >= window.screen.height;
+  }
+
+  function syncFullscreen() {
+    const active = isFullscreen();
+    const label = active ? FULLSCREEN_OFF_LABEL : FULLSCREEN_ON_LABEL;
+    fullscreenButton.title = label;
+    fullscreenButton.setAttribute('aria-label', label);
+    fullscreenButton.setAttribute('aria-pressed', String(active));
+    fullscreenButton.classList.toggle('is-on', active);
+  }
+
+  function setFullscreen(on) {
+    enteredFullscreen = on;
+    send('fullscreen', { on });
+  }
+
+  const node = el('div', { class: 'lyrics-stage', attrs: { role: 'dialog', 'aria-modal': 'true', 'aria-label': STAGE_LABEL, tabindex: '-1' } }, [
+    backdrop,
+    veil,
+    el('div', { class: 'lyrics-stage-grid' }, [info, scroller]),
+    fullscreenButton,
+    closeButton,
+  ]);
+
+  // Les réglages sont relus à chaque ouverture : la page Paramètres n'est jamais visible en même temps.
+  function applyPrefs() {
+    const next = readStagePrefs();
+    if (next.backdrop !== prefs.backdrop) infoKey = undefined;
+    prefs = next;
+    node.style.setProperty('--stage-dim', String(prefs.dim));
+    node.style.setProperty('--stage-text', String(textScaleOf(prefs)));
+  }
+
+  function show({ track, duration }) {
+    const key = track?.uri ?? '';
+    if (key !== infoKey) {
+      infoKey = key;
+      fuse(backdrop, el('div', { class: 'lyrics-stage-layer' }, prefs.backdrop === BACKDROP_COVER ? backdropImage(track?.album?.images) : []));
+      fuse(info, el('div', { class: 'lyrics-stage-card' }, stageInfo(track)), { flip: '.lyrics-stage-cover', reverse: player.wentBack() });
+    }
+    lyrics.show(track, duration);
+    syncStageToggle(info, player.getState().paused);
+    // Sans paroles, la pochette occupe seule le centre de l'écran.
+    if (!track) node.classList.add('is-solo');
+    else lyricsAvailable(track, duration).then((available) => {
+      if (infoKey === key) node.classList.toggle('is-solo', !available);
+    });
+  }
+
+  function tick() {
+    lyrics.tick();
+    syncStageToggle(info, player.getState().paused);
+  }
+
+  function onKey(event) {
+    if (isOverlayOpen()) return;
+    if (event.key.toLowerCase() === FULLSCREEN_KEY && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      setFullscreen(!isFullscreen());
+      return;
+    }
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    close();
+  }
+
+  function open(target, host, opener) {
+    if (isOpen || !host) return;
+    isOpen = true;
+    leaveToken++;
+    returnFocus = opener ?? null;
+    node.classList.remove('is-leaving');
+    if (node.parentNode !== host) host.append(node);
+    applyPrefs();
+    show(target);
+    document.addEventListener('keydown', onKey);
+    window.addEventListener('resize', syncFullscreen);
+    syncFullscreen();
+    if (prefs.windowFull && !isFullscreen()) setFullscreen(true);
+    // Sur un fond uni il n'y a rien à éclaircir : le moteur audio n'est pas sollicité.
+    setPulse(prefs.pulse && prefs.backdrop === BACKDROP_COVER && !reducedMotion.matches);
+    // Le focus va au cadre et non au bouton : la barre d'espace reste lecture/pause.
+    node.focus({ preventScroll: true });
+    onToggle();
+    lyrics.tick();
+  }
+
+  function close() {
+    if (!isOpen) return;
+    isOpen = false;
+    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', syncFullscreen);
+    if (enteredFullscreen && isFullscreen()) setFullscreen(false);
+    enteredFullscreen = false;
+    setPulse(false);
+    node.classList.add('is-leaving');
+    const leave = ++leaveToken;
+    later(() => {
+      if (leave === leaveToken) node.remove();
+    }, reducedMotion.matches ? 0 : STAGE_LEAVE_MS);
+    if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+    returnFocus = null;
+    onToggle();
+  }
+
+  function dispose() {
+    isOpen = false;
+    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('resize', syncFullscreen);
+    setPulse(false);
+    node.remove();
+  }
+
+  return { open, close, show, dispose, tick, isOpen: () => isOpen };
+}
+
+function buildSection(name, content) {
+  return el('section', { class: 'side-pane', attrs: { id: `side-pane-${name}`, 'aria-label': TAB_LABELS[name] } }, [content]);
+}
+
+export function createSidePanel({ router, toast }) {
+  const stored = readStored();
+  const timeouts = new Set();
+  const polls = new Map();
+  let open = false;
+  let tab = stored.tab;
+  let disposed = false;
+  let remote = null;
+  let remoteToken = 0;
+  let transferring = null;
+  let shownUri = null;
+  let localDeviceId = null;
+  let hadLocalTrack = false;
+  let wasIdle = false;
+
+  function later(task, delay) {
+    const id = setTimeout(() => {
+      timeouts.delete(id);
+      task();
+    }, delay);
+    timeouts.add(id);
+  }
+
+  const isShown = (name) => !disposed && open && tab === name && !document.hidden;
+
+  const peekWindow = el('div', { class: 'side-peek-window' });
+  const preview = createLyricsPane({ getScroller: () => peekWindow, isLive: () => isShown('now'), compact: true, focusRatio: PEEK_FOCUS_RATIO });
+  peekWindow.append(preview.node);
+  const expandButton = el('button', { class: 'control side-peek-expand', attrs: { title: EXPAND_LABEL, 'aria-label': EXPAND_LABEL }, on: { click: () => stage.open(lyricsTarget(), node.closest('.shell'), expandButton) } }, [expandIcon(ICON_SMALL)]);
+  // Sans paroles, l'aperçu laisse place à une simple barre qui ouvre le plein écran sur la pochette.
+  const soloButton = el('button', { class: 'side-stage-bar', attrs: { type: 'button' }, on: { click: () => stage.open(lyricsTarget(), node.closest('.shell'), soloButton) } }, [expandIcon(ICON_SMALL), el('span', { text: SOLO_LABEL })]);
+  const peek = el('section', { class: 'side-peek', attrs: { 'aria-label': PEEK_LABEL, hidden: true } }, [
+    el('div', { class: 'side-peek-head' }, [el('span', { class: 'side-label', text: PEEK_LABEL }), expandButton]),
+    peekWindow,
+    soloButton,
+  ]);
+  const stage = createLyricsStage({ later, onToggle: () => syncPolling() });
+
+  const panes = {
+    now: createNowPane({ router, later, onResume: () => transfer(player.getState().deviceId), peek }),
+    queue: createQueuePane({ toast, later, isVisible: () => isShown('queue'), menus: router.menus }),
+    lyrics: createLyricsPane({ getScroller: () => body, isLive: () => isShown('lyrics') }),
+    devices: createDevicesPane({ getPendingId: () => transferring, onPick: transfer }),
+  };
+  const sections = Object.fromEntries(TABS.map((name) => [name, buildSection(name, panes[name].node)]));
+  const title = el('h2', { class: 'side-title' });
+  const body = el('div', { class: 'side-body' }, Object.values(sections));
+  const closeButton = el('button', { class: 'control side-close', attrs: { title: CLOSE_LABEL, 'aria-label': CLOSE_LABEL }, on: { click: closeOrBack } }, [icon('close', ICON_CONTROL)]);
+  const node = el('aside', { class: 'side-panel', attrs: { 'aria-label': PANEL_LABEL }, on: { keydown: onPanelKey } }, [el('header', { class: 'side-head' }, [title, closeButton]), body]);
+  const toggles = {
+    queue: toggleButton('queue', QUEUE_BUTTON_LABEL, () => toggle('queue')),
+    lyrics: toggleButton('lyrics', LYRICS_BUTTON_LABEL, () => toggle('lyrics')),
+    devices: toggleButton('devices', DEVICES_BUTTON_LABEL, () => toggle('devices')),
+  };
+
+  const handle = el('button', { class: 'side-handle', attrs: { type: 'button', title: HANDLE_LABEL, 'aria-label': HANDLE_LABEL }, on: { click: () => commit({ open: true }) } }, [icon('chevron', ICON_SMALL)]);
+
+  function checkLyrics(uri) {
+    const { track, duration } = lyricsTarget();
+    if (!track) {
+      toggles.lyrics.hidden = false;
+      peek.classList.remove('is-empty');
+      return;
+    }
+    lyricsAvailable(track, duration).then((available) => {
+      if (shownUri !== uri) return;
+      toggles.lyrics.hidden = !available;
+      peek.classList.toggle('is-empty', !available);
+    });
+  }
+
+  function nowModel(state) {
+    if (state.track) return { track: state.track, contextName: state.context?.name ?? null, deviceName: null, resumable: false };
+    return { track: remote?.track ?? null, contextName: null, deviceName: remote?.deviceName ?? null, resumable: Boolean(state.deviceId) };
+  }
+
+  function setPoll(name, wanted, interval, task) {
+    if (wanted === polls.has(name)) return;
+    if (!wanted) {
+      clearInterval(polls.get(name));
+      polls.delete(name);
+      return;
+    }
+    polls.set(name, setInterval(task, interval));
+    task();
+  }
+
+  function syncPolling() {
+    const visible = !disposed && open && !document.hidden;
+    const staged = !disposed && stage.isOpen() && !document.hidden;
+    setPoll('devices', visible && tab === 'devices', DEVICES_POLL_MS, panes.devices.refresh);
+    setPoll('lyrics', visible && tab === 'lyrics', LYRICS_TICK_MS, panes.lyrics.tick);
+    setPoll('preview', visible && tab === 'now', LYRICS_TICK_MS, preview.tick);
+    setPoll('stage', staged, LYRICS_TICK_MS, stage.tick);
+    setPoll('remote', (visible || staged) && !player.getState().track, REMOTE_POLL_MS, refreshRemote);
+  }
+
+  function showActive() {
+    if (tab === 'now') {
+      panes.now.show(nowModel(player.getState()), { instant: true });
+      showPreview();
+    } else if (tab === 'queue') panes.queue.request();
+    else if (tab === 'lyrics') showLyrics();
+    else panes.devices.render();
+  }
+
+  function lyricsTarget() {
+    const state = player.getState();
+    const track = state.track ?? remote?.track ?? null;
+    return { track, duration: state.track ? state.duration : track?.duration_ms ?? 0 };
+  }
+
+  function showLyrics() {
+    const { track, duration } = lyricsTarget();
+    panes.lyrics.show(track, duration);
+  }
+
+  function showPreview() {
+    const { track, duration } = lyricsTarget();
+    preview.show(track, duration);
+  }
+
+  function setTitle(text) {
+    if (title.textContent === text) return;
+    title.textContent = text;
+    if (!reducedMotion.matches) title.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: TITLE_SWAP_MS, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+  }
+
+  function update(next = {}) {
+    const previousTab = tab;
+    if (next.open !== undefined) open = next.open;
+    if (next.tab !== undefined) tab = next.tab;
+    node.classList.toggle('is-open', open);
+    node.closest('.shell')?.classList.toggle('has-side-panel', open);
+    for (const name of TABS) sections[name].hidden = name !== tab;
+    setTitle(TAB_LABELS[tab]);
+    const closeLabel = tab === HOME_TAB ? CLOSE_LABEL : BACK_LABEL;
+    closeButton.title = closeLabel;
+    closeButton.setAttribute('aria-label', closeLabel);
+    if (tab !== previousTab) body.scrollTop = 0;
+    for (const [name, button] of Object.entries(toggles)) {
+      const pressed = open && tab === name;
+      button.setAttribute('aria-pressed', String(pressed));
+      button.classList.toggle('is-on', pressed);
+    }
+    syncPolling();
+    if (open) showActive();
+  }
+
+  function commit(next) {
+    update(next);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ open, tab }));
+  }
+
+  function toggle(name) {
+    commit(open && tab === name ? { open: false } : { open: true, tab: name });
+  }
+
+  function close() {
+    const hadFocus = node.contains(document.activeElement);
+    commit({ open: false });
+    if (hadFocus) (toggles[tab] ?? toggles.queue).focus();
+  }
+
+  function closeOrBack() {
+    if (tab === HOME_TAB) close();
+    else commit({ tab: HOME_TAB });
+  }
+
+  function onPanelKey(event) {
+    if (event.key === 'Escape') close();
+  }
+
+  function setRemote(next) {
+    remote = next;
+    const elsewhere = Boolean(remote?.playing);
+    const label = elsewhere ? DEVICES_REMOTE_LABEL : DEVICES_BUTTON_LABEL;
+    toggles.devices.classList.toggle('has-remote', elsewhere);
+    toggles.devices.title = label;
+    toggles.devices.setAttribute('aria-label', label);
+  }
+
+  function refreshView() {
+    const state = player.getState();
+    const model = nowModel(state);
+    const uri = model.track?.uri ?? null;
+    if (uri !== shownUri) {
+      shownUri = uri;
+      if (uri) panes.queue.advance(uri);
+      checkLyrics(uri);
+      panes.queue.request(QUEUE_SETTLE_MS);
+    }
+    node.classList.toggle('is-playing', state.track ? !state.paused : Boolean(remote?.playing));
+    if (isShown('now')) {
+      panes.now.show(model);
+      showPreview();
+    }
+    if (isShown('lyrics')) showLyrics();
+    if (stage.isOpen()) stage.show(lyricsTarget());
+  }
+
+  async function refreshRemote() {
+    const current = ++remoteToken;
+    try {
+      const data = await get(PATH_PLAYER);
+      if (current !== remoteToken || disposed || player.getState().track) return;
+      setRemote(parseRemote(data, player.getState().deviceId));
+      refreshView();
+    } catch (error) {
+      if (current === remoteToken) log(`lecture distante illisible : ${statusOf(error)}`);
+    }
+  }
+
+  function finishTransfer() {
+    transferring = null;
+    if (isShown('devices')) panes.devices.refresh();
+    else panes.devices.render();
+    if (!player.getState().track) refreshRemote();
+  }
+
+  async function transfer(deviceId) {
+    if (!deviceId || transferring) return;
+    transferring = deviceId;
+    panes.devices.render();
+    try {
+      await put(PATH_PLAYER, { body: { device_ids: [deviceId], play: true } });
+      log('transfert de lecture accepté');
+      // Spotify met un instant à refléter le nouvel appareil actif.
+      later(finishTransfer, TRANSFER_SETTLE_MS);
+    } catch (error) {
+      log(`transfert de lecture refusé : ${statusOf(error)}`);
+      toast(TRANSFER_ERROR);
+      finishTransfer();
+    }
+  }
+
+  function onPlayerState(state) {
+    if (disposed) return;
+    const hasTrack = Boolean(state.track);
+    const idle = state.ready && !hasTrack;
+    if (hasTrack && remote) setRemote(null);
+    if (hasTrack !== hadLocalTrack) {
+      hadLocalTrack = hasTrack;
+      syncPolling();
+    }
+    if (idle && !wasIdle && !transferring) later(refreshRemote, REMOTE_CHECK_DELAY_MS);
+    wasIdle = idle;
+    if (state.deviceId !== localDeviceId) {
+      localDeviceId = state.deviceId;
+      panes.devices.render();
+    }
+    refreshView();
+  }
+
+  function onVisibility() {
+    syncPolling();
+    if (document.hidden) return;
+    if (open) showActive();
+    if (stage.isOpen()) stage.show(lyricsTarget());
+  }
+
+  function dispose() {
+    disposed = true;
+    stage.dispose();
+    stopQueueWatch();
+    stopPlayerWatch();
+    for (const id of timeouts) clearTimeout(id);
+    timeouts.clear();
+    syncPolling();
+    document.removeEventListener('visibilitychange', onVisibility);
+    node.closest('.shell')?.classList.remove('has-side-panel');
+  }
+
+  update();
+  const stopPlayerWatch = player.subscribe(onPlayerState);
+  // Un titre ajouté par le menu contextuel ne change pas le titre en cours : la file est relue à la demande.
+  const stopQueueWatch = onQueueChange(() => panes.queue.request(QUEUE_SETTLE_MS));
+  document.addEventListener('visibilitychange', onVisibility);
+  // Le panneau n'est rattaché à .shell qu'une fois rendu à l'appelant : l'état mémorisé s'applique au tour suivant.
+  if (stored.open) later(() => update({ open: true }), 0);
+
+  return { node, handle, buttons: [toggles.queue, toggles.lyrics, toggles.devices], dispose };
+}

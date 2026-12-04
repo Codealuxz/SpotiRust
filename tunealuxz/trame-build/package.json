@@ -1,0 +1,16 @@
+{
+  "name": "spotirust-trame-build",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@trame/pro": "^0.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "scripts": {
+    "build": "esbuild loader-entry.jsx --bundle --format=esm --minify --jsx=automatic --target=safari16 --define:process.env.NODE_ENV=\\\"production\\\" --legal-comments=none --outfile=../ui/js/trame-loader.js"
+  }
+}
