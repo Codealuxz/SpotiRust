@@ -1,0 +1,1453 @@
+import { el } from './dom.js';
+import { icon } from './icons.js';
+import * as player from './player.js';
+import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix } from './fx.js';
+import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
+import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
+import { readToastPrefs, writeToastPrefs, previewToast } from './toast.js';
+import { openDialog, notify } from './menu.js';
+import { request, send } from './bridge.js';
+import { writeClipboard } from './actions.js';
+import { IS_MAC, THIS_DEVICE } from './platform.js';
+import { SHORTCUTS, FIXED_SHORTCUTS, comboOf, comboFor, keysOf, assign, clear as clearShortcut, resetAll, isCustom } from './shortcuts.js';
+
+const NO_EFFECT = 'Aucun effet';
+const NBSP = ' ';
+const MINUS = '−';
+const KILO = 1000;
+const MS_PER_SECOND = 1000;
+const PERCENT = 100;
+const PANEL_LEAVE_MS = 220;
+const GAIN = RANGES.gain;
+const EQ_STEP_DB = 0.5;
+const EQ_PAGE_DB = 3;
+const EQ_FLAT_ID = 'flat';
+const EQ_KEY_STEPS = { ArrowUp: EQ_STEP_DB, ArrowRight: EQ_STEP_DB, ArrowDown: -EQ_STEP_DB, ArrowLeft: -EQ_STEP_DB, PageUp: EQ_PAGE_DB, PageDown: -EQ_PAGE_DB };
+const NEUTRAL_KEYS = ['Delete', 'Backspace'];
+const SPEED_KEY = 'rate';
+const EFFECT_KEYS = Object.keys(RANGES).filter((key) => key !== 'gain');
+const PANEL_KNOBS = [SPEED_KEY, 'bass', 'reverb'];
+const SPEED_STEPS = [0.75, 1, 1.25, 1.5];
+const MODULES = [
+  { title: 'Graves', hint: 'Renforce le bas du spectre.', iconName: 'speaker', keys: ['bass'] },
+  { title: 'Filtre', hint: 'Étouffe les aigus, façon son lointain.', iconName: 'sliders', keys: ['lowpass'] },
+  { title: 'Réverbération', hint: 'Place le son dans une salle.', iconName: 'disc', keys: ['reverb', 'reverbSize'] },
+  { title: 'Écho', hint: 'Répète le son après un délai.', iconName: 'repeat', keys: ['echo', 'echoTime'] },
+  { title: '8D', hint: 'Fait tourner le son autour de toi. À écouter au casque.', iconName: 'refresh', keys: ['pan8d', 'pan8dPeriod'] },
+];
+const SLIDER_KEY_STEPS = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10 };
+const TITLE = 'Effets audio';
+const PITCH_LABEL = 'Garder la hauteur';
+const PITCH_HINT = 'Activé, seule la vitesse change. Désactivé, la hauteur suit la vitesse, façon slowed ou nightcore.';
+const METERS_LABEL = 'Jauges réelles';
+const METERS_HINT = 'Les barres de lecture suivent le vrai son (graves, médiums, aigus). Garde le moteur audio actif, même sans effet.';
+const PROCESSING_LABEL = 'Traitement audio';
+const PROCESSING_HINT = 'Coupé, le moteur ne capte plus rien : graves, réverb, écho, 8D, filtre et égaliseur restent enregistrés mais inactifs. La vitesse et la hauteur continuent de marcher.';
+const BLOCKED_FLAG = 'Indisponible';
+const BLOCKED_TEXTS = {
+  denied: {
+    short: 'macOS n’a pas autorisé la capture du son : seule la vitesse agit.',
+    notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son. Autorise-le dans Réglages Système > Confidentialité et sécurité > Enregistrement de l’écran et de l’audio système, puis réessaie.',
+  },
+  unsupported: IS_MAC
+    ? {
+        short: 'Les effets sonores demandent macOS 14.2 ou plus récent : seule la vitesse agit.',
+        notice: 'Les effets sonores demandent macOS 14.2 ou plus récent. La vitesse et la hauteur fonctionnent, pas les graves, la réverb, l’écho, le 8D, le filtre ni l’égaliseur.',
+      }
+    : {
+        short: 'Les effets sonores demandent Windows 10 (version 2004) ou plus récent : seule la vitesse agit.',
+        notice: 'Les effets sonores demandent Windows 10 (version 2004) ou plus récent. La vitesse et la hauteur fonctionnent, pas les graves, la réverb, l’écho, le 8D, le filtre ni l’égaliseur.',
+      },
+};
+const STATUS_UNLINKED = 'Lance un titre pour activer les effets';
+const STATUS_TEXTS = {
+  idle: 'Lecteur relié, le moteur audio démarrera au premier effet',
+  probing: 'Démarrage du moteur audio… macOS peut te demander une autorisation',
+  ok: 'Moteur audio actif',
+  error: 'Le moteur audio a échoué, les effets sonores sont coupés',
+};
+// Les aigus portent bien moins d'énergie que les graves : chaque bande a son propre gain d'affichage.
+const METER_BOOSTS = [2.2, 3.6, 7];
+const METER_FLOOR = 0.14;
+const METER_TARGETS = '.is-current .bars, .side-device.is-active .bars';
+
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const compact = (value, digits) => String(Number(value.toFixed(digits))).replace('.', ',');
+const formatRate = (value) => `${value.toFixed(2).replace('.', ',')}×`;
+const formatDecibels = (value) => `${signed(value)}${NBSP}dB`;
+const formatPercent = (value) => `${Math.round(value * PERCENT)}${NBSP}%`;
+const formatSeconds = (value) => `${compact(value, 1)}${NBSP}s`;
+const formatMilliseconds = (value) => `${Math.round(value * MS_PER_SECOND)}${NBSP}ms`;
+const formatFrequency = (hertz) => (hertz >= KILO ? `${compact(hertz / KILO, 1)}${NBSP}kHz` : `${hertz}${NBSP}Hz`);
+const isBlocked = (status) => status.audio === 'blocked';
+const blockedTexts = (status) => BLOCKED_TEXTS[status.reason] ?? BLOCKED_TEXTS.denied;
+// Le résumé du moteur sépare valeur et unité par une espace simple : on la rend insécable pour l'affichage.
+const summarize = () => describe().replace(/ (%|dB)/g, `${NBSP}$1`);
+
+function signed(value) {
+  if (value > 0) return `+${compact(value, 1)}`;
+  if (value < 0) return `${MINUS}${compact(-value, 1)}`;
+  return '0';
+}
+
+// « tag » : nom court repris dans le résumé d'un préréglage ; absent pour les réglages secondaires.
+const KNOBS = {
+  rate: { label: 'Vitesse', step: 0.01, format: formatRate, tag: '' },
+  bass: { label: 'Graves', step: 0.5, format: formatDecibels, tag: 'graves' },
+  reverb: { label: 'Réverb', step: 0.01, format: formatPercent, tag: 'réverb' },
+  reverbSize: { label: 'Taille', ariaLabel: 'Taille de la réverb', step: 0.1, format: formatSeconds },
+  echo: { label: 'Écho', step: 0.01, format: formatPercent, tag: 'écho' },
+  echoTime: { label: 'Délai', ariaLabel: 'Délai de l’écho', step: 0.01, format: formatMilliseconds },
+  pan8d: { label: '8D', step: 0.01, format: formatPercent, tag: '8D' },
+  pan8dPeriod: { label: 'Tour', ariaLabel: 'Durée d’un tour 8D', step: 0.5, format: formatSeconds },
+  lowpass: { label: 'Filtre', step: 0.01, format: formatPercent, tag: 'filtre' },
+};
+
+function pressable(className, children, onPress, attrs = {}) {
+  const node = el('button', { class: className, attrs: { type: 'button', ...attrs } }, children);
+  node.addEventListener('click', () => {
+    if (node.getAttribute('aria-disabled') !== 'true') onPress();
+  });
+  return node;
+}
+
+function setLocked(nodes, locked) {
+  for (const node of nodes) node.setAttribute('aria-disabled', String(locked));
+}
+
+function replay(node, className) {
+  node.classList.remove(className);
+  void node.offsetWidth;
+  node.classList.add(className);
+}
+
+function combine(node, controls) {
+  return {
+    node,
+    sync(settings, status) {
+      for (const control of controls) control.sync(settings, status);
+    },
+  };
+}
+
+// Curseur horizontal dans le style de la barre de lecture : rail épais, repère vertical à la couleur d'accent.
+function createSlider({ label, ariaLabel, min, max, neutral, step, format, onChange }) {
+  const valueText = el('span', { class: 'dial-value' });
+  const track = el('div', {
+    class: neutral > min ? 'dial-track has-neutral' : 'dial-track',
+    attrs: { role: 'slider', tabindex: '0', 'aria-label': ariaLabel ?? label, 'aria-valuemin': min, 'aria-valuemax': max, 'aria-disabled': 'false' },
+  }, [el('span', { class: 'dial-fill' }), el('span', { class: 'dial-neutral' }), el('span', { class: 'dial-thumb' })]);
+  const node = el('div', { class: 'dial' }, [el('div', { class: 'dial-head' }, [el('span', { class: 'dial-label', text: label }), valueText]), track]);
+  const state = { value: null, dragging: false, disabled: false };
+  const ratio = (value) => (value - min) / (max - min);
+  track.style.setProperty('--dial-neutral', ratio(neutral).toFixed(4));
+
+  function show(value) {
+    state.value = value;
+    track.style.setProperty('--dial-pos', ratio(value).toFixed(4));
+    valueText.textContent = format(value);
+    valueText.classList.toggle('is-set', value !== neutral);
+    track.setAttribute('aria-valuenow', value);
+    track.setAttribute('aria-valuetext', format(value));
+  }
+
+  function commit(raw) {
+    const snapped = Number(clamp(Math.round(raw / step) * step, min, max).toFixed(4));
+    if (snapped === state.value) return;
+    show(snapped);
+    onChange(snapped);
+  }
+
+  const valueAt = (event) => {
+    const box = track.getBoundingClientRect();
+    return box.width ? min + clamp((event.clientX - box.left) / box.width, 0, 1) * (max - min) : neutral;
+  };
+  const finish = () => {
+    state.dragging = false;
+    node.classList.remove('is-dragging');
+  };
+  track.addEventListener('pointerdown', (event) => {
+    if (state.disabled || event.button !== 0) return;
+    state.dragging = true;
+    node.classList.add('is-dragging');
+    track.setPointerCapture(event.pointerId);
+    commit(valueAt(event));
+  });
+  track.addEventListener('pointermove', (event) => {
+    if (state.dragging && !state.disabled) commit(valueAt(event));
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) track.addEventListener(name, finish);
+  track.addEventListener('dblclick', () => {
+    if (!state.disabled) commit(neutral);
+  });
+  track.addEventListener('keydown', (event) => {
+    if (state.disabled || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key in SLIDER_KEY_STEPS) commit(state.value + SLIDER_KEY_STEPS[event.key] * step);
+    else if (event.key === 'Home') commit(min);
+    else if (event.key === 'End') commit(max);
+    else if (NEUTRAL_KEYS.includes(event.key)) commit(neutral);
+    else return;
+    event.preventDefault();
+  });
+
+  return {
+    node,
+    set(value) {
+      if (!state.dragging && value !== state.value) show(value);
+    },
+    setDisabled(disabled) {
+      state.disabled = disabled;
+      node.classList.toggle('is-disabled', disabled);
+      track.setAttribute('aria-disabled', String(disabled));
+    },
+  };
+}
+
+function sliderControl(key) {
+  const spec = KNOBS[key];
+  const range = RANGES[key];
+  const slider = createSlider({ label: spec.label, ariaLabel: spec.ariaLabel, min: range.min, max: range.max, neutral: range.neutral, step: spec.step, format: spec.format, onChange: (value) => update({ [key]: value }) });
+  return {
+    node: slider.node,
+    sync(settings, status) {
+      slider.set(settings[key]);
+      slider.setDisabled(key !== SPEED_KEY && isBlocked(status));
+    },
+  };
+}
+
+function settingSwitch(key, label) {
+  const node = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: label }),
+  ], () => update({ [key]: node.getAttribute('aria-checked') !== 'true' }), { role: 'switch', 'aria-checked': 'false' });
+  return {
+    node,
+    sync(settings) {
+      node.setAttribute('aria-checked', String(settings[key]));
+    },
+  };
+}
+
+const pitchSwitch = () => settingSwitch('preservePitch', PITCH_LABEL);
+
+function matchesPreset(settings, preset) {
+  const pitch = preset.values.preservePitch ?? false;
+  return settings.preservePitch === pitch && EFFECT_KEYS.every((key) => settings[key] === (preset.values[key] ?? RANGES[key].neutral));
+}
+
+function presetSummary(values) {
+  const parts = Object.keys(KNOBS)
+    .filter((key) => key in values && KNOBS[key].tag !== undefined)
+    .map((key) => `${KNOBS[key].tag}${NBSP}${KNOBS[key].format(values[key])}`.trim());
+  return parts.length ? parts.join(' · ') : NO_EFFECT;
+}
+
+function summaryLine(className) {
+  const node = el('p', { class: className, attrs: { 'aria-live': 'polite' } });
+  return {
+    node,
+    sync() {
+      const text = summarize();
+      if (node.textContent !== text) node.textContent = text;
+    },
+  };
+}
+
+function resetButton(className, children) {
+  return pressable(className, children, reset, { title: 'Tout réinitialiser', 'aria-label': 'Tout réinitialiser' });
+}
+
+/* Panneau flottant */
+
+function buildPanel(openSettings) {
+  const controls = PANEL_KNOBS.map(sliderControl);
+  const [speed, bass, reverb] = controls;
+  const blockedNote = el('p', { class: 'fx-panel-blocked' });
+  const link = pressable('link fx-panel-link', [el('span', { text: 'Tous les réglages' }), icon('chevron', 14)], openSettings);
+  const node = el('div', { class: 'fx-panel', attrs: { role: 'dialog', 'aria-label': TITLE, tabindex: '-1' } }, [
+    el('div', { class: 'fx-panel-head' }, [el('span', { class: 'fx-panel-title', text: 'Effets' }), resetButton('fx-icon-button fx-reset', [icon('reset', 15)])]),
+    el('div', { class: 'fx-panel-knobs' }, [speed.node, bass.node, reverb.node]),
+    el('div', { class: 'fx-panel-foot' }, [blockedNote, link]),
+  ]);
+  controls.push({
+    sync(settings, status) {
+      blockedNote.hidden = !isBlocked(status);
+      blockedNote.textContent = blockedTexts(status).short;
+    },
+  });
+  return combine(node, controls);
+}
+
+function createPanelController(button, onOpenSettings) {
+  let current = null;
+
+  function close({ refocus = false } = {}) {
+    if (!current) return;
+    const { node, release } = current;
+    current = null;
+    release();
+    button.setAttribute('aria-expanded', 'false');
+    button.classList.remove('is-open');
+    if (refocus || node.contains(document.activeElement)) button.focus({ preventScroll: true });
+    node.classList.remove('is-open');
+    setTimeout(() => node.remove(), PANEL_LEAVE_MS);
+  }
+
+  function watchDismissal(node) {
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return;
+      event.stopPropagation();
+      close({ refocus: true });
+    };
+    const onPointer = (event) => {
+      if (!node.contains(event.target) && !button.contains(event.target)) close();
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onPointer, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onPointer, true);
+    };
+  }
+
+  function open() {
+    const panel = buildPanel(() => {
+      close({ refocus: true });
+      onOpenSettings?.();
+    });
+    document.body.append(panel.node);
+    const unsubscribe = subscribe(panel.sync);
+    const unwatch = watchDismissal(panel.node);
+    current = { node: panel.node, release: () => { unsubscribe(); unwatch(); } };
+    button.setAttribute('aria-expanded', 'true');
+    button.classList.add('is-open');
+    void panel.node.offsetWidth;
+    panel.node.classList.add('is-open');
+    panel.node.focus({ preventScroll: true });
+  }
+
+  return { close, toggle: () => (current ? close({ refocus: true }) : open()) };
+}
+
+function trackActivity(button, panel) {
+  let wasMounted = false;
+  const stop = subscribe(() => {
+    // Le bouton n'a pas de cycle de vie explicite : retiré du document (déconnexion), il se désabonne seul.
+    if (wasMounted && !button.isConnected) {
+      panel.close();
+      stop();
+      return;
+    }
+    wasMounted = wasMounted || button.isConnected;
+    const summary = summarize();
+    const label = summary === NO_EFFECT ? TITLE : `${TITLE} : ${summary}`;
+    button.classList.toggle('is-active', summary !== NO_EFFECT);
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  });
+}
+
+export function createEffectsButton({ onOpenSettings } = {}) {
+  const button = el('button', {
+    class: 'control fx-button',
+    attrs: { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' },
+  }, [icon('mixer', 17), el('span', { class: 'fx-button-dot' })]);
+  const panel = createPanelController(button, onOpenSettings);
+  button.addEventListener('click', panel.toggle);
+  trackActivity(button, panel);
+  return button;
+}
+
+/* Égaliseur */
+
+function attachBandDrag(band, commit) {
+  const { node, slider, state } = band;
+  const gainAt = (event) => {
+    const box = slider.getBoundingClientRect();
+    const half = box.height / 2;
+    return half ? ((box.top + half - event.clientY) / half) * GAIN.max : 0;
+  };
+  const finish = () => {
+    state.dragging = false;
+    node.classList.remove('is-dragging');
+  };
+  slider.addEventListener('pointerdown', (event) => {
+    if (state.disabled || event.button !== 0) return;
+    state.dragging = true;
+    node.classList.add('is-dragging');
+    slider.setPointerCapture(event.pointerId);
+    commit(gainAt(event));
+  });
+  slider.addEventListener('pointermove', (event) => {
+    if (state.dragging && !state.disabled) commit(gainAt(event));
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) slider.addEventListener(name, finish);
+  slider.addEventListener('dblclick', () => {
+    if (!state.disabled) commit(GAIN.neutral);
+  });
+}
+
+function attachBandKeys(band, commit) {
+  band.slider.addEventListener('keydown', (event) => {
+    if (band.state.disabled || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key in EQ_KEY_STEPS) commit(band.state.gain + EQ_KEY_STEPS[event.key]);
+    else if (event.key === 'Home') commit(GAIN.min);
+    else if (event.key === 'End') commit(GAIN.max);
+    else if (NEUTRAL_KEYS.includes(event.key)) commit(GAIN.neutral);
+    else return;
+    event.preventDefault();
+  });
+}
+
+function createBand(index, frequency) {
+  const label = formatFrequency(frequency);
+  const valueText = el('span', { class: 'eq-value' });
+  const slider = el('div', {
+    class: 'eq-slider',
+    attrs: { role: 'slider', tabindex: '0', 'aria-label': `Bande ${label}`, 'aria-orientation': 'vertical', 'aria-valuemin': GAIN.min, 'aria-valuemax': GAIN.max, 'aria-disabled': 'false' },
+  }, [el('span', { class: 'eq-rail' }), el('span', { class: 'eq-fill' }), el('span', { class: 'eq-thumb' })]);
+  const node = el('div', { class: 'eq-band' }, [valueText, slider, el('span', { class: 'eq-frequency', text: label })]);
+  node.style.setProperty('--i', index);
+  const band = { node, slider, state: { gain: null, dragging: false, disabled: false } };
+
+  function show(gain) {
+    band.state.gain = gain;
+    slider.style.setProperty('--eq-level', gain / GAIN.max);
+    valueText.textContent = signed(gain);
+    valueText.classList.toggle('is-set', gain !== GAIN.neutral);
+    slider.setAttribute('aria-valuenow', gain);
+    slider.setAttribute('aria-valuetext', formatDecibels(gain));
+  }
+
+  function commit(gain) {
+    const snapped = clamp(Math.round(gain / EQ_STEP_DB) * EQ_STEP_DB, GAIN.min, GAIN.max);
+    if (snapped === band.state.gain) return;
+    show(snapped);
+    setBandGain(index, snapped);
+  }
+
+  attachBandDrag(band, commit);
+  attachBandKeys(band, commit);
+  return {
+    node,
+    set(gain) {
+      if (!band.state.dragging && gain !== band.state.gain) show(gain);
+    },
+    setDisabled(disabled) {
+      band.state.disabled = disabled;
+      slider.setAttribute('aria-disabled', String(disabled));
+    },
+  };
+}
+
+function bandCountSelector() {
+  const buttons = BAND_COUNTS.map((count) => pressable('fx-segment', [document.createTextNode(String(count))], () => setBandCount(count), { 'aria-pressed': 'false', 'aria-label': `${count} bandes` }));
+  const node = el('div', { class: 'fx-segmented', attrs: { role: 'group', 'aria-label': 'Nombre de bandes' } }, [el('span', { class: 'fx-segmented-thumb' }), ...buttons]);
+  node.style.setProperty('--fx-segments', BAND_COUNTS.length);
+  return {
+    node,
+    buttons,
+    sync(settings) {
+      const active = BAND_COUNTS.indexOf(settings.bandCount);
+      node.style.setProperty('--fx-segment', active);
+      buttons.forEach((button, index) => button.setAttribute('aria-pressed', String(index === active)));
+    },
+  };
+}
+
+function buildGraph(bandsNode) {
+  const axis = el('div', { class: 'eq-axis', attrs: { 'aria-hidden': 'true' } }, [
+    el('span', { text: signed(GAIN.max) }),
+    el('span', { text: `0${NBSP}dB` }),
+    el('span', { text: signed(GAIN.min) }),
+  ]);
+  const lines = el('div', { class: 'eq-lines', attrs: { 'aria-hidden': 'true' } }, [el('i'), el('i', { class: 'eq-zero' }), el('i')]);
+  return el('div', { class: 'eq' }, [axis, el('div', { class: 'eq-plot' }, [lines, bandsNode])]);
+}
+
+function equalizerSection() {
+  const bandsNode = el('div', { class: 'eq-bands' });
+  const counts = bandCountSelector();
+  const flatten = pressable('fx-ghost', [document.createTextNode('Remettre à plat')], () => applyEqPreset(EQ_FLAT_ID));
+  const presets = EQ_PRESETS.map((preset) => pressable('fx-chip', [document.createTextNode(preset.name)], () => applyEqPreset(preset.id)));
+  const lockable = [...counts.buttons, flatten, ...presets];
+  let bands = [];
+
+  function rebuild(frequencies) {
+    bands = frequencies.map((frequency, index) => createBand(index, frequency));
+    bandsNode.replaceChildren(...bands.map((band) => band.node));
+  }
+
+  const node = section('Égaliseur', [
+    el('div', { class: 'eq-toolbar' }, [counts.node, el('span', { class: 'eq-toolbar-label', text: 'bandes' }), flatten]),
+    buildGraph(bandsNode),
+    el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Courbes d’égaliseur' } }, presets),
+  ], { audio: true });
+
+  return {
+    node,
+    sync(settings, status) {
+      const blocked = isBlocked(status);
+      if (bands.length !== settings.bandCount) rebuild(settings.frequencies);
+      bands.forEach((band, index) => {
+        band.set(settings.gains[index]);
+        band.setDisabled(blocked);
+      });
+      counts.sync(settings);
+      setLocked(lockable, blocked);
+      node.classList.toggle('is-blocked', blocked);
+    },
+  };
+}
+
+/* Vue Paramètres */
+
+function section(title, children, { audio = false, hint = null, className = '' } = {}) {
+  const head = el('div', { class: 'settings-section-head' }, [
+    el('h2', { class: 'section-title', text: title }),
+    audio ? el('span', { class: 'settings-flag', text: BLOCKED_FLAG }) : null,
+  ]);
+  return el('section', { class: `settings-section ${className}`.trim() }, [head, hint ? el('p', { class: 'settings-hint', text: hint }) : null, ...children]);
+}
+
+function switchRow(control, hint) {
+  return el('div', { class: 'switch-row' }, [control.node, el('p', { class: 'settings-hint', text: hint })]);
+}
+
+function playbackPage() {
+  const speed = sliderControl(SPEED_KEY);
+  const pitch = pitchSwitch();
+  const processing = settingSwitch('engine', PROCESSING_LABEL);
+  const meters = settingSwitch('meters', METERS_LABEL);
+  const steps = SPEED_STEPS.map((rate) => pressable('fx-chip', [document.createTextNode(formatRate(rate))], () => update({ rate }), { 'aria-pressed': 'false' }));
+  const quick = {
+    sync(settings) {
+      steps.forEach((button, index) => button.setAttribute('aria-pressed', String(settings.rate === SPEED_STEPS[index])));
+    },
+  };
+  const speedCard = section('Vitesse', [speed.node, el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Vitesses courantes' } }, steps)], { className: 'is-big-dial' });
+  const optionsCard = section('Options', [switchRow(processing, PROCESSING_HINT), switchRow(pitch, PITCH_HINT), switchRow(meters, METERS_HINT)]);
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, optionsCard]), [speed, processing, pitch, meters, quick]);
+}
+
+function effectsPage() {
+  const controls = [];
+  const cards = MODULES.map(({ title, hint, iconName, keys }) => {
+    const sliders = keys.map(sliderControl);
+    controls.push(...sliders);
+    const node = section(title, sliders.map((slider) => slider.node), { audio: true, hint, className: 'fx-unit' });
+    node.querySelector('.settings-section-head').prepend(icon(iconName, 17));
+    controls.push({ sync: (settings, status) => node.classList.toggle('is-blocked', isBlocked(status)) });
+    return node;
+  });
+  const summary = summaryLine('fx-mix-summary');
+  const resetAll = resetButton('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: 'Tout réinitialiser' })]);
+  controls.push(summary);
+  cards.push(section('En cours', [summary.node, resetAll], { className: 'fx-unit' }));
+  return combine(el('div', { class: 'settings-stack is-grid' }, cards), controls);
+}
+
+const SIGNATURE_BARS = [
+  { label: 'Vitesse', level: (values) => Math.abs((values.rate ?? RANGES.rate.neutral) - RANGES.rate.neutral) / ((values.rate ?? 1) < 1 ? RANGES.rate.neutral - RANGES.rate.min : RANGES.rate.max - RANGES.rate.neutral) },
+  { label: 'Graves', level: (values) => (values.bass ?? 0) / RANGES.bass.max },
+  { label: 'Réverb', level: (values) => values.reverb ?? 0 },
+  { label: 'Écho', level: (values) => values.echo ?? 0 },
+  { label: '8D', level: (values) => values.pan8d ?? 0 },
+  { label: 'Filtre', level: (values) => values.lowpass ?? 0 },
+];
+
+// Aperçu d'un mix : une barre par effet, d'autant plus haute que l'effet est poussé.
+function signature() {
+  const bars = SIGNATURE_BARS.map(({ label }) => el('i', { attrs: { title: label } }));
+  const node = el('span', { class: 'mix-sig', attrs: { 'aria-hidden': 'true' } }, bars);
+  return {
+    node,
+    set(values) {
+      bars.forEach((bar, index) => bar.style.setProperty('--level', clamp(SIGNATURE_BARS[index].level(values), 0, 1).toFixed(3)));
+    },
+  };
+}
+
+function mixCard(mix, index, { onApply, actions = [] }) {
+  const sig = signature();
+  sig.set(mix.values);
+  const main = pressable('mix-card-main', [
+    sig.node,
+    el('span', { class: 'fx-card-name', text: mix.name }),
+    el('span', { class: 'fx-card-detail', text: presetSummary(mix.values) }),
+  ], onApply, { 'aria-pressed': 'false' });
+  const node = el('div', { class: 'mix-card' }, [main, actions.length ? el('div', { class: 'mix-card-actions' }, actions) : null]);
+  node.style.setProperty('--i', index);
+  return { node, main, mix };
+}
+
+function mixPage() {
+  const current = signature();
+  const summary = summaryLine('fx-mix-summary');
+  const dice = icon('dice', 17);
+  const generate = pressable('button fx-generate', [dice, el('span', { text: 'Générer un mix' })], () => {
+    generateMix();
+    replay(dice, 'is-rolling');
+    replay(summary.node, 'is-fresh');
+  });
+  const resetAll = resetButton('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: 'Remettre à zéro' })]);
+  const nameInput = el('input', { class: 'mix-name', attrs: { type: 'text', maxlength: '32', placeholder: 'Nom du mix', 'aria-label': 'Nom du mix à enregistrer' } });
+  const saveButton = el('button', { class: 'fx-ghost', attrs: { type: 'submit' } }, [icon('plus', 15), el('span', { text: 'Enregistrer' })]);
+  const saveForm = el('form', { class: 'mix-save', attrs: { novalidate: true } }, [nameInput, saveButton]);
+  saveForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!saveMix(nameInput.value)) {
+      replay(nameInput, 'is-shaking');
+      nameInput.focus();
+      return;
+    }
+    nameInput.value = '';
+  });
+
+  const mineGrid = el('div', { class: 'mix-grid' });
+  const mineEmpty = el('p', { class: 'settings-hint', text: 'Aucun mix enregistré. Règle tes effets ou génère un mix, donne-lui un nom, puis enregistre-le : il apparaîtra ici.' });
+  const mineHint = el('p', { class: 'settings-hint', text: 'Clique pour l’appliquer. Pour le modifier : applique-le, change les effets, puis remplace-le.' });
+  const builtIn = PRESETS.map((preset, index) => mixCard(preset, index, { onApply: () => applyPreset(preset.id) }));
+  let mine = [];
+  let mineKey = null;
+
+  async function confirmRemoval(mix) {
+    const confirmed = await openDialog({ title: `Supprimer « ${mix.name} » ?`, message: 'Le mix est retiré de la liste. Les effets en cours ne changent pas.', confirmLabel: 'Supprimer', danger: true });
+    if (confirmed) removeMix(mix.id);
+  }
+
+  function rebuildMine(list) {
+    mine = list.map((mix, index) => mixCard(mix, index, {
+      onApply: () => applyMix(mix.id),
+      actions: [
+        pressable('mix-action', [icon('refresh', 14)], () => overwriteMix(mix.id), { title: 'Remplacer par les effets en cours', 'aria-label': `Remplacer ${mix.name} par les effets en cours` }),
+        pressable('mix-action', [icon('trash', 14)], () => confirmRemoval(mix), { title: 'Supprimer', 'aria-label': `Supprimer ${mix.name}` }),
+      ],
+    }));
+    mineGrid.replaceChildren(...mine.map((card) => card.node));
+    mineGrid.hidden = mine.length === 0;
+    mineEmpty.hidden = mine.length > 0;
+    mineHint.hidden = mine.length === 0;
+  }
+
+  const node = el('div', { class: 'settings-stack' }, [
+    section('Mix en cours', [
+      el('div', { class: 'mix-current' }, [current.node, summary.node]),
+      el('div', { class: 'fx-mix' }, [generate, resetAll, saveForm]),
+    ], { hint: 'Règle les effets, ou tire un mix au hasard, puis garde-le sous un nom.' }),
+    section('Mes mix', [mineHint, mineEmpty, mineGrid]),
+    section('Préréglages', [el('div', { class: 'mix-grid' }, builtIn.map((card) => card.node))]),
+  ]);
+
+  return {
+    node,
+    sync(settings, status) {
+      summary.sync(settings, status);
+      current.set(settings);
+      const list = listMixes();
+      const key = JSON.stringify(list);
+      if (key !== mineKey) {
+        mineKey = key;
+        rebuildMine(list);
+      }
+      for (const card of [...builtIn, ...mine]) card.main.setAttribute('aria-pressed', String(matchesPreset(settings, card.mix)));
+      saveForm.classList.toggle('is-full', !canSaveMix());
+    },
+  };
+}
+
+function statusText(status) {
+  if (!status.linked) return STATUS_UNLINKED;
+  return STATUS_TEXTS[status.audio] ?? STATUS_TEXTS.idle;
+}
+
+function factRow(label) {
+  const value = el('span', { class: 'fact-value' });
+  return { value, node: el('div', { class: 'fact-row' }, [el('span', { class: 'fact-label', text: label }), value]) };
+}
+
+function enginePage() {
+  const text = el('span');
+  const line = el('p', { class: 'settings-status', attrs: { role: 'status' } }, [el('span', { class: 'settings-status-dot' }), text]);
+  const noticeText = el('p', { class: 'settings-notice-text' });
+  const retry = pressable('fx-ghost', [icon('reset', 15), el('span', { text: 'Réessayer' })], retryAudio);
+  const notice = el('div', { class: 'notice', attrs: { role: 'note' } }, [icon('alert', 18), el('div', { class: 'settings-notice-body' }, [noticeText, retry])]);
+  const linked = factRow('Lecteur');
+  const rate = factRow('Vitesse appliquée');
+  const effects = factRow('Effets en cours');
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('État', [line, notice]),
+      section('Détails', [el('div', { class: 'fact-list' }, [linked.node, rate.node, effects.node])], { hint: 'Le moteur capte le son du lecteur, applique les effets et le rejoue aussitôt. Rien n’est enregistré.' }),
+    ]),
+    sync(settings, status) {
+      if (!settings.engine) {
+        line.dataset.state = 'idle';
+        line.hidden = false;
+        notice.hidden = true;
+        text.textContent = 'Traitement audio désactivé';
+        linked.value.textContent = '—';
+        rate.value.textContent = '—';
+        effects.value.textContent = 'Coupés';
+        return;
+      }
+      line.dataset.state = status.linked ? status.audio : 'unlinked';
+      text.textContent = statusText(status);
+      line.hidden = isBlocked(status);
+      notice.hidden = !isBlocked(status);
+      noticeText.textContent = blockedTexts(status).notice;
+      retry.hidden = status.reason !== 'denied';
+      linked.value.textContent = status.linked ? 'Relié' : 'En attente d’un titre';
+      rate.value.textContent = Number.isFinite(status.rate) ? formatRate(status.rate) : '—';
+      effects.value.textContent = summarize();
+    },
+  };
+}
+
+const PLAN_LABELS = { premium: 'Premium', free: 'Gratuit', open: 'Gratuit' };
+const HTTPS = 'https://';
+
+function regionName(code) {
+  try {
+    return new Intl.DisplayNames(['fr'], { type: 'region' }).of(code) ?? code;
+  } catch {
+    return code;
+  }
+}
+
+function accountPage(onLogout, profile) {
+  const avatar = el('span', { class: 'profile-avatar' }, [icon('user', 30)]);
+  const name = el('span', { class: 'profile-name', text: 'Compte Spotify' });
+  const mail = el('span', { class: 'profile-mail', text: 'Chargement…' });
+  const facts = el('div', { class: 'fact-list' });
+  const logout = pressable('fx-ghost is-danger', [icon('logout', 16), el('span', { text: 'Se déconnecter' })], () => onLogout?.());
+
+  function fill(user) {
+    name.textContent = user.display_name || user.id || 'Compte Spotify';
+    mail.textContent = user.email || 'Adresse non communiquée par Spotify';
+    const url = user.images?.find((image) => typeof image?.url === 'string' && image.url.startsWith(HTTPS))?.url;
+    if (url) {
+      const image = el('img', { attrs: { src: url, alt: '', decoding: 'async' } });
+      image.addEventListener('load', () => avatar.replaceChildren(image));
+    }
+    const rows = [
+      ['Abonnement', PLAN_LABELS[user.product] ?? user.product],
+      ['Pays', user.country ? regionName(user.country) : null],
+      ['Abonnés', Number.isFinite(user.followers?.total) ? user.followers.total.toLocaleString('fr-FR') : null],
+      ['Identifiant', user.id],
+    ].filter(([, value]) => value);
+    facts.replaceChildren(...rows.map(([label, value]) => {
+      const row = factRow(label);
+      row.value.textContent = value;
+      return row.node;
+    }));
+  }
+
+  Promise.resolve(profile).then((user) => {
+    if (user) fill(user);
+    else mail.textContent = 'Profil indisponible';
+  }).catch(() => {
+    mail.textContent = 'Profil indisponible';
+  });
+
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Compte Spotify', [el('div', { class: 'profile' }, [avatar, el('div', { class: 'profile-text' }, [name, mail])]), facts], { className: 'is-profile' }),
+      section('Déconnexion', [logout], { hint: `Efface la session de ${THIS_DEVICE}. Tes playlists, tes mix et tes réglages restent en place.` }),
+    ]),
+  };
+}
+
+const CLIENT_ID_LENGTH = 32;
+const APP_NAME_LENGTH = 40;
+const APP_ID_EDGE = [6, 4];
+const SPOTIFY_DASHBOARD = 'developer.spotify.com/dashboard';
+const APP_STEPS = [
+  `Ouvre ${SPOTIFY_DASHBOARD} dans ton navigateur et crée une app.`,
+  'Dans « Redirect URIs », colle l’adresse ci-dessous.',
+  'Coche « Web API » et « Web Playback SDK », puis enregistre.',
+  'Copie le « Client ID » de l’app et ajoute-le ici. Aucun secret n’est demandé.',
+];
+
+const shortClientId = (id) => `${id.slice(0, APP_ID_EDGE[0])}…${id.slice(-APP_ID_EDGE[1])}`;
+
+// Le lecteur et les jetons appartiennent à l'app Spotify en cours : en changer repart d'une page neuve.
+async function changeSpotifyApp(type, fields) {
+  const state = await request(type, fields);
+  if (state.error) {
+    notify(state.error);
+    return state;
+  }
+  location.reload();
+  return state;
+}
+
+export async function addSpotifyApp() {
+  const values = await openDialog({
+    title: 'Ajouter une app Spotify',
+    message: `Le Client ID se trouve dans le tableau de bord développeur de Spotify (${SPOTIFY_DASHBOARD}).`,
+    confirmLabel: 'Ajouter et utiliser',
+    fields: [
+      { name: 'clientId', label: 'Client ID', value: '', maxLength: CLIENT_ID_LENGTH, required: true },
+      { name: 'name', label: 'Nom (facultatif)', value: '', maxLength: APP_NAME_LENGTH },
+    ],
+  });
+  if (values) await changeSpotifyApp('app_add', { client_id: values.clientId, name: values.name });
+}
+
+export const listSpotifyApps = () => request('apps');
+export const useSpotifyApp = (clientId) => changeSpotifyApp('app_use', { client_id: clientId });
+
+function spotifyAppRow(app, index) {
+  const actions = [];
+  if (app.active) actions.push(el('span', { class: 'app-flag' }, [icon('check', 13), el('span', { text: 'Utilisée' })]));
+  else actions.push(pressable('fx-ghost app-use', [el('span', { text: 'Utiliser' })], () => useSpotifyApp(app.clientId), { 'aria-label': `Utiliser ${app.name}` }));
+  if (!app.builtIn) {
+    actions.push(pressable('mix-action', [icon('trash', 14)], async () => {
+      const confirmed = await openDialog({
+        title: `Retirer « ${app.name} » ?`,
+        message: app.active ? `Sa session est effacée de ${THIS_DEVICE} et SpotiRust repasse sur l’app fournie.` : `Sa session est effacée de ${THIS_DEVICE}.`,
+        confirmLabel: 'Retirer',
+        danger: true,
+      });
+      if (!confirmed) return;
+      if (app.active) changeSpotifyApp('app_remove', { client_id: app.clientId });
+      else request('app_remove', { client_id: app.clientId }).then((state) => (state.error ? notify(state.error) : app.onRemoved(state)));
+    }, { title: 'Retirer', 'aria-label': `Retirer ${app.name}` }));
+  }
+  const row = el('div', { class: app.active ? 'app-row is-active' : 'app-row' }, [
+    el('span', { class: 'app-mark' }, [icon('link', 16)]),
+    el('div', { class: 'app-text' }, [el('span', { class: 'app-name', text: app.name }), el('span', { class: 'app-id', text: shortClientId(app.clientId) })]),
+    el('div', { class: 'app-actions' }, actions),
+  ]);
+  row.style.setProperty('--index', index);
+  return row;
+}
+
+function spotifyAppsPage() {
+  const list = el('div', { class: 'app-list' });
+  const state = el('p', { class: 'settings-hint', attrs: { role: 'status' } });
+  const login = pressable('fx-ghost', [icon('link', 16), el('span', { text: 'Se connecter avec cette app' })], () => send('login'));
+  const add = pressable('fx-ghost', [icon('plus', 16), el('span', { text: 'Ajouter une app' })], () => addSpotifyApp());
+  const uri = el('span', { class: 'fact-value' });
+  const copy = pressable('mix-action', [icon('copy', 14)], async () => {
+    try {
+      await writeClipboard(uri.textContent);
+      notify('Adresse copiée');
+    } catch {
+      notify('Copie impossible : sélectionne l’adresse à la main');
+    }
+  }, { title: 'Copier', 'aria-label': 'Copier l’adresse de redirection' });
+
+  function fill(data) {
+    if (!Array.isArray(data?.apps)) return;
+    list.replaceChildren(...data.apps.map((app, index) => spotifyAppRow({ ...app, onRemoved: fill }, index)));
+    uri.textContent = data.redirectUri;
+    login.hidden = data.loggedIn;
+    state.textContent = data.loggedIn ? 'L’app utilisée est reliée à ton compte Spotify.' : 'L’app utilisée n’est pas encore reliée à ton compte : connecte-toi pour t’en servir.';
+    const full = data.apps.length > data.max;
+    add.setAttribute('aria-disabled', String(full));
+    add.tabIndex = full ? -1 : 0;
+  }
+
+  listSpotifyApps().then(fill);
+
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Apps enregistrées', [list, state, el('div', { class: 'app-buttons' }, [login, add])], {
+        hint: 'SpotiRust parle à Spotify au nom d’une app développeur. Tu peux en enregistrer plusieurs et passer de l’une à l’autre ; chacune garde sa propre connexion. Changer d’app recharge SpotiRust.',
+      }),
+      section('Créer ta propre app', [
+        el('ol', { class: 'app-steps' }, APP_STEPS.map((text) => el('li', { text }))),
+        el('div', { class: 'fact-row app-uri' }, [el('span', { class: 'fact-label', text: 'Redirect URI' }), uri, copy]),
+      ], { hint: 'Une app à toi a son propre quota de requêtes : elle ne dépend plus de l’app fournie.' }),
+    ]),
+  };
+}
+
+function themePreview() {
+  return el('div', { class: 'theme-preview', attrs: { 'aria-hidden': 'true' } }, [
+    el('div', { class: 'theme-preview-side' }, [el('i'), el('i', { class: 'is-on' }), el('i')]),
+    el('div', { class: 'theme-preview-main' }, [
+      el('span', { class: 'theme-preview-title' }),
+      el('span', { class: 'theme-preview-play' }, [icon('play', 13)]),
+      el('span', { class: 'theme-preview-bar' }, [el('i')]),
+    ]),
+  ]);
+}
+
+function appearancePage() {
+  const swatch = (label, onClick, extraClass = '') => el('button', { class: `thumb-choice ${extraClass}`.trim(), text: extraClass ? '' : label, attrs: { type: 'button', title: label, 'aria-label': label, 'aria-pressed': 'false' }, on: { click: onClick } });
+  const accents = ACCENTS.map(({ label, color }) => {
+    const button = swatch(label, () => change({ accent: color }), 'is-tint');
+    button.style.setProperty('--tint', color);
+    return button;
+  });
+  const picker = el('input', { class: 'theme-picker', attrs: { type: 'color', 'aria-label': 'Couleur personnalisée' } });
+  const custom = el('label', { class: 'thumb-choice theme-custom' }, [el('span', { text: 'Autre couleur' }), picker]);
+  const bases = BASES.map((base) => {
+    const button = swatch(base.label, () => change({ base: base.id }), 'is-tint is-base');
+    button.style.setProperty('--tint', base.raised);
+    return button;
+  });
+
+  const basePicker = el('input', { class: 'theme-picker', attrs: { type: 'color', 'aria-label': 'Couleur de fond personnalisée' } });
+  const customBase = el('label', { class: 'thumb-choice theme-custom' }, [el('span', { text: 'Autre couleur' }), basePicker]);
+
+  function show(theme) {
+    accents.forEach((button, index) => button.setAttribute('aria-pressed', String(ACCENTS[index].color === theme.accent)));
+    bases.forEach((button, index) => button.setAttribute('aria-pressed', String(BASES[index].id === theme.base)));
+    custom.classList.toggle('is-on', !ACCENTS.some((accent) => accent.color === theme.accent));
+    picker.value = theme.accent;
+    customBase.classList.toggle('is-on', theme.base === CUSTOM_BASE);
+    if (theme.baseColor) basePicker.value = theme.baseColor;
+  }
+
+  function change(patch) {
+    show(writeTheme(patch));
+  }
+
+  picker.addEventListener('input', () => change({ accent: picker.value.toLowerCase() }));
+  basePicker.addEventListener('input', () => change({ base: CUSTOM_BASE, baseColor: basePicker.value.toLowerCase() }));
+  show(readTheme());
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Aperçu', [themePreview()]),
+      section('Couleur d’accent', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Couleur d’accent' } }, [...accents, custom])], { hint: 'Boutons, lecture en cours et éléments actifs.' }),
+      section('Ambiance du fond', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Ambiance du fond' } }, [...bases, customBase])], { hint: 'La teinte sombre des panneaux et du fond. Une couleur libre est assombrie pour garder le texte lisible.' }),
+    ]),
+  };
+}
+
+const STAGE_TEXTS = {
+  pulse: 'Fond qui pulse avec le son',
+  pulseHint: 'Le fond s’éclaircit selon le niveau sonore réel. C’est l’option la plus gourmande : environ 100 Mo de plus tant que le plein écran est ouvert en lecture. Sans effet sur un fond uni ou si macOS réduit les animations.',
+  windowFull: 'Passer la fenêtre en plein écran',
+  windowFullHint: 'À l’ouverture, la fenêtre occupe tout l’écran du Mac ; elle revient à sa taille en fermant.',
+  backdropHint: 'Le fond uni est le plus léger : pas d’image floutée à composer.',
+  dimHint: 'Plus le fond est sombre, plus les paroles sont lisibles.',
+};
+
+function choiceRow(label, options, onPick) {
+  const buttons = options.map((option) => pressable('fx-chip', [document.createTextNode(option.label)], () => onPick(option.id), { 'aria-pressed': 'false' }));
+  return {
+    node: el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': label } }, buttons),
+    show: (id) => buttons.forEach((button, index) => button.setAttribute('aria-pressed', String(options[index].id === id))),
+  };
+}
+
+function stageSwitch(label, key, change) {
+  const node = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: label }),
+  ], () => change({ [key]: node.getAttribute('aria-checked') !== 'true' }), { role: 'switch', 'aria-checked': 'false' });
+  return { node, show: (prefs) => node.setAttribute('aria-checked', String(prefs[key])) };
+}
+
+function stagePage() {
+  const change = (patch) => show(writeStagePrefs(patch));
+  const pulse = stageSwitch(STAGE_TEXTS.pulse, 'pulse', change);
+  const windowFull = stageSwitch(STAGE_TEXTS.windowFull, 'windowFull', change);
+  const level = createSlider({ label: 'Intensité', ariaLabel: 'Intensité de la pulsation', ...STAGE_RANGES.pulseLevel, format: formatPercent, onChange: (pulseLevel) => change({ pulseLevel }) });
+  const dim = createSlider({ label: 'Assombrissement', ariaLabel: 'Assombrissement du fond', ...STAGE_RANGES.dim, format: formatPercent, onChange: (value) => change({ dim: value }) });
+  const backdrops = choiceRow('Fond', BACKDROPS, (backdrop) => change({ backdrop }));
+  const sizes = choiceRow('Taille des paroles', TEXT_SIZES, (textSize) => change({ textSize }));
+  const restore = pressable('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: 'Réglages d’origine' })], () => show(resetStagePrefs()));
+
+  function show(prefs) {
+    pulse.show(prefs);
+    windowFull.show(prefs);
+    level.set(prefs.pulseLevel);
+    dim.set(prefs.dim);
+    backdrops.show(prefs.backdrop);
+    sizes.show(prefs.textSize);
+    const covered = prefs.backdrop === BACKDROP_COVER;
+    level.setDisabled(!prefs.pulse || !covered);
+    dim.setDisabled(!covered);
+  }
+
+  show(readStagePrefs());
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Pulsation', [switchRow(pulse, STAGE_TEXTS.pulseHint), level.node]),
+      section('Fond', [backdrops.node, dim.node], { hint: `${STAGE_TEXTS.backdropHint} ${STAGE_TEXTS.dimHint}` }),
+      section('Paroles', [sizes.node], { hint: 'Taille du texte des paroles en plein écran.' }),
+      section('Fenêtre', [switchRow(windowFull, STAGE_TEXTS.windowFullHint), restore]),
+    ]),
+  };
+}
+
+const TOAST_TEXTS = {
+  enabled: 'Annoncer chaque changement de titre',
+  enabledHint: 'Une pastille apparaît en haut à droite de l’écran avec la pochette, le titre et l’artiste, puis repart au bout de 3 secondes. Elle bascule si le titre change pendant qu’elle est là.',
+  pinned: 'Toujours affichée',
+  pinnedHint: 'La pastille reste à l’écran avec le titre en cours au lieu de repartir.',
+  avoidFront: 'Masquer quand SpotiRust est au premier plan',
+  avoidFrontHint: 'Inutile d’annoncer un titre que tu as déjà sous les yeux.',
+  hoverHint: 'Elle ne capte jamais la souris : au survol elle devient transparente et tes clics passent à travers.',
+  preview: 'Tester',
+  previewIdle: 'Lance un titre pour tester la pastille.',
+};
+
+function toastPage() {
+  const change = (patch) => show(writeToastPrefs(patch));
+  const enabled = stageSwitch(TOAST_TEXTS.enabled, 'enabled', change);
+  const pinned = stageSwitch(TOAST_TEXTS.pinned, 'pinned', change);
+  const avoidFront = stageSwitch(TOAST_TEXTS.avoidFront, 'avoidFront', change);
+  const preview = pressable('fx-ghost', [icon('play', 15), el('span', { text: TOAST_TEXTS.preview })], () => {
+    if (!previewToast()) notify(TOAST_TEXTS.previewIdle);
+  });
+
+  function show(prefs) {
+    for (const control of [enabled, pinned, avoidFront]) control.show(prefs);
+    setLocked([pinned.node, avoidFront.node, preview], !prefs.enabled);
+  }
+
+  show(readToastPrefs());
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Pastille', [switchRow(enabled, TOAST_TEXTS.enabledHint), preview], { hint: TOAST_TEXTS.hoverHint }),
+      section('Comportement', [switchRow(pinned, TOAST_TEXTS.pinnedHint), switchRow(avoidFront, TOAST_TEXTS.avoidFrontHint)]),
+    ]),
+  };
+}
+
+const STORAGE_PREFIX = 'spotirust.';
+const BYTES_PER_KILO = 1024;
+const SIZE_UNITS = ['o', 'Ko', 'Mo', 'Go'];
+const USAGE_REFRESH_MS = 1500;
+const DISK_MIN_SHARE = 0.012;
+const GAUGE_CENTER = 50;
+const GAUGE_RADIUS = 42;
+const SPARK_WIDTH = 200;
+const SPARK_HEIGHT = 44;
+const SPARK_PAD = 4;
+const SPARK_POINTS = 40;
+const FULL_LOAD = 100;
+// Ce que l'app garde dans son stockage local, clé par clé. Les clés absentes de la liste sont regroupées en « Petits réglages ».
+const STORED_ITEMS = [
+  { key: 'spotirust.api-cache', label: 'Réponses de Spotify gardées en cache', clearable: true },
+  { key: 'spotirust.peeks', label: 'Aperçus des playlists Spotify', clearable: true },
+  { key: 'spotirust.thumbStyles', label: 'Miniatures personnalisées', clearable: true },
+  { key: 'spotirust.sidebarOrder', label: 'Ordre des playlists dans la colonne', clearable: true },
+  { key: 'spotirust.bpm', label: 'Tempo des titres déjà écoutés', clearable: true },
+  { key: 'spotirust.history', label: 'Compteur d’écoutes de la Rétrospective', clearable: true },
+  { key: 'spotirust.wrapped', label: 'Historique Spotify importé', clearable: true },
+  { key: 'spotirust.lastPlayback', label: 'Reprise de la dernière lecture', clearable: true },
+  { key: 'spotirust.folders', label: 'Dossiers' },
+  { key: 'spotirust.pinned', label: 'Playlists épinglées' },
+  { key: 'spotirust.fx', label: 'Effets et égaliseur' },
+  { key: 'spotirust.mixes', label: 'Mes mix' },
+  { key: 'spotirust.theme', label: 'Couleurs' },
+  { key: 'spotirust.stage', label: 'Plein écran des paroles' },
+  { key: 'spotirust.toast', label: 'Pastille de titre' },
+];
+// Les dossiers de l'app sur le disque, mesurés par Rust.
+const DISK_ITEMS = [
+  { id: 'cache', label: 'Cache web', hint: 'pochettes, lecteur Spotify, scripts : macOS le vide seul si la place manque' },
+  { id: 'web', label: 'Données web', hint: 'session du lecteur et réglages listés plus bas' },
+  { id: 'settings', label: 'Apps Spotify reliées', hint: 'la liste de tes apps développeur' },
+];
+
+const sizeOf = (key) => new Blob([key, localStorage.getItem(key) ?? '']).size;
+const decimal = (value, digits = 1) => value.toFixed(digits).replace('.', ',');
+
+function formatSize(bytes) {
+  let value = bytes;
+  let unit = 0;
+  while (value >= BYTES_PER_KILO && unit < SIZE_UNITS.length - 1) {
+    value /= BYTES_PER_KILO;
+    unit += 1;
+  }
+  return `${unit ? decimal(value) : value} ${SIZE_UNITS[unit]}`;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+
+function storagePage() {
+  const totalValue = el('span', { class: 'disk-total-value', text: '…' });
+  const totalLabel = el('span', { class: 'disk-total-label', text: 'mesure en cours' });
+  const bar = el('div', { class: 'disk-bar', attrs: { role: 'img', 'aria-label': 'Répartition de la place occupée' } });
+  const legend = el('div', { class: 'disk-legend' });
+  const list = el('div', { class: 'keys-list' });
+  const keysNote = el('p', { class: 'settings-hint' });
+
+  async function refreshDisk() {
+    const disk = await request('usage_disk');
+    const sizes = DISK_ITEMS.map((item) => (Number.isFinite(disk?.[item.id]) ? disk[item.id] : 0));
+    const total = sizes.reduce((sum, bytes) => sum + bytes, 0);
+    bar.replaceChildren(...DISK_ITEMS.map((item, index) => {
+      const part = el('i', { class: `disk-part is-tone-${index + 1}` });
+      part.style.flexGrow = String(total ? Math.max(sizes[index] / total, DISK_MIN_SHARE) : 1);
+      return part;
+    }));
+    legend.replaceChildren(...DISK_ITEMS.map((item, index) => el('div', { class: 'disk-item' }, [
+      el('i', { class: `disk-dot is-tone-${index + 1}` }),
+      el('span', { class: 'disk-item-name', text: item.label }),
+      el('span', { class: 'disk-item-size', text: formatSize(sizes[index]) }),
+      el('span', { class: 'disk-item-hint', text: item.hint }),
+    ])));
+    totalValue.textContent = formatSize(total);
+    totalLabel.textContent = `occupés sur ${THIS_DEVICE}. Aucune musique n’est stockée.`;
+  }
+
+  function keyRow(label, bytes, share, { onClear = null, hint = null } = {}) {
+    const clear = onClear ? pressable('keys-clear', [icon('trash', 14)], onClear, { 'aria-label': `Vider : ${label}`, title: 'Vider' }) : null;
+    const meter = el('i', { class: 'keys-meter' }, [el('b')]);
+    meter.style.setProperty('--share', Math.min(1, Math.max(0, share)).toFixed(3));
+    return el('div', { class: 'keys-row' }, [
+      el('span', { class: 'keys-name' }, [el('span', { text: label }), hint ? el('span', { class: 'keys-hint', text: hint }) : null]),
+      meter,
+      el('span', { class: 'keys-size', text: formatSize(bytes) }),
+      clear ?? el('span', { class: 'keys-clear is-empty' }),
+    ]);
+  }
+
+  function refresh() {
+    const keys = Object.keys(localStorage).filter((key) => key.startsWith(STORAGE_PREFIX));
+    const known = new Set(STORED_ITEMS.map((item) => item.key));
+    const small = keys.filter((key) => !known.has(key));
+    const others = small.reduce((sum, key) => sum + sizeOf(key), 0);
+    const items = STORED_ITEMS.map((item) => ({ ...item, bytes: keys.includes(item.key) ? sizeOf(item.key) : 0 })).sort((first, second) => second.bytes - first.bytes);
+    const largest = Math.max(others, ...items.map((item) => item.bytes), 1);
+    const rows = items.map((item) => keyRow(item.label, item.bytes, item.bytes / largest, {
+      onClear: item.clearable && item.bytes > 0 ? () => {
+        localStorage.removeItem(item.key);
+        refresh();
+      } : null,
+    }));
+    list.replaceChildren(...rows, keyRow('Petits réglages', others, others / largest, { hint: `${small.length} valeurs : volume, tri, dernière page…` }));
+    const total = keys.reduce((sum, key) => sum + sizeOf(key), 0);
+    keysNote.textContent = `${formatSize(total)} dans ${keys.length} réglages, déjà comptés dans « Données web ».`;
+  }
+
+  const reset = pressable('fx-ghost is-danger', [icon('reset', 16), el('span', { text: 'Tout réinitialiser…' })], async () => {
+    const confirmed = await openDialog({
+      title: 'Réinitialiser SpotiRust ?',
+      message: 'Épingles, dossiers, miniatures, effets, mix et couleurs reviennent à zéro. Ton compte et tes playlists Spotify ne sont pas touchés.',
+      confirmLabel: 'Réinitialiser',
+      danger: true,
+    });
+    if (!confirmed) return;
+    for (const key of Object.keys(localStorage).filter((name) => name.startsWith(STORAGE_PREFIX))) localStorage.removeItem(key);
+    location.reload();
+  });
+  return {
+    onShow() {
+      refresh();
+      refreshDisk();
+    },
+    node: el('div', { class: 'settings-stack' }, [
+      section('Sur le disque', [el('p', { class: 'disk-total' }, [totalValue, totalLabel]), bar, legend]),
+      section('Réglages enregistrés', [keysNote, list]),
+      section('Remise à zéro', [reset], { hint: `Efface tout ce que l’app a enregistré sur ${THIS_DEVICE}.` }),
+    ]),
+  };
+}
+
+const PROCESS_LABELS = { app: 'SpotiRust', web: 'Interface et lecteur', gpu: 'Affichage', network: 'Réseau', other: 'Autres assistants' };
+
+// Une carte par mesure : anneau, valeur et courbe des dernières secondes.
+function gauge(label) {
+  const arc = svg('circle', { class: 'gauge-arc', cx: GAUGE_CENTER, cy: GAUGE_CENTER, r: GAUGE_RADIUS, pathLength: 1 });
+  const ring = svg('svg', { class: 'gauge-ring', viewBox: `0 0 ${GAUGE_CENTER * 2} ${GAUGE_CENTER * 2}`, 'aria-hidden': 'true' }, [
+    svg('circle', { class: 'gauge-track', cx: GAUGE_CENTER, cy: GAUGE_CENTER, r: GAUGE_RADIUS }),
+    arc,
+  ]);
+  const area = svg('polygon', { class: 'spark-area' });
+  const line = svg('polyline', { class: 'spark-line' });
+  const spark = svg('svg', { class: 'spark', viewBox: `0 0 ${SPARK_WIDTH} ${SPARK_HEIGHT}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' }, [area, line]);
+  const value = el('span', { class: 'gauge-value', text: '…' });
+  const hint = el('span', { class: 'gauge-hint' });
+  const node = el('div', { class: 'gauge' }, [
+    el('span', { class: 'gauge-label', text: label }),
+    el('div', { class: 'gauge-dial' }, [ring, value]),
+    hint,
+    spark,
+  ]);
+  const samples = [];
+
+  function show(text, share, note, sample) {
+    value.textContent = text;
+    hint.textContent = note;
+    arc.style.strokeDashoffset = String(1 - Math.min(1, Math.max(0, share)));
+    samples.push(sample);
+    if (samples.length > SPARK_POINTS) samples.shift();
+    const top = Math.max(...samples, Number.EPSILON);
+    const step = SPARK_WIDTH / (SPARK_POINTS - 1);
+    const start = (SPARK_POINTS - samples.length) * step;
+    const points = samples.map((entry, index) => `${(start + index * step).toFixed(1)},${(SPARK_HEIGHT - SPARK_PAD - (entry / top) * (SPARK_HEIGHT - SPARK_PAD * 2)).toFixed(1)}`);
+    line.setAttribute('points', points.join(' '));
+    area.setAttribute('points', `${start.toFixed(1)},${SPARK_HEIGHT} ${points.join(' ')} ${SPARK_WIDTH},${SPARK_HEIGHT}`);
+  }
+
+  return { node, show };
+}
+
+function resourcesPage() {
+  const memory = gauge('Mémoire vive');
+  const cpu = gauge('Processeur');
+  const gpu = gauge('Carte graphique');
+  const list = el('div', { class: 'proc-list' });
+  const number = (value) => (Number.isFinite(value) ? value : 0);
+
+  async function refresh() {
+    const live = await request('usage_live');
+    const used = number(live?.memory);
+    const load = number(live?.cpu);
+    const cores = Math.max(1, number(live?.cores));
+    memory.show(formatSize(used), live?.memoryTotal ? used / live.memoryTotal : 0, live?.memoryTotal ? `sur ${formatSize(live.memoryTotal)} du Mac` : '', used);
+    cpu.show(`${decimal(load)} %`, load / (cores * FULL_LOAD), `100 % = un cœur, ${cores} cœurs`, load);
+    if (Number.isFinite(live?.gpuLoad)) gpu.show(`${live.gpuLoad} %`, live.gpuLoad / FULL_LOAD, 'tout le Mac, pas seulement l’app', live.gpuLoad);
+    else gpu.show('—', 0, 'mesure indisponible', 0);
+    const entries = Array.isArray(live?.list) ? live.list : [];
+    const largest = Math.max(...entries.map((entry) => number(entry.memory)), 1);
+    list.replaceChildren(...entries.map((entry) => {
+      const meter = el('i', { class: 'keys-meter' }, [el('b')]);
+      meter.style.setProperty('--share', (number(entry.memory) / largest).toFixed(3));
+      const count = number(entry.count) > 1 ? ` × ${entry.count}` : '';
+      return el('div', { class: 'proc-row' }, [
+        el('span', { class: 'keys-name', text: `${PROCESS_LABELS[entry.kind] ?? PROCESS_LABELS.other}${count}` }),
+        meter,
+        el('span', { class: 'keys-size', text: formatSize(number(entry.memory)) }),
+        el('span', { class: 'keys-size proc-cpu', text: `${decimal(number(entry.cpu))} %` }),
+      ]);
+    }));
+  }
+
+  const node = el('div', { class: 'settings-stack' }, [
+    section('En direct', [el('div', { class: 'gauge-grid' }, [memory.node, cpu.node, gpu.node])]),
+    section('Par processus', [list], { hint: 'L’app tourne en plusieurs processus, comptés ensemble comme dans le Moniteur d’activité.' }),
+  ]);
+  // La mesure ne tourne que page affichée et fenêtre visible, et s'arrête quand les réglages quittent l'écran.
+  let shown = false;
+  const timer = setInterval(() => {
+    if (node.isConnected) {
+      shown = true;
+      if (!node.hidden && !document.hidden) refresh();
+    } else if (shown || !document.querySelector('.settings')) clearInterval(timer);
+  }, USAGE_REFRESH_MS);
+  return { node, onShow: refresh };
+}
+
+const keycaps = (keys) => el('span', { class: 'keys-combo' }, keys.map((key) => el('kbd', { class: 'keycap', text: key })));
+
+const BINDING_HINT = 'Appuie sur les touches…';
+const BINDING_NONE = 'Aucune';
+const BINDING_HELP = 'Clique sur un raccourci puis appuie sur la nouvelle combinaison. Échap annule, Retour arrière le retire.';
+
+function shortcutsPage() {
+  const rows = new Map();
+  const status = el('p', { class: 'keys-hint shortcut-status', attrs: { 'aria-live': 'polite' } });
+  const reset = el('button', { class: 'button is-ghost', text: 'Rétablir les raccourcis par défaut', attrs: { type: 'button' } });
+  let listening = null;
+
+  const paint = (shortcut) => {
+    const keys = keysOf(comboFor(shortcut.id));
+    const button = rows.get(shortcut.id);
+    button.classList.remove('is-listening');
+    button.replaceChildren(keys.length ? keycaps(keys) : el('span', { class: 'shortcut-none', text: BINDING_NONE }));
+    reset.disabled = !isCustom();
+  };
+
+  function stop() {
+    if (!listening) return;
+    document.removeEventListener('keydown', listening.onKey, true);
+    document.body.classList.remove('is-binding');
+    if (rows.get(listening.shortcut.id).isConnected) paint(listening.shortcut);
+    listening = null;
+  }
+
+  function listen(shortcut) {
+    stop();
+    const button = rows.get(shortcut.id);
+    const onKey = (event) => {
+      // La page a été quittée pendant la saisie : on rend le clavier à l'app.
+      if (!button.isConnected) {
+        stop();
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        stop();
+        return;
+      }
+      const combo = event.key === 'Backspace' || event.key === 'Delete' ? null : comboOf(event);
+      // Une touche de modification seule ne finit pas la saisie : on attend la touche qui l'accompagne.
+      if (combo === null && event.key !== 'Backspace' && event.key !== 'Delete') return;
+      try {
+        const taken = combo === null ? clearShortcut(shortcut.id) : assign(shortcut.id, combo);
+        status.textContent = taken ? `« ${taken.label} » n’a plus de raccourci : sa combinaison vient d’être reprise.` : '';
+        if (taken) paint(taken);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+      stop();
+    };
+    listening = { shortcut, onKey };
+    document.body.classList.add('is-binding');
+    document.addEventListener('keydown', onKey, true);
+    button.classList.add('is-listening');
+    button.replaceChildren(el('span', { class: 'shortcut-none', text: BINDING_HINT }));
+  }
+
+  const editable = (shortcut) => {
+    const button = el('button', { class: 'shortcut-bind', attrs: { type: 'button', 'aria-label': `Modifier le raccourci : ${shortcut.label}` }, on: { click: () => (listening?.shortcut === shortcut ? stop() : listen(shortcut)), blur: () => listening?.shortcut === shortcut && stop() } });
+    rows.set(shortcut.id, button);
+    return el('div', { class: 'shortcut-row' }, [el('span', { class: 'keys-name' }, [el('span', { text: shortcut.label })]), button]);
+  };
+  const fixed = (item) => el('div', { class: 'shortcut-row' }, [
+    el('span', { class: 'keys-name' }, [el('span', { text: item.label }), item.note ? el('span', { class: 'keys-hint', text: item.note }) : null]),
+    el('span', { class: 'shortcut-keys' }, [keycaps(item.keys)]),
+  ]);
+
+  const titles = [...new Set(SHORTCUTS.map((shortcut) => shortcut.group))];
+  const groups = titles.map((title) => section(title, [el('div', { class: 'shortcut-list' }, SHORTCUTS.filter((shortcut) => shortcut.group === title).map(editable))]));
+  SHORTCUTS.forEach(paint);
+  reset.addEventListener('click', () => {
+    stop();
+    resetAll();
+    status.textContent = 'Raccourcis par défaut rétablis.';
+    SHORTCUTS.forEach(paint);
+  });
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      el('p', { class: 'keys-hint', text: BINDING_HELP }),
+      ...groups,
+      section('Fixes', [el('div', { class: 'shortcut-list' }, FIXED_SHORTCUTS.map(fixed))]),
+      el('div', { class: 'shortcut-foot' }, [reset, status]),
+    ]),
+  };
+}
+
+const SETTINGS_GROUPS = [
+  { id: 'sound', label: 'Son' },
+  { id: 'look', label: 'Apparence' },
+  { id: 'keys', label: 'Clavier' },
+  { id: 'storage', label: 'Données' },
+  { id: 'account', label: 'Compte' },
+];
+const TREE_ROW = 34;
+let lastSettingsPage = { group: SETTINGS_GROUPS[0].id, index: 0 };
+
+function settingsPages(onLogout, profile) {
+  return {
+    sound: [
+      { title: 'Lecture', intro: 'Vitesse de lecture, hauteur et jauges de la barre de lecture.', ...playbackPage() },
+      { title: 'Effets', intro: 'Graves, réverbération, écho, 8D et filtre, appliqués en direct.', ...effectsPage() },
+      { title: 'Égaliseur', intro: 'Le niveau de chaque bande de fréquences, avec des courbes prêtes.', ...combineStack(equalizerSection()) },
+      { title: 'Mix', intro: 'Des ensembles d’effets prêts à l’emploi, et les tiens.', ...mixPage() },
+      { title: 'Moteur audio', intro: 'L’état du moteur qui applique les effets au son du lecteur.', ...enginePage() },
+    ],
+    look: [
+      { title: 'Couleurs', intro: 'L’accent et l’ambiance de toute l’interface.', ...appearancePage() },
+      { title: 'Plein écran', intro: 'L’affichage plein écran de la pochette et des paroles : fond, pulsation, taille du texte.', ...stagePage() },
+      { title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() },
+    ],
+    keys: [{ title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() }],
+    storage: [
+      { title: 'Stockage', intro: `Ce que SpotiRust garde sur ${THIS_DEVICE}, et de quoi le vider.`, ...storagePage() },
+      { title: 'Ressources', intro: `Ce que SpotiRust consomme en ce moment : mémoire${IS_MAC ? ', processeur et carte graphique' : ' et processeur'}.`, ...resourcesPage() },
+    ],
+    account: [
+      { title: 'Session', intro: 'Le compte Spotify relié à cette app.', ...accountPage(onLogout, profile) },
+      { title: 'App Spotify', intro: 'L’app développeur Spotify par laquelle passent la connexion et les requêtes.', ...spotifyAppsPage() },
+    ],
+  };
+}
+
+function combineStack(control) {
+  return { node: el('div', { class: 'settings-stack' }, [control.node]), sync: control.sync };
+}
+
+// Menu en arbre des paramètres, toujours déplié : chaque catégorie part d'un tronc, ses pages en sont les branches.
+function settingsTree(groups, onPick) {
+  const entries = SETTINGS_GROUPS.map(({ id, label }) => {
+    const leaves = groups[id].map((entry, index) => pressable('tree-leaf', [el('span', { text: entry.title })], () => onPick(id, index)));
+    const head = pressable('tree-head', [el('span', { class: 'tree-mark' }), el('span', { text: label })], () => onPick(id, 0));
+    return { id, head, leaves, node: el('div', { class: 'tree-group' }, [head, el('div', { class: 'tree-leaves' }, leaves)]) };
+  });
+
+  function show(groupId, leafIndex) {
+    for (const entry of entries) {
+      const open = entry.id === groupId;
+      entry.head.setAttribute('aria-current', String(open));
+      entry.leaves.forEach((leaf, index) => {
+        leaf.classList.toggle('is-active', open && index === leafIndex);
+        leaf.classList.toggle('is-above', open && index < leafIndex);
+      });
+    }
+  }
+
+  const node = el('nav', { class: 'settings-tree', attrs: { 'aria-label': 'Catégories des paramètres' } }, entries.map((entry) => entry.node));
+  node.style.setProperty('--tree-row', `${TREE_ROW}px`);
+  return { node, show };
+}
+
+// Paramètres : catégories à gauche, une seule page affichée à droite.
+export function renderSettings(view, { onLogout, tab = null, profile = null } = {}) {
+  const groups = settingsPages(onLogout, profile);
+  const pages = Object.values(groups).flat();
+  const kind = el('div', { class: 'settings-page-kind' });
+  const title = el('h1', { class: 'settings-page-title' });
+  const intro = el('p', { class: 'settings-page-intro' });
+  const body = el('div', { class: 'settings-page-body' }, pages.map((entry) => entry.node));
+  const page = el('div', { class: 'settings-page' }, [el('header', { class: 'settings-page-head' }, [kind, title, intro]), body]);
+
+  function pick(id, index) {
+    const target = groups[id]?.[index] ?? groups[id]?.[0];
+    if (!target) return;
+    lastSettingsPage = { group: id, index: groups[id].indexOf(target) };
+    for (const entry of pages) entry.node.hidden = entry !== target;
+    target.onShow?.();
+    kind.textContent = SETTINGS_GROUPS.find((entry) => entry.id === id).label;
+    title.textContent = target.title;
+    intro.textContent = target.intro;
+    tree.show(id, lastSettingsPage.index);
+    replay(page, 'is-entering');
+    view.parentElement?.scrollTo({ top: 0 });
+  }
+
+  const tree = settingsTree(groups, pick);
+  const root = el('div', { class: 'settings' }, [
+    el('aside', { class: 'settings-side' }, [el('div', { class: 'settings-side-title', text: 'Paramètres' }), tree.node]),
+    page,
+  ]);
+  view.replaceChildren(root);
+  if (SETTINGS_GROUPS.some((entry) => entry.id === tab)) pick(tab, 0);
+  else pick(lastSettingsPage.group, lastSettingsPage.index);
+  return subscribe((settings, status) => {
+    for (const entry of pages) entry.sync?.(settings, status);
+  });
+}
+
+const meterHeight = (level, band) => Math.min(1, Math.max(METER_FLOOR, Math.sqrt(level * METER_BOOSTS[band])));
+let metersLive = false;
+
+function paintMeters(levels) {
+  if (document.hidden) return;
+  const live = levels.some((level) => level > 0);
+  if (live !== metersLive) {
+    metersLive = live;
+    document.documentElement.classList.toggle('has-levels', live);
+    if (!live) {
+      for (const bar of document.querySelectorAll('.bars i[style]')) bar.removeAttribute('style');
+    }
+  }
+  if (!live) return;
+  for (const bars of document.querySelectorAll(METER_TARGETS)) {
+    for (let band = 0; band < bars.children.length; band += 1) bars.children[band].style.transform = `scaleY(${meterHeight(levels[band], band).toFixed(3)})`;
+  }
+}
+
+onLevels(paintMeters);
+player.subscribe((state) => setPlaying(Boolean(state.track) && !state.paused));

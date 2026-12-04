@@ -1,0 +1,1183 @@
+import { request, log } from './bridge.js';
+import { get, put } from './api.js';
+import { recordListening } from './history.js';
+import { effectiveRate, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
+
+const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
+const DEVICE_NAME = 'SpotiRust';
+const INITIAL_VOLUME = 0.7;
+const VOLUME_STORAGE_KEY = 'spotirust.volume';
+const TICK_INTERVAL_MS = 500;
+const VOLUME_CURVE = 3;
+const REPEAT_MODES = ['off', 'context', 'track'];
+const MODE_HOLD_MS = 4000;
+const held = { shuffle: null, repeat: null };
+const MIX_STORAGE_KEY = 'spotirust.mix';
+const MIX_ON = '1';
+const MIX_OFF = '0';
+const MIX_TICK_MS = 100;
+// Enchaînement façon DJ : la fin du titre est coupée, le suivant démarre après son intro,
+// et le tempo monte un peu avant la coupe puis revient à la normale après.
+const MIX_CUT_END_MS = 6000;
+const MIX_OUT_MS = 7000;
+const MIX_SKIP_INTRO_MS = 3000;
+const MIX_IN_MS = 7000;
+const MIX_FLOOR = 0.2;
+const MIX_RATE_PEAK = 1.06;
+// Chaque changement de vitesse coûte une micro-coupure au lecteur : le tempo bouge par paliers, pas en continu.
+const MIX_RATE_STEP = 0.02;
+const MIX_MIN_TRACK_MS = 30000;
+const MIX_GAIN_STEP = 0.004;
+// Au-delà de cet écart de tempo, caler le titre entrant s'entendrait : on casse le rythme (arrêt de platine, roulement) au lieu de le fondre.
+const MIX_SYNC_MAX = 0.08;
+// Durée du fondu : la fin du titre sortant mise en réserve, tirée au hasard pour chaque titre.
+const MIX_RESERVE_MS = [6000, 8000, 10000];
+// Toute fin du titre sortant, sacrifiée : le lecteur change de titre pendant ce temps.
+const MIX_SEAL_MS = 800;
+const MIX_LATE_MS = 1500;
+const MIX_SEAL_GRACE_MS = 4000;
+const MIX_ASK_TIMEOUT_MS = 1000;
+const MIX_RETURN_MS = 8000;
+const MIX_KINDS_SMOOTH = ['blend', 'rise', 'sink', 'echo'];
+const MIX_KINDS_CLASH = ['brake', 'echo'];
+const STAGE_ASKING = 'asking';
+const STAGE_AHEAD = 'ahead';
+const STAGE_SEALED = 'sealed';
+const STAGE_CROSS = 'cross';
+// Ancien compteur d'écoutes, retiré : sa trace est effacée.
+localStorage.removeItem('spotirust.plays');
+const BPM_STORAGE_KEY = 'spotirust.bpm';
+const BPM_CACHE_LIMIT = 500;
+const BPM_MIN_CONFIDENCE = 0.25;
+const BPM_MIN_SAMPLES = 3;
+const BPM_SAVE_EVERY = 5;
+// Le début du titre est encore couvert par l'enchaînement : sa mesure serait celle du mélange.
+const BPM_SETTLE_MS = 20000;
+const RESUME_STORAGE_KEY = 'spotirust.lastPlayback';
+const RESUME_SAVE_INTERVAL_MS = 5000;
+const RESUME_MAX_TEXT = 300;
+const RESUME_MAX_ARTISTS = 10;
+const RESUME_MAX_IMAGES = 4;
+const RESUME_MAX_URIS = 200;
+const RESUME_SKIP_TIMEOUT_MS = 6000;
+const TRACK_URI_PATTERN = /^spotify:track:[0-9A-Za-z]{22}$/;
+const ARTIST_URI_PATTERN = /^spotify:artist:[0-9A-Za-z]{22}$/;
+const CONTEXT_URI_PATTERN = /^spotify:(?:playlist|album|artist):[0-9A-Za-z]{22}$/;
+const IMAGE_URL_PATTERN = /^https:\/\/[a-z0-9.-]+\.(?:scdn\.co|spotifycdn\.com)\//;
+const CONTEXT_REFUSED = [400, 403, 404];
+const STATUS_NOT_FOUND = 404;
+const DEVICE_LOST_PATTERN = /device/i;
+const RECONNECT_TIMEOUT_MS = 8000;
+const RECONNECT_POLL_MS = 100;
+const RECONNECT_FAILED = 'Le lecteur a perdu la connexion à Spotify. Réessaie dans un instant.';
+const PAUSE_RETRY_MS = 500;
+const PAUSE_ATTEMPTS = 8;
+const BACK_WINDOW_MS = 6000;
+const PEEK_STEP_MS = 3000;
+const PEEK_QUEUE_RETRIES = 8;
+const PEEK_QUEUE_RETRY_MS = 300;
+const PEEK_BUSY = 'busy';
+const PEEK_REMOTE = 'remote';
+const ERROR_EVENTS = ['initialization_error', 'authentication_error', 'account_error', 'playback_error'];
+
+const resume = readResume();
+// Liste lancée sans playlist derrière (titres likés, radio, file maison) : gardée pour reprendre au même endroit.
+let playedUris = resume?.uris ?? null;
+const state = {
+  // « pending » : le titre affiché vient de la session précédente et n'est pas encore chargé dans le lecteur.
+  pending: Boolean(resume),
+  ready: false,
+  deviceId: null,
+  paused: true,
+  position: resume?.position ?? 0,
+  duration: resume?.duration ?? 0,
+  track: resume?.track ?? null,
+  context: resume?.context ?? null,
+  shuffle: false,
+  repeat: 'off',
+  volume: readStoredVolume(),
+  mix: localStorage.getItem(MIX_STORAGE_KEY) === MIX_ON,
+  error: null,
+};
+// Enchaînements du Mix : « fade » multiplie le volume réglé sans jamais y toucher, ni l'enregistrer.
+const mix = { timer: null, fade: 1, muted: false, sentGain: null, trackUri: null, fadeInUri: null, blockedUri: null, skipRequested: false, cutUri: null, nextUri: null, plan: null, lastKind: null, stage: null, stageUri: null, factor: 1, askedAt: 0, sealedAt: 0, aheadFrom: 0, crossAt: null, reserveMs: MIX_RESERVE_MS[1] };
+// Lecture éclair : pendant qu'elle dure, l'état affiché est gelé ; « ghostUri » écarte ensuite le titre qu'elle a laissé en pause dans le lecteur.
+const peek = { active: false, overridden: false, ghostUri: null };
+const excerpts = { turn: 0, level: 1, active: false };
+const warm = { active: false, wanted: false };
+const stateWaiters = new Set();
+let lastSdk = null;
+const listeners = new Set();
+const tickListeners = new Set();
+let sdkPlayer = null;
+let lastSync = 0;
+let needsActivation = false;
+let lastResumeSave = 0;
+
+function readStoredVolume() {
+  const stored = Number.parseFloat(localStorage.getItem(VOLUME_STORAGE_KEY));
+  return Number.isFinite(stored) && stored >= 0 && stored <= 1 ? stored : INITIAL_VOLUME;
+}
+
+function isText(value) {
+  return typeof value === 'string' && value.length <= RESUME_MAX_TEXT;
+}
+
+function cleanDuration(value) {
+  return Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+}
+
+function cleanArtists(artists) {
+  if (!Array.isArray(artists)) return [];
+  return artists
+    .filter((artist) => isText(artist?.name))
+    .slice(0, RESUME_MAX_ARTISTS)
+    .map((artist) => ({ name: artist.name, uri: ARTIST_URI_PATTERN.test(artist.uri ?? '') ? artist.uri : null }));
+}
+
+function cleanImages(images) {
+  if (!Array.isArray(images)) return [];
+  return images
+    .filter((image) => typeof image?.url === 'string' && IMAGE_URL_PATTERN.test(image.url))
+    .slice(0, RESUME_MAX_IMAGES)
+    .map((image) => ({ url: image.url, width: cleanDuration(image.width), height: cleanDuration(image.height) }));
+}
+
+function cleanUris(uris) {
+  return Array.isArray(uris) ? uris.filter((uri) => TRACK_URI_PATTERN.test(uri ?? '')).slice(0, RESUME_MAX_URIS) : null;
+}
+
+// Dernier titre de la session précédente : tout ce qui sort du stockage est revalidé avant d'être affiché.
+function readResume() {
+  let stored;
+  try {
+    stored = JSON.parse(localStorage.getItem(RESUME_STORAGE_KEY) ?? 'null');
+  } catch {
+    log('reprise : mémoire illisible');
+    return null;
+  }
+  const duration = cleanDuration(stored?.duration);
+  if (!TRACK_URI_PATTERN.test(stored?.uri ?? '') || !isText(stored.name) || !duration) return null;
+  return {
+    position: Math.min(cleanDuration(stored.position) ?? 0, duration),
+    duration,
+    track: { uri: stored.uri, linkedUri: null, name: stored.name, artists: cleanArtists(stored.artists), album: { name: isText(stored.album) ? stored.album : '', images: cleanImages(stored.images) } },
+    context: CONTEXT_URI_PATTERN.test(stored.contextUri ?? '') ? { uri: stored.contextUri, name: null } : null,
+    uris: cleanUris(stored.uris),
+  };
+}
+
+const listHolds = (track) => Boolean(playedUris?.some((uri) => uri === track?.uri || uri === track?.linkedUri));
+
+function saveResume() {
+  if (excerpts.active || !state.track || !TRACK_URI_PATTERN.test(state.track.uri ?? '')) return;
+  lastResumeSave = performance.now();
+  const snapshot = {
+    uri: state.track.uri,
+    name: state.track.name,
+    artists: cleanArtists(state.track.artists),
+    album: state.track.album?.name ?? '',
+    images: cleanImages(state.track.album?.images),
+    duration: state.duration,
+    position: Math.round(currentPosition()),
+    contextUri: CONTEXT_URI_PATTERN.test(state.context?.uri ?? '') ? state.context.uri : null,
+    uris: listHolds(state.track) ? playedUris : null,
+  };
+  try {
+    localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch (error) {
+    log(`reprise : non enregistrée (${error.name})`);
+  }
+}
+
+// L'oreille perçoit le volume de façon logarithmique : le curseur suit une courbe cubique,
+// sinon presque toute la course utile se joue dans le premier quart.
+const toGain = (position) => position ** VOLUME_CURVE;
+
+// Les écarts infimes ne sont pas envoyés au lecteur, sauf aux deux bouts de la rampe, qui doivent être exacts.
+function sendGain() {
+  const gain = mix.muted ? 0 : toGain(state.volume) * mix.fade;
+  const atEnd = mix.muted || mix.fade === 1 || mix.fade === 0;
+  if (!sdkPlayer || gain === mix.sentGain) return;
+  if (!atEnd && mix.sentGain !== null && Math.abs(gain - mix.sentGain) < MIX_GAIN_STEP) return;
+  mix.sentGain = gain;
+  sdkPlayer.setVolume(gain).catch((error) => log(`mix : volume refusé (${error.name})`));
+}
+
+function setFade(value) {
+  if (value === mix.fade) return;
+  mix.fade = value;
+  sendGain();
+}
+
+// Courbe douce (quart de sinusoïde) : la baisse s'entend peu au début et s'accélère vers la fin.
+const fadeCurve = (ratio) => Math.sin(Math.min(1, Math.max(0, ratio)) * (Math.PI / 2));
+
+// Pas de fondu : mix coupé, pause, répétition d'un titre, titre trop court, ou rampe annulée par l'utilisateur sur ce titre.
+// Sans état du SDK (lecture sur un autre appareil), « pending » ou l'absence de titre l'excluent aussi.
+function canFade() {
+  const uri = state.track?.uri;
+  return state.mix && !state.pending && !state.paused && Boolean(uri) && uri !== mix.blockedUri && state.repeat !== 'track' && state.duration >= MIX_MIN_TRACK_MS;
+}
+
+const ratioOf = (value) => Math.min(1, Math.max(0, value));
+const steppedRate = (progress) => 1 + Math.round(((MIX_RATE_PEAK - 1) * ratioOf(progress)) / MIX_RATE_STEP) * MIX_RATE_STEP;
+
+function setTransition(fade, rate) {
+  setFade(fade);
+  setTransitionRate(rate);
+}
+
+function readTempos() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(BPM_STORAGE_KEY) ?? '[]');
+    return new Map(stored.filter((entry) => Array.isArray(entry) && TRACK_URI_PATTERN.test(entry[0]) && Number.isFinite(entry[1])));
+  } catch {
+    return new Map();
+  }
+}
+
+const tempo = { known: readTempos(), uri: null, samples: [], asked: new Set(), refused: false };
+
+function median(values) {
+  const sorted = values.slice().sort((low, high) => low - high);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+// Le moteur mesure ce qui sort des enceintes : on retire la vitesse de lecture pour garder le tempo propre au titre.
+function recordTempo({ bpm, confidence }) {
+  const uri = state.track?.uri;
+  if (!uri || mix.stage || state.paused || state.pending || peek.active || confidence < BPM_MIN_CONFIDENCE) return;
+  const position = mediaPosition();
+  if (position < BPM_SETTLE_MS || position > state.duration - MIX_CUT_END_MS) return;
+  if (tempo.uri !== uri) {
+    tempo.uri = uri;
+    tempo.samples = [];
+  }
+  tempo.samples.push(bpm / effectiveRate());
+  if (tempo.samples.length < BPM_MIN_SAMPLES) return;
+  tempo.known.delete(uri);
+  tempo.known.set(uri, median(tempo.samples));
+  if ((tempo.samples.length - BPM_MIN_SAMPLES) % BPM_SAVE_EVERY !== 0) return;
+  while (tempo.known.size > BPM_CACHE_LIMIT) tempo.known.delete(tempo.known.keys().next().value);
+  localStorage.setItem(BPM_STORAGE_KEY, JSON.stringify([...tempo.known]));
+}
+
+// Tempo annoncé par Spotify, pour caler un titre jamais écouté. Refusé aux applications récentes : au premier refus, on n'insiste plus.
+async function fetchTempo(uri) {
+  if (tempo.refused || !uri || !TRACK_URI_PATTERN.test(uri) || tempo.known.has(uri) || tempo.asked.has(uri)) return;
+  tempo.asked.add(uri);
+  try {
+    const features = await get(`/v1/audio-features/${uri.split(':')[2]}`);
+    if (Number.isFinite(features?.tempo) && features.tempo > 0 && !tempo.known.has(uri)) tempo.known.set(uri, features.tempo);
+  } catch (error) {
+    tempo.refused = true;
+    log(`mix : tempo Spotify indisponible (${error.status ?? error.name})`);
+  }
+}
+
+function pick(values, except) {
+  const pool = values.filter((value) => value !== except);
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+// Deux tempos à l'octave l'un de l'autre se mixent tels quels : l'écart est ramené entre -30 % et +41 %.
+function tempoRatio(from, to) {
+  let ratio = from / to;
+  while (ratio > Math.SQRT2) ratio /= 2;
+  while (ratio < Math.SQRT1_2) ratio *= 2;
+  return ratio;
+}
+
+// Choisit le fondu : tempos proches, le titre entrant est calé sur le sortant ; trop éloignés, on casse ; inconnus, au hasard sans casse.
+function planTransition(uri) {
+  const from = tempo.known.get(uri) ?? null;
+  const to = tempo.known.get(mix.nextUri) ?? null;
+  const ratio = from && to ? tempoRatio(from, to) : null;
+  const synced = ratio !== null && Math.abs(ratio - 1) <= MIX_SYNC_MAX;
+  const kind = pick(ratio === null || synced ? MIX_KINDS_SMOOTH : MIX_KINDS_CLASH, mix.lastKind);
+  mix.lastKind = kind;
+  return { kind, beatSeconds: from ? 60 / (from * getRate()) : null, rate: synced ? ratio : 1 };
+}
+
+const getRate = () => effectiveRate() / (mix.stage === STAGE_AHEAD || mix.stage === STAGE_SEALED ? mix.factor : 1);
+
+function endStage() {
+  if (mix.stage && mix.stage !== STAGE_ASKING) triggerTransition({ kind: 'cancel' });
+  mix.stage = null;
+  mix.plan = null;
+}
+
+// Demande au lecteur de prendre de l'avance ; le moteur ne compense qu'une fois la vitesse réellement prise.
+function beginAhead(uri, factor) {
+  mix.stage = STAGE_ASKING;
+  mix.stageUri = uri;
+  mix.factor = factor;
+  mix.askedAt = performance.now();
+  setTransitionRate(factor);
+}
+
+onTransitionRate((factor) => {
+  if (mix.stage !== STAGE_ASKING || factor !== mix.factor) return;
+  triggerTransition({ kind: 'preroll', factor });
+  mix.aheadFrom = mediaPosition();
+  mix.stage = STAGE_AHEAD;
+  log(`mix : avance de lecture ×${factor}, ${mix.reserveMs / 1000} s de fondu`);
+});
+
+// Le lecteur arrive au bout du titre et passera seul au suivant (un saut commandé d'ici lui fait lever une erreur) :
+// la réserve finit de se jouer pendant ce temps.
+function seal(uri) {
+  triggerTransition({ kind: 'seal' });
+  mix.stage = STAGE_SEALED;
+  mix.sealedAt = performance.now();
+  mix.plan = planTransition(uri);
+}
+
+function enter(uri) {
+  const plan = mix.plan;
+  const start = () => {
+    if (mix.stage !== STAGE_CROSS || mix.plan !== plan || state.track?.uri !== uri) return;
+    mix.crossAt = performance.now();
+    triggerTransition({ kind: plan.kind, beatSeconds: plan.beatSeconds });
+    log(`mix : fondu ${plan.kind}, vitesse du titre entrant ${plan.rate.toFixed(3)}`);
+  };
+  if (state.position >= MIX_SKIP_INTRO_MS) start();
+  else sdkPlayer.seek(MIX_SKIP_INTRO_MS).catch((error) => log(`mix : saut de l'intro refusé (${error.name})`)).then(start);
+}
+
+// Entre deux titres, le lecteur se dit brièvement en pause : ce n'est pas un geste de l'utilisateur.
+const changingTrack = () => mix.stage === STAGE_SEALED && performance.now() - mix.sealedAt < MIX_SEAL_GRACE_MS;
+
+// Vrai fondu par le moteur. Renvoie false quand il ne s'en occupe pas : le fondu de volume prend alors le relais.
+function nativeTick(uri, position) {
+  if (mix.stage === STAGE_CROSS) {
+    if (mix.crossAt === null) return true;
+    const settled = ratioOf((performance.now() - mix.crossAt - mix.plan.holdMs) / MIX_RETURN_MS);
+    const offset = (mix.plan.rate - 1) * (1 - settled);
+    setTransition(1, settled === 0 ? mix.plan.rate : 1 + Math.round(offset / MIX_RATE_STEP) * MIX_RATE_STEP);
+    if (settled === 1) {
+      mix.stage = null;
+      mix.plan = null;
+    }
+    return true;
+  }
+  if (mix.stage === STAGE_SEALED) return true;
+  if (mix.stage === STAGE_ASKING && performance.now() - mix.askedAt > MIX_ASK_TIMEOUT_MS) {
+    log('mix : le lecteur n’a pas pris la vitesse demandée, fondu simple');
+    endStage();
+    setTransitionRate(1);
+    return false;
+  }
+  if (mix.stage) {
+    if (position >= state.duration - MIX_SEAL_MS && mix.stage === STAGE_AHEAD) seal(uri);
+    return true;
+  }
+  const factor = engineReady() ? aheadFactor() : null;
+  if (!factor || mix.fade < 1 || mix.fadeInUri === uri) return false;
+  const startAt = state.duration - MIX_SEAL_MS - (mix.reserveMs * factor) / (factor - 1);
+  if (position < startAt) return false;
+  if (position > startAt + MIX_LATE_MS) return false;
+  beginAhead(uri, factor);
+  return true;
+}
+
+// Appelé au plus dix fois par seconde : volume et tempo sont recalculés à partir de la position, sans minuterie propre.
+function mixTick() {
+  if (peek.active || changingTrack()) return;
+  if (!canFade()) {
+    if (mix.stage) endStage();
+    setTransition(1, 1);
+    return;
+  }
+  const uri = state.track.uri;
+  const position = mediaPosition();
+  if (nativeTick(uri, position)) return;
+  const cutAt = state.duration - MIX_CUT_END_MS;
+  if (position >= cutAt) {
+    cutToNext(uri);
+    setTransition(MIX_FLOOR, MIX_RATE_PEAK);
+    return;
+  }
+  const leaving = ratioOf((position - (cutAt - MIX_OUT_MS)) / MIX_OUT_MS);
+  if (leaving > 0) {
+    setTransition(1 - (1 - MIX_FLOOR) * fadeCurve(leaving), steppedRate(leaving));
+    return;
+  }
+  if (mix.fadeInUri === uri) {
+    const arriving = ratioOf((position - MIX_SKIP_INTRO_MS) / MIX_IN_MS);
+    setTransition(MIX_FLOOR + (1 - MIX_FLOOR) * fadeCurve(arriving), steppedRate(1 - arriving));
+    return;
+  }
+  setTransition(1, 1);
+}
+
+// Sans moteur : passe au titre suivant avant la vraie fin, le fondu de volume d'entrée suivra.
+function cutToNext(uri) {
+  if (mix.cutUri === uri) return;
+  mix.cutUri = uri;
+  log('mix : fondu simple, passage au titre suivant');
+  sdkPlayer?.nextTrack().catch((error) => log(`mix : passage au titre suivant refusé (${error.name})`));
+}
+
+// Un geste de l'utilisateur (recherche dans le titre, pause) rend aussitôt le son direct et suspend l'enchaînement pour ce titre.
+function cancelFade() {
+  mix.blockedUri = state.track?.uri ?? null;
+  mix.fadeInUri = null;
+  endStage();
+  setTransition(1, 1);
+}
+
+// L'entrée en fondu ne suit qu'un enchaînement naturel : le titre précédent sortait déjà et personne n'a sauté.
+function followTrackChange() {
+  const uri = state.track?.uri ?? null;
+  if (uri === mix.trackUri) return;
+  const natural = state.mix && !mix.skipRequested;
+  if (natural && (mix.stage === STAGE_SEALED || mix.stage === STAGE_AHEAD)) {
+    mix.plan ??= planTransition(mix.trackUri);
+    mix.plan.holdMs = mix.reserveMs;
+    mix.stage = STAGE_CROSS;
+    mix.crossAt = null;
+    mix.fadeInUri = null;
+    setTransition(1, mix.plan.rate);
+    enter(uri);
+  } else {
+    if (mix.stage) {
+      endStage();
+      setTransitionRate(1);
+    }
+    mix.fadeInUri = natural && mix.fade < 1 ? uri : null;
+    if (mix.fadeInUri && state.position < MIX_SKIP_INTRO_MS) {
+      sdkPlayer?.seek(MIX_SKIP_INTRO_MS).catch((error) => log(`mix : saut de l'intro refusé (${error.name})`));
+    }
+  }
+  mix.trackUri = uri;
+  mix.reserveMs = pick(MIX_RESERVE_MS, null);
+  mix.blockedUri = null;
+  mix.cutUri = null;
+  mix.skipRequested = false;
+}
+
+onTempo(recordTempo);
+
+
+// Le mix ne se calcule que pendant la lecture : en pause, un dernier passage rend le son direct puis la minuterie s'arrête.
+function syncMixTimer() {
+  const wanted = state.mix && Boolean(state.track) && !state.paused;
+  if (wanted === (mix.timer !== null)) return;
+  if (wanted) {
+    mix.timer = setInterval(mixTick, MIX_TICK_MS);
+    return;
+  }
+  clearInterval(mix.timer);
+  mix.timer = null;
+  if (state.mix) mixTick();
+}
+
+function watchMix() {
+  syncMixTimer();
+  setMixEngine(state.mix);
+  if (!state.mix) {
+    endStage();
+    setTransition(1, 1);
+  }
+}
+
+export function setMix(enabled) {
+  state.mix = Boolean(enabled);
+  localStorage.setItem(MIX_STORAGE_KEY, state.mix ? MIX_ON : MIX_OFF);
+  watchMix();
+  notify();
+}
+
+function notify() {
+  syncMixTimer();
+  for (const listener of listeners) listener(state);
+}
+
+export function subscribe(listener) {
+  listeners.add(listener);
+  listener(state);
+  return () => listeners.delete(listener);
+}
+
+// Deux fois par seconde pendant la lecture, fenêtre visible : seule la position a bougé.
+export function onTick(listener) {
+  tickListeners.add(listener);
+  return () => tickListeners.delete(listener);
+}
+
+export function getState() {
+  return state;
+}
+
+// Entre deux événements du SDK, la position est extrapolée localement.
+function mediaPosition() {
+  if (state.paused || peek.active) return state.position;
+  return Math.min(state.duration, state.position + (performance.now() - lastSync) * effectiveRate());
+}
+
+// La position est extrapolée depuis le dernier état du lecteur : sans ce recalage, tout le temps
+// déjà écoulé serait recompté à la nouvelle vitesse et les paroles partiraient en avance ou en retard.
+onRateShift(() => {
+  state.position = mediaPosition();
+  lastSync = performance.now();
+});
+
+// Position entendue : pendant l'avance de lecture d'un enchaînement, le lecteur est en avance sur ce qui sort des enceintes.
+export function currentPosition() {
+  const position = mediaPosition();
+  if (mix.stage !== STAGE_AHEAD && mix.stage !== STAGE_SEALED) return position;
+  return mix.aheadFrom + (position - mix.aheadFrom) / mix.factor;
+}
+
+// Sens du dernier changement de titre : un retour vers un titre déjà joué retourne les pochettes à l'envers.
+const trail = { uri: null, before: [], back: false };
+
+function followTrail(sdkState, uri) {
+  const around = sdkState.track_window ?? {};
+  if (uri !== trail.uri) {
+    const pressedBack = performance.now() - wentBackAt < BACK_WINDOW_MS;
+    const returned = trail.before.includes(uri) || (Boolean(trail.uri) && around.next_tracks?.[0]?.uri === trail.uri);
+    trail.back = Boolean(uri) && (pressedBack || returned);
+    trail.uri = uri;
+    log(`changement de titre : ${trail.back ? 'retour' : 'suite'}`);
+    wentBackAt = -Infinity;
+  }
+  trail.before = (around.previous_tracks ?? []).map((track) => track.uri);
+}
+
+function applySdkState(sdkState) {
+  // Tant que rien n'a été lancé, le lecteur n'a pas d'état : le titre repris de la dernière session reste affiché.
+  if (!sdkState && state.pending) return;
+  state.pending = false;
+  if (!sdkState) {
+    state.track = null;
+    state.context = null;
+    state.paused = true;
+    notify();
+    return;
+  }
+  const current = sdkState.track_window?.current_track ?? null;
+  followTrail(sdkState, current?.uri ?? null);
+  state.paused = sdkState.paused;
+  state.position = sdkState.position;
+  state.duration = sdkState.duration;
+  state.shuffle = settled('shuffle', Boolean(sdkState.shuffle));
+  state.repeat = settled('repeat', REPEAT_MODES[sdkState.repeat_mode] ?? 'off');
+  state.track = current && {
+    uri: current.uri,
+    linkedUri: current.linked_from?.uri ?? null,
+    name: current.name,
+    artists: current.artists ?? [],
+    album: current.album ?? null,
+  };
+  mix.nextUri = sdkState.track_window?.next_tracks?.[0]?.uri ?? null;
+  if (state.mix) {
+    fetchTempo(current?.uri);
+    fetchTempo(mix.nextUri);
+  }
+  const contextUri = sdkState.context?.uri ?? null;
+  const contextName = sdkState.context?.metadata?.context_description ?? sdkState.context?.metadata?.name ?? null;
+  state.context = contextUri && { uri: contextUri, name: typeof contextName === 'string' && contextName ? contextName : null };
+  lastSync = performance.now();
+  followTrackChange();
+  if (state.paused && (mix.fade < 1 || mix.stage) && !changingTrack()) cancelFade();
+  saveResume();
+  notify();
+}
+
+function onSdkState(sdkState) {
+  lastSdk = sdkState;
+  for (const waiter of [...stateWaiters]) waiter(sdkState);
+  if (peek.active) return;
+  if (peek.ghostUri) {
+    if (sdkState?.paused && sdkState.context?.uri === peek.ghostUri) return;
+    peek.ghostUri = null;
+  }
+  applySdkState(sdkState);
+}
+
+async function provideToken(callback) {
+  const reply = await request('token');
+  if (reply.token) {
+    callback(reply.token);
+    return;
+  }
+  state.error = reply.error;
+  notify();
+}
+
+function createPlayer() {
+  sdkPlayer = new window.Spotify.Player({
+    name: DEVICE_NAME,
+    getOAuthToken: provideToken,
+    volume: toGain(state.volume),
+    enableMediaSession: true,
+  });
+  for (const name of ERROR_EVENTS) {
+    sdkPlayer.addListener(name, ({ message }) => {
+      log(`sdk ${name}: ${message}`);
+      state.error = name;
+      notify();
+    });
+  }
+  sdkPlayer.addListener('ready', ({ device_id: deviceId }) => {
+    state.ready = true;
+    state.deviceId = deviceId;
+    state.error = null;
+    log('sdk ready');
+    notify();
+    prewarm();
+  });
+  sdkPlayer.addListener('not_ready', () => {
+    state.ready = false;
+    notify();
+  });
+  sdkPlayer.addListener('autoplay_failed', () => {
+    needsActivation = true;
+  });
+  sdkPlayer.addListener('player_state_changed', onSdkState);
+  watchMix();
+  sdkPlayer.connect().then((connected) => {
+    if (!connected) log('sdk connect refused');
+  });
+  let lastTick = performance.now();
+  setInterval(() => {
+    const now = performance.now();
+    const elapsed = now - lastTick;
+    lastTick = now;
+    if (state.paused || peek.active) return;
+    if (!state.pending && !excerpts.active) recordListening(state.track, elapsed);
+    if (!document.hidden) for (const listener of tickListeners) listener(state);
+    if (performance.now() - lastResumeSave > RESUME_SAVE_INTERVAL_MS) saveResume();
+  }, TICK_INTERVAL_MS);
+  window.addEventListener('pagehide', saveResume);
+  // Au réveil du Mac ou au retour du réseau, un lecteur resté déconnecté se rebranche sans attendre un clic.
+  const wake = () => {
+    if (document.visibilityState === 'visible' && !state.ready && !reconnecting) sdkPlayer.connect();
+  };
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('online', wake);
+}
+
+export function start() {
+  if (sdkPlayer) {
+    sdkPlayer.connect();
+    return;
+  }
+  if (document.querySelector(`script[src="${SDK_URL}"]`)) return;
+  window.onSpotifyWebPlaybackSDKReady = createPlayer;
+  if (resume) log(`reprise : dernier titre gardé, ${resume.context ? 'avec sa playlist' : resume.uris ? `avec sa liste de ${resume.uris.length} titres` : 'sans liste'}`);
+  const script = document.createElement('script');
+  script.src = SDK_URL;
+  script.addEventListener('error', () => {
+    state.error = 'sdk_unreachable';
+    notify();
+  });
+  document.head.append(script);
+}
+
+// Appelé à la déconnexion : le dernier titre mémorisé appartient au compte qui s'en va.
+export function stop() {
+  localStorage.removeItem(RESUME_STORAGE_KEY);
+  state.pending = false;
+  sdkPlayer?.disconnect();
+  state.ready = false;
+  state.deviceId = null;
+  state.track = null;
+  state.context = null;
+  state.paused = true;
+  notify();
+}
+
+// WebKit peut exiger un geste de l'utilisateur avant le premier son.
+function activateIfNeeded() {
+  if (!needsActivation || !sdkPlayer) return;
+  sdkPlayer.activateElement();
+  needsActivation = false;
+}
+
+function requireDevice() {
+  if (!state.deviceId) throw new Error('Le lecteur n’est pas encore prêt.');
+  return state.deviceId;
+}
+
+const isDeviceLost = (error) => error?.status === STATUS_NOT_FOUND && DEVICE_LOST_PATTERN.test(error.message ?? '');
+
+// Après une veille ou une longue pause, Spotify oublie l'appareil : on reconnecte le lecteur et on attend son nouvel identifiant.
+let reconnecting = null;
+function reconnect() {
+  reconnecting ??= (async () => {
+    log('lecteur : appareil perdu, reconnexion');
+    sdkPlayer.disconnect();
+    state.ready = false;
+    state.deviceId = null;
+    notify();
+    await sdkPlayer.connect();
+    const deadline = performance.now() + RECONNECT_TIMEOUT_MS;
+    while (!state.ready && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
+    if (!state.ready) throw new Error(RECONNECT_FAILED);
+  })().finally(() => {
+    reconnecting = null;
+  });
+  return reconnecting;
+}
+
+async function withDevice(run) {
+  try {
+    return await run(requireDevice());
+  } catch (error) {
+    if (!sdkPlayer || !isDeviceLost(error)) throw error;
+    await reconnect();
+    return run(requireDevice());
+  }
+}
+
+const sendPlay = (body) => withDevice((device) => put('/v1/me/player/play', { query: { device_id: device }, body }));
+
+export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null } = {}) {
+  activateIfNeeded();
+  mix.skipRequested = true;
+  // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
+  peek.overridden = peek.active;
+  playedUris = contextUri ? null : cleanUris(uris);
+  const body = {};
+  if (contextUri) body.context_uri = contextUri;
+  if (uris) body.uris = uris;
+  if (offsetUri) body.offset = { uri: offsetUri };
+  else if (offsetIndex !== null) body.offset = { position: offsetIndex };
+  if (positionMs !== null) body.position_ms = positionMs;
+  await sendPlay(body);
+}
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+const currentOf = (sdkState) => sdkState?.track_window?.current_track ?? null;
+const playsTrack = (sdkState, uri) => [currentOf(sdkState)?.uri, currentOf(sdkState)?.linked_from?.uri].includes(uri);
+
+function peekError(code) {
+  const error = new Error(`lecture éclair : ${code}`);
+  error.code = code;
+  return error;
+}
+
+function within(promise) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('délai dépassé')), PEEK_STEP_MS);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+function waitForState(test, delay = PEEK_STEP_MS) {
+  return new Promise((resolve, reject) => {
+    const settle = (finish, value) => {
+      clearTimeout(timer);
+      stateWaiters.delete(check);
+      finish(value);
+    };
+    const check = (sdkState) => {
+      if (sdkState && test(sdkState)) settle(resolve, sdkState);
+    };
+    const timer = setTimeout(() => settle(reject, new Error('délai dépassé')), delay);
+    stateWaiters.add(check);
+    check(lastSdk);
+  });
+}
+
+// L'API Web suit le lecteur avec retard : la file est relue tant qu'elle ne commence pas par le titre que le lecteur annonce.
+// Au dernier essai, une file qui a au moins quitté l'ancien titre est acceptée (titre remplacé par un équivalent, par exemple).
+async function readQueue(staleUri = null) {
+  const expected = [currentOf(lastSdk)?.uri, currentOf(lastSdk)?.linked_from?.uri];
+  for (let attempt = 0; ; attempt++) {
+    const queue = await within(get('/v1/me/player/queue'));
+    const tracks = [queue?.currently_playing, ...(queue?.queue ?? [])].filter((item) => item?.type === 'track');
+    const first = tracks[0]?.uri;
+    if (first && expected.includes(first)) return tracks;
+    if (attempt === PEEK_QUEUE_RETRIES) {
+      if (first && staleUri && first !== staleUri) return tracks;
+      throw new Error('file non mise à jour');
+    }
+    await sleep(PEEK_QUEUE_RETRY_MS);
+  }
+}
+
+async function snapshotPlayback() {
+  const current = currentOf(lastSdk);
+  if (!current) return null;
+  const before = {
+    trackUri: current.linked_from?.uri ?? current.uri,
+    contextUri: lastSdk.context?.uri ?? null,
+    position: currentPosition(),
+    paused: lastSdk.paused,
+    shuffle: Boolean(lastSdk.shuffle),
+    uris: null,
+  };
+  // Sans contexte, la suite n'existe que dans la file : elle est relevée pour être relancée telle quelle.
+  if (!before.contextUri) before.uris = (await readQueue()).map((track) => track.uri);
+  return before;
+}
+
+// Une pause demandée pendant qu'un titre charge est ignorée par le lecteur : on la redemande jusqu'à ce qu'elle prenne.
+async function pauseFirmly(test) {
+  for (let attempt = 1; ; attempt++) {
+    await sdkPlayer.pause();
+    try {
+      await waitForState(test, PAUSE_RETRY_MS);
+      return;
+    } catch (error) {
+      if (attempt >= PAUSE_ATTEMPTS) throw error;
+    }
+  }
+}
+
+async function restorePlayback(before) {
+  if (peek.overridden) return;
+  if (!before) {
+    await pauseFirmly((sdkState) => sdkState.paused);
+    return;
+  }
+  const positionMs = Math.round(before.position);
+  const alone = { uris: before.uris?.length ? before.uris : [before.trackUri], position_ms: positionMs };
+  if (before.contextUri) {
+    try {
+      await within(sendPlay({ context_uri: before.contextUri, offset: { uri: before.trackUri }, position_ms: positionMs }));
+    } catch (error) {
+      if (!CONTEXT_REFUSED.includes(error.status)) throw error;
+      await within(sendPlay(alone));
+    }
+  } else {
+    await within(sendPlay(alone));
+  }
+  await waitForState((sdkState) => playsTrack(sdkState, before.trackUri));
+  if (before.paused) {
+    await pauseFirmly((sdkState) => sdkState.paused && playsTrack(sdkState, before.trackUri));
+  }
+}
+
+// La rétrospective joue ses propres extraits : elle relève la lecture en cours à l'ouverture et la remet en sortant.
+// Chaque changement passe par un fondu : le son descend, le titre change, le son remonte.
+const EXCERPT_FADE_OUT_MS = 420;
+const EXCERPT_FADE_IN_MS = 1100;
+const EXCERPT_FADE_STEP_MS = 40;
+// Le lecteur met parfois plusieurs secondes à annoncer le nouveau titre : passé ce délai, le son remonte quand même.
+const EXCERPT_LAND_MS = 6000;
+
+async function rampExcerpt(target, milliseconds) {
+  const from = excerpts.level;
+  const started = performance.now();
+  while (sdkPlayer) {
+    const progress = Math.min(1, (performance.now() - started) / milliseconds);
+    excerpts.level = from + (target - from) * progress;
+    mix.sentGain = toGain(state.volume) * excerpts.level;
+    await sdkPlayer.setVolume(mix.sentGain);
+    if (progress >= 1) return;
+    await sleep(EXCERPT_FADE_STEP_MS);
+  }
+}
+
+// Le lecteur renomme souvent les titres (version disponible dans le pays) : on ne peut pas attendre une URI précise.
+// Un changement est donc tenu pour arrivé quand un autre titre que celui d'avant joue, chargé.
+function landsAfter(previous) {
+  const previousId = currentOf(previous)?.id ?? null;
+  return (sdkState) => !sdkState.paused && !sdkState.loading && currentOf(sdkState) !== null && currentOf(sdkState).id !== previousId;
+}
+
+async function fadeAround(change) {
+  const turn = ++excerpts.turn;
+  // En pause, il n'y a rien à fondre : le volume est juste mis à zéro avant le changement.
+  await rampExcerpt(0, Math.max(1, (state.paused ? 0 : EXCERPT_FADE_OUT_MS) * excerpts.level));
+  if (turn !== excerpts.turn) return;
+  excerpts.level = 0;
+  try {
+    const landed = landsAfter(lastSdk);
+    await change(landed);
+  } finally {
+    if (turn === excerpts.turn) await rampExcerpt(1, EXCERPT_FADE_IN_MS);
+  }
+}
+
+// Lecture relevée par notre propre état : le contexte « webapi » du lecteur n'est pas relançable, la liste jouée l'est.
+export async function rememberPlayback() {
+  const current = currentOf(lastSdk);
+  if (!current) return null;
+  const contextUri = CONTEXT_URI_PATTERN.test(lastSdk.context?.uri ?? '') ? lastSdk.context.uri : null;
+  const uris = [current.linked_from?.uri, current.uri].filter(Boolean);
+  const list = !contextUri && listHolds(state.track) ? [...playedUris] : null;
+  return { contextUri, uris, list, position: currentPosition(), paused: lastSdk.paused };
+}
+
+// Un extrait ne touche ni à la liste jouée ni à la reprise gardée, et n'est pas compté dans les écoutes.
+export function playExcerpt(uri, positionMs) {
+  excerpts.active = true;
+  activateIfNeeded();
+  mix.skipRequested = true;
+  return fadeAround(async (landed) => {
+    await sendPlay({ uris: [uri], position_ms: positionMs });
+    await waitForState(landed, EXCERPT_LAND_MS).catch(() => log('extrait : titre non confirmé par le lecteur'));
+  });
+}
+
+async function resumeBefore(before, landed) {
+  if (!before) {
+    await pauseFirmly((sdkState) => sdkState.paused);
+    return;
+  }
+  const positionMs = Math.round(before.position);
+  const [trackUri] = before.uris;
+  const alone = { uris: [trackUri], position_ms: positionMs };
+  if (before.contextUri) {
+    try {
+      await sendPlay({ context_uri: before.contextUri, offset: { uri: trackUri }, position_ms: positionMs });
+    } catch (error) {
+      if (!CONTEXT_REFUSED.includes(error.status)) throw error;
+      await sendPlay(alone);
+    }
+  } else {
+    const offsetUri = before.list?.find((uri) => before.uris.includes(uri));
+    await sendPlay(offsetUri ? { uris: before.list, offset: { uri: offsetUri }, position_ms: positionMs } : alone);
+  }
+  await waitForState(landed, EXCERPT_LAND_MS).catch(() => log('rétrospective : retour du titre non confirmé par le lecteur'));
+  if (before.paused) await pauseFirmly((sdkState) => sdkState.paused);
+}
+
+export async function restoreRemembered(before) {
+  try {
+    await fadeAround((landed) => resumeBefore(before, landed));
+  } finally {
+    excerpts.active = false;
+  }
+}
+
+// Préchauffage : le premier titre d'une session met plusieurs secondes à sortir (licence, mise en tampon).
+// Au lancement, le titre repris est donc joué son coupé puis remis en pause à sa position : le premier appui sur lecture est immédiat.
+// Rien n'est fait si Spotify joue déjà ailleurs, pour ne pas lui prendre la lecture.
+const WARM_PLAY_MS = 8000;
+
+async function prewarm() {
+  if (warm.active || !state.pending || !state.track || !sdkPlayer) return;
+  const started = performance.now();
+  const { uri } = state.track;
+  const position = Math.round(state.position);
+  try {
+    const remote = await get('/v1/me/player');
+    if (remote?.is_playing) {
+      log('préchauffage : ignoré, Spotify joue sur un autre appareil');
+      return;
+    }
+    if (!state.pending) return;
+    warm.active = true;
+    peek.active = true;
+    mix.muted = true;
+    sendGain();
+    await resumePending();
+    await waitForState((sdkState) => !sdkState.paused && playsTrack(sdkState, uri), WARM_PLAY_MS);
+    if (!warm.wanted) {
+      await pauseFirmly((sdkState) => sdkState.paused);
+      await sdkPlayer.seek(position);
+    }
+    log(`préchauffage : titre prêt en ${Math.round(performance.now() - started)} ms`);
+  } catch (error) {
+    log(`préchauffage : abandonné (${error.status ?? error.message})`);
+  } finally {
+    if (warm.active) {
+      warm.active = false;
+      warm.wanted = false;
+      peek.active = false;
+      peek.overridden = false;
+      mix.muted = false;
+      sendGain();
+      if (lastSdk) applySdkState(lastSdk);
+    }
+  }
+}
+
+const setShuffleQuietly = (enabled) => within(put('/v1/me/player/shuffle', { query: { state: enabled, device_id: requireDevice() } }));
+
+// Lecture éclair : lance un contexte que l'API refuse de lister, son coupé, le temps de lire sa file, puis remet la lecture d'avant.
+// Renvoie les premiers titres du contexte et son nom s'il est connu du lecteur.
+function contextName() {
+  const name = lastSdk?.context?.metadata?.context_description ?? lastSdk?.context?.metadata?.name;
+  return typeof name === 'string' && name ? name : null;
+}
+
+// File du contexte déjà en lecture, sans rien interrompre. Null s'il ne joue pas ici, ou en aléatoire (l'ordre serait faux).
+export async function readContextQueue(contextUri) {
+  if (peek.active || lastSdk?.context?.uri !== contextUri || lastSdk.shuffle) return null;
+  return { tracks: await readQueue(), name: contextName() };
+}
+
+export async function peekContext(contextUri) {
+  if (peek.active) throw peekError(PEEK_BUSY);
+  requireDevice();
+  activateIfNeeded();
+  const playing = await readContextQueue(contextUri);
+  if (playing) return playing;
+  if (!lastSdk) {
+    const remote = await within(get('/v1/me/player'));
+    if (remote?.is_playing && remote.device?.id !== state.deviceId) throw peekError(PEEK_REMOTE);
+  }
+  state.position = mediaPosition();
+  peek.active = true;
+  peek.overridden = false;
+  let before = null;
+  let launched = false;
+  const started = performance.now();
+  try {
+    before = await snapshotPlayback();
+    mix.muted = true;
+    sendGain();
+    if (before?.shuffle) await setShuffleQuietly(false);
+    await within(sendPlay({ context_uri: contextUri }));
+    launched = true;
+    await waitForState((sdkState) => sdkState.context?.uri === contextUri && Boolean(currentOf(sdkState)));
+    const name = contextName();
+    return { tracks: await readQueue(before?.trackUri), name };
+  } finally {
+    try {
+      if (launched) await restorePlayback(before);
+      if (before?.shuffle && !peek.overridden) await setShuffleQuietly(true);
+    } catch (error) {
+      log(`lecture éclair : restauration incomplète (${error.status ?? error.message})`);
+    }
+    log(`lecture éclair : ${Math.round(performance.now() - started)} ms`);
+    peek.active = false;
+    mix.muted = false;
+    sendGain();
+    if (launched && !before && !peek.overridden) peek.ghostUri = contextUri;
+    else if (launched) applySdkState(lastSdk);
+  }
+}
+
+// Reprend le titre de la dernière session dans son contexte, à sa position ; le titre seul si le contexte est refusé.
+async function resumePending() {
+  const { track, context, position } = state;
+  const positionMs = Math.round(position);
+  if (context) {
+    try {
+      await play({ contextUri: context.uri, offsetUri: track.uri, positionMs });
+      log('reprise : dans sa playlist');
+      return;
+    } catch (error) {
+      if (!CONTEXT_REFUSED.includes(error.status)) throw error;
+      log(`reprise : contexte refusé (${error.status})`);
+    }
+  }
+  const offsetUri = playedUris?.find((uri) => uri === track.uri || uri === track.linkedUri) ?? null;
+  const uris = offsetUri ? playedUris : [track.uri];
+  await play({ uris, offsetUri: offsetUri ?? track.uri, positionMs });
+  log(`reprise : ${offsetUri ? `dans sa liste de ${uris.length} titres` : 'titre seul, aucune liste gardée'}`);
+}
+
+// Suivant ou précédent sur le titre repris de la dernière session : la lecture repart dans sa playlist, puis saute.
+async function skipPending(skip) {
+  await resumePending();
+  const deadline = performance.now() + RESUME_SKIP_TIMEOUT_MS;
+  while (state.pending && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
+  if (!state.pending) await skip();
+}
+
+export async function toggle() {
+  // Lecture demandée pendant le préchauffage : il se termine sans remettre en pause.
+  if (warm.active) {
+    warm.wanted = true;
+    return;
+  }
+  if (peek.active) return;
+  activateIfNeeded();
+  if (mix.stage) cancelFade();
+  if (state.pending && state.track) {
+    await resumePending();
+    return;
+  }
+  if (!sdkPlayer) return;
+  // Le bouton bascule sans attendre le lecteur, qui confirme ou corrige par son prochain état.
+  if (lastSdk) {
+    state.position = mediaPosition();
+    lastSync = performance.now();
+    state.paused = !state.paused;
+    notify();
+  }
+  await sdkPlayer.togglePlay();
+}
+
+let wentBackAt = -Infinity;
+
+export function wentBack() {
+  return trail.back;
+}
+
+export async function next() {
+  if (peek.active) return;
+  wentBackAt = -Infinity;
+  mix.skipRequested = true;
+  if (!sdkPlayer) return;
+  if (state.pending && state.track) await skipPending(() => sdkPlayer.nextTrack());
+  else await sdkPlayer.nextTrack();
+}
+
+export async function previous() {
+  if (peek.active) return;
+  wentBackAt = performance.now();
+  mix.skipRequested = true;
+  if (!sdkPlayer) return;
+  if (state.pending && state.track) await skipPending(() => sdkPlayer.previousTrack());
+  else await sdkPlayer.previousTrack();
+}
+
+export async function seek(milliseconds) {
+  if (!sdkPlayer || peek.active) return;
+  state.position = milliseconds;
+  lastSync = performance.now();
+  notify();
+  if (mix.fade < 1 || mix.stage) cancelFade();
+  if (state.pending) saveResume();
+  else await sdkPlayer.seek(milliseconds);
+}
+
+export async function setVolume(volume) {
+  state.volume = Math.min(1, Math.max(0, volume));
+  localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
+  notify();
+  if (mix.fade < 1) cancelFade();
+  if (mix.muted) return;
+  mix.sentGain = toGain(state.volume);
+  if (sdkPlayer) await sdkPlayer.setVolume(mix.sentGain);
+}
+
+// L'affichage bascule tout de suite ; tant que Spotify n'a pas confirmé, son ancien état ne l'écrase pas.
+async function setMode(key, value, send) {
+  const before = state[key];
+  held[key] = { value, until: performance.now() + MODE_HOLD_MS };
+  state[key] = value;
+  notify();
+  try {
+    await send();
+  } catch (error) {
+    held[key] = null;
+    state[key] = before;
+    notify();
+    throw error;
+  }
+}
+
+const settled = (key, reported) => {
+  const hold = held[key];
+  if (!hold) return reported;
+  if (reported === hold.value || performance.now() > hold.until) {
+    held[key] = null;
+    return reported;
+  }
+  return hold.value;
+};
+
+export async function setShuffle(enabled) {
+  requireDevice();
+  await setMode('shuffle', enabled, () => withDevice((device) => put('/v1/me/player/shuffle', { query: { state: enabled, device_id: device } })));
+}
+
+export async function cycleRepeat() {
+  const mode = REPEAT_MODES[(REPEAT_MODES.indexOf(state.repeat) + 1) % REPEAT_MODES.length];
+  requireDevice();
+  await setMode('repeat', mode, () => withDevice((device) => put('/v1/me/player/repeat', { query: { state: mode, device_id: device } })));
+}

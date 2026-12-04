@@ -1,0 +1,17 @@
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/docs/
+!/tunealuxz/
+!/audiofx/
+!/jam-server/
+
+target/
+dist/
+dist-windows/
+node_modules/
+*.log
+.DS_Store
+.env
+MAX-OPTI-*.md
