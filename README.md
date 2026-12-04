@@ -47,7 +47,7 @@
 │   src/  coque Rust (wry + tao)                             │
 │     ├─ auth      connexion OAuth (PKCE), jeton au coffre   │
 │     ├─ api       appels Spotify, budget, cache RAM + disque│
-│     ├─ audio  ─────────►  ../audiofx  (moteur d'effets)    │
+│     ├─ audio  ─────────►  ../audio-engine  (moteur)     │
 │     ├─ toast     pastille native (AppKit / Win32)          │
 │     └─ usage     mémoire et processeur                     │
 │                                                            │
@@ -63,11 +63,11 @@ Pas d'Electron, pas de framework front, pas de bundler : la vue web est celle du
 
 | Dossier | Rôle |
 |---|---|
-| `tunealuxz/` | L'application : coque Rust (`src/`) et interface (`ui/`) |
-| `audiofx/` | Le moteur d'effets : capture le son de l'app, le traite, le rejoue |
+| `app/` | L'application : coque Rust (`src/`) et interface (`ui/`) |
+| `audio-engine/` | Le moteur d'effets : capture le son de l'app, le traite, le rejoue |
 | `jam-server/` | Le serveur de Jam (Node 22+, `pnpm`), déployable avec son `Dockerfile` |
 
-`tunealuxz` et `audiofx` doivent rester côte à côte : le premier dépend du second par chemin relatif.
+`app` et `audio-engine` doivent rester côte à côte : le premier dépend du second par chemin relatif.
 
 ### Ce qui change selon le système
 
@@ -81,7 +81,7 @@ Pas d'Electron, pas de framework front, pas de bundler : la vue web est celle du
 
 ## Démarrer
 
-Sauf mention contraire, les commandes se lancent depuis le dossier `tunealuxz/`.
+Sauf mention contraire, les commandes se lancent depuis le dossier `app/`.
 
 ### 1. Créer une app Spotify
 
@@ -93,7 +93,7 @@ http://127.0.0.1:8888/callback
 
 Au premier lancement, SpotiRust demande son **Client ID**. Aucun secret n'est demandé ni stocké.
 
-Pour l'intégrer à ton build, copie `tunealuxz/.env.example` en `tunealuxz/.env` et renseigne `SPOTIFY_CLIENT_ID` : les scripts de build le reprennent, et le fichier reste hors du dépôt.
+Pour l'intégrer à ton build, copie `app/.env.example` en `app/.env` et renseigne `SPOTIFY_CLIENT_ID` : les scripts de build le reprennent, et le fichier reste hors du dépôt.
 
 ### 2. macOS
 
