@@ -3,8 +3,8 @@
 !/README.md
 !/LICENSE
 !/docs/
-!/tunealuxz/
-!/audiofx/
+!/app/
+!/audio-engine/
 !/jam-server/
 
 target/
