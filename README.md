@@ -47,7 +47,7 @@
 │   src/  coque Rust (wry + tao)                             │
 │     ├─ auth      connexion OAuth (PKCE), jeton au coffre   │
 │     ├─ api       appels Spotify, budget, cache RAM + disque│
-│     ├─ audio  ─────────►  ../audio-engine  (moteur)     │
+│     ├─ audio  ─────────►  ../audio-engine  (moteur)        │
 │     ├─ toast     pastille native (AppKit / Win32)          │
 │     └─ usage     mémoire et processeur                     │
 │                                                            │
