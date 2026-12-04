@@ -5,6 +5,7 @@ import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGai
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
 import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
 import { readToastPrefs, writeToastPrefs, previewToast } from './toast.js';
+import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHapticPrefs, previewHaptic } from './haptics.js';
 import { openDialog, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
@@ -764,7 +765,7 @@ const CLIENT_ID_LENGTH = 32;
 const APP_NAME_LENGTH = 40;
 const APP_ID_EDGE = [6, 4];
 const SPOTIFY_DASHBOARD = 'developer.spotify.com/dashboard';
-const APP_STEPS = [
+export const APP_STEPS = [
   `Ouvre ${SPOTIFY_DASHBOARD} dans ton navigateur et crée une app.`,
   'Dans « Redirect URIs », colle l’adresse ci-dessous.',
   'Coche « Web API » et « Web Playback SDK », puis enregistre.',
@@ -1010,6 +1011,53 @@ function toastPage() {
     node: el('div', { class: 'settings-stack' }, [
       section('Pastille', [switchRow(enabled, TOAST_TEXTS.enabledHint), preview], { hint: TOAST_TEXTS.hoverHint }),
       section('Comportement', [switchRow(pinned, TOAST_TEXTS.pinnedHint), switchRow(avoidFront, TOAST_TEXTS.avoidFrontHint)]),
+    ]),
+  };
+}
+
+const HAPTIC_TEXTS = {
+  enabled: 'Retour haptique du trackpad',
+  enabledHint: 'Une légère secousse sous le doigt quand tu presses un bouton, un interrupteur ou un onglet.',
+  sliders: 'Crans sur les curseurs',
+  slidersHint: 'De petits crans pendant que tu glisses le volume, la progression ou un réglage.',
+  strengthHint: 'macOS ne propose que trois secousses, assez proches : la différence reste subtile.',
+  deviceHint: 'Ne se sent que sur un trackpad Force Touch (celui du MacBook ou un Magic Trackpad), le doigt posé dessus.',
+  preview: 'Tester',
+  music: 'Son haptique',
+  musicHint: 'Le trackpad vibre avec la musique, même sans le toucher : grosse caisse, caisse claire, charleston, et une vibration continue sur les graves tenus. Garde la main ou le poignet posé sur le Mac pour le sentir. Le traitement audio doit être activé dans Lecture.',
+  detailHint: '« Rythme seul » ne garde que la grosse caisse.',
+  delayHint: 'Avec un casque ou une enceinte sans fil le son arrive en retard : augmente jusqu’à ce que les secousses tombent sur le rythme.',
+};
+
+function hapticPage() {
+  const change = (patch) => show(writeHapticPrefs(patch));
+  const enabled = stageSwitch(HAPTIC_TEXTS.enabled, 'enabled', change);
+  const sliders = stageSwitch(HAPTIC_TEXTS.sliders, 'sliders', change);
+  const music = stageSwitch(HAPTIC_TEXTS.music, 'music', change);
+  const details = choiceRow('Détail', MUSIC_DETAILS, (musicDetail) => change({ musicDetail }));
+  const delay = createSlider({ label: 'Retard', ariaLabel: 'Retard des secousses', ...MUSIC_DELAY, format: (value) => `${value}${NBSP}ms`, onChange: (musicDelay) => change({ musicDelay }) });
+  const strengths = choiceRow('Force', HAPTIC_STRENGTHS, (strength) => {
+    change({ strength });
+    previewHaptic();
+  });
+  const preview = pressable('fx-ghost', [icon('play', 15), el('span', { text: HAPTIC_TEXTS.preview })], previewHaptic);
+
+  function show(prefs) {
+    for (const control of [enabled, sliders, music]) control.show(prefs);
+    strengths.show(prefs.strength);
+    setLocked([sliders.node, preview, ...strengths.node.children], !prefs.enabled);
+    details.show(prefs.musicDetail);
+    delay.set(prefs.musicDelay);
+    delay.setDisabled(!prefs.music);
+    setLocked([...details.node.children], !prefs.music);
+  }
+
+  show(readHapticPrefs());
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Trackpad', [switchRow(enabled, HAPTIC_TEXTS.enabledHint), switchRow(sliders, HAPTIC_TEXTS.slidersHint)], { hint: HAPTIC_TEXTS.deviceHint }),
+      section('Force', [strengths.node, preview], { hint: HAPTIC_TEXTS.strengthHint }),
+      section('Musique', [switchRow(music, HAPTIC_TEXTS.musicHint), details.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.detailHint }), delay.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.delayHint })]),
     ]),
   };
 }
@@ -1352,6 +1400,7 @@ function settingsPages(onLogout, profile) {
       { title: 'Couleurs', intro: 'L’accent et l’ambiance de toute l’interface.', ...appearancePage() },
       { title: 'Plein écran', intro: 'L’affichage plein écran de la pochette et des paroles : fond, pulsation, taille du texte.', ...stagePage() },
       { title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() },
+      ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface.', ...hapticPage() }] : []),
     ],
     keys: [{ title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() }],
     storage: [
