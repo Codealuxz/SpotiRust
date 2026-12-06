@@ -1,12 +1,20 @@
+import { initUpdates } from './update.js';
+import { initDesk } from './desk.js';
+import { openPalette } from './palette.js';
+import { initListenbrainz } from './listenbrainz.js';
+import { scheduleMixes } from './mixes.js';
+import { initRoulette } from './roulette.js';
+import { loadSmart, scheduleSmartSync } from './smart.js';
 import { request, send, on, log } from './bridge.js';
 import { el, clear, formatDuration, artistNames, cover, fuse } from './dom.js';
 import { icon, logo } from './icons.js';
 import * as player from './player.js';
 import { createRouter } from './views.js';
-import { clearLibrary, loadProfile, loadPlaylists } from './library.js';
+import { clearLibrary, loadProfile, loadPlaylists, contextKey } from './library.js';
 import { isLiked, showSaved, onLikedChange } from './actions.js';
 import { isOverlayOpen, openMenu } from './menu.js';
 import { fillPlaylists } from './sidebar-playlists.js';
+import { getKaraoke, getSettings, effectiveRate } from './fx.js';
 import { createEffectsButton, addSpotifyApp, listSpotifyApps, useSpotifyApp, APP_STEPS } from './fx-ui.js';
 import { createSidePanel } from './sidepanel.js';
 import { createFlowBackground } from './flow-bg.js';
@@ -27,11 +35,10 @@ const MAIN_NAV = [
   { name: 'albums', label: 'Albums', icon: 'disc' },
 ];
 const ROUTE_STORAGE_KEY = 'spotirust.lastRoute';
-const PLAIN_ROUTES = ['home', 'liked', 'playlists', 'albums', 'settings', 'profile', 'recent', 'retro'];
-const ENTITY_ROUTES = ['playlist', 'album', 'artist'];
+const PLAIN_ROUTES = ['home', 'liked', 'episodes', 'playlists', 'albums', 'artists', 'shows', 'settings', 'profile', 'recent', 'retro', 'stats'];
+const ENTITY_ROUTES = ['playlist', 'album', 'artist', 'show'];
 const ROUTE_ID_PATTERN = /^[0-9A-Za-z]{22}$/;
 const HOME_ROUTE = { name: 'home' };
-const PLAYLIST_CONTEXT_PATTERN = /^spotify:playlist:([0-9A-Za-z]+)$/;
 const CARD_LOGO = 56;
 const BRAND_LOGO = 24;
 const NOW_COVER = 56;
@@ -112,6 +119,8 @@ const BACK_LABEL = 'Page précédente';
 const FORWARD_LABEL = 'Page suivante';
 const HISTORY_ICON = 15;
 const ACCOUNT_AVATAR = 64;
+// Rang de la page « Effets » dans l'onglet Son des réglages.
+const EFFECTS_PAGE = 1;
 
 // Photo de profil Spotify au coin de la colonne de gauche : ouvre le menu du compte.
 function accountButton(router) {
@@ -122,10 +131,13 @@ function accountButton(router) {
     on: {
       click: () => openMenu([
         { heading: name },
-        { label: 'Compte', icon: 'user', onSelect: () => router.navigate({ name: 'settings', tab: 'account' }) },
         { label: 'Profil', icon: 'disc', onSelect: () => router.navigate({ name: 'profile' }) },
+        { label: 'Compte', icon: 'user', onSelect: () => router.navigate({ name: 'settings', tab: 'account' }) },
+        { separator: true },
+        { label: 'Statistiques d’écoute', icon: 'chart', onSelect: () => router.navigate({ name: 'stats' }) },
+        { label: 'Rétrospective', icon: 'sparkle', onSelect: () => router.navigate({ name: 'retro' }) },
         { label: 'Contenu récent', icon: 'queue', onSelect: () => router.navigate({ name: 'recent' }) },
-        { label: 'Rétrospective', icon: 'chart', onSelect: () => router.navigate({ name: 'retro' }) },
+        { separator: true },
         { label: 'Préférences', icon: 'sliders', onSelect: () => router.navigate({ name: 'settings' }) },
         { separator: true },
         { label: 'Déconnexion', icon: 'logout', onSelect: () => send('logout') },
@@ -257,8 +269,15 @@ const DEFAULT_VOLUME = 0.7;
 const WHEEL_VOLUME_STEP = 0.04;
 const MUTE_ICON = 15;
 
+// Le karaoké fait sortir le son en retard : la lecture est en avance sur ce qu'on entend.
+function heardPosition(position, state) {
+  const karaoke = getKaraoke();
+  if (karaoke.state !== 'ready' || !(karaoke.latency > 0) || !(getSettings().karaoke > 0) || state.paused) return null;
+  return Math.max(0, position - karaoke.latency * effectiveRate());
+}
+
 function createScale({ onChange = null, onCommit = null } = {}) {
-  const node = el('div', { class: 'scale' }, [el('div', { class: 'scale-active' }), el('div', { class: 'scale-rest' }), el('div', { class: 'scale-handle' })]);
+  const node = el('div', { class: 'scale' }, [el('div', { class: 'scale-active' }), el('div', { class: 'scale-heard' }), el('div', { class: 'scale-rest' }), el('div', { class: 'scale-handle' })]);
   let dragging = false;
   const apply = (ratio) => node.style.setProperty('--progress', ratio);
   const ratioAt = (event) => {
@@ -290,6 +309,11 @@ function createScale({ onChange = null, onCommit = null } = {}) {
     node,
     set: (ratio) => {
       if (!dragging) apply(ratio);
+    },
+    // Deuxième repère : ce qui sort vraiment des enceintes, quand un effet retarde le son.
+    setHeard: (ratio) => {
+      node.classList.toggle('has-heard', ratio !== null);
+      if (ratio !== null) node.style.setProperty('--heard', ratio);
     },
   };
 }
@@ -399,7 +423,9 @@ function buildPlayerBar(router, extraControls) {
     }
     const position = player.currentPosition();
     seek.set(state.duration ? position / state.duration : 0);
-    if (!seek.node.classList.contains('is-dragging')) elapsed.textContent = formatDuration(position);
+    const heard = heardPosition(position, state);
+    seek.setHeard(heard === null || !state.duration ? null : heard / state.duration);
+    if (!seek.node.classList.contains('is-dragging')) elapsed.textContent = formatDuration(heard ?? position);
     total.textContent = formatDuration(state.duration);
     volume.set(state.volume);
     shuffle.classList.toggle('is-on', state.shuffle);
@@ -445,7 +471,7 @@ const SHORTCUT_ACTIONS = {
   volumeUp: () => nudgeVolume(VOLUME_STEP),
   volumeDown: () => nudgeVolume(-VOLUME_STEP),
   like: ({ router }) => router.menus.toggleLiked(player.getState().track),
-  search: ({ input }) => focusSearch(input),
+  search: ({ router }) => openPalette(router),
   searchQuick: ({ input }) => focusSearch(input),
 };
 const ARROW_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
@@ -531,7 +557,7 @@ function renderShell() {
     // La navigation défile avec les playlists : seuls le logo et la recherche restent en place.
     el('div', { class: 'sidebar-scroll' }, [
       nav,
-      el('div', { class: 'label has-action' }, [el('span', { text: 'Playlists' }), create]),
+      el('div', { class: 'label has-action' }, [el('span', { text: 'Bibliothèque' }), create]),
       playlists,
     ]),
   ]);
@@ -539,11 +565,17 @@ function renderShell() {
   sidePanel = createSidePanel({ router, toast });
   initToast();
   initHaptics();
-  const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings' }) });
+  initUpdates();
+  initListenbrainz().catch(report);
+  loadSmart().then(scheduleSmartSync, report);
+  scheduleMixes();
+  initRoulette();
+  const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings', tab: 'sound', page: EFFECTS_PAGE }) });
   shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons])]);
   app.append(titlebar(), el('div', { class: 'history' }, [goBack, goForward]), shell);
 
   watchShortcuts(router, input);
+  initDesk(Object.fromEntries(['toggle', 'next', 'previous', 'volumeUp', 'volumeDown', 'like'].map((id) => [id, () => SHORTCUT_ACTIONS[id]({ router, input })])));
 
   player.start();
   app.append(showBoot());
@@ -554,8 +586,7 @@ function renderShell() {
     for (const [name, item] of navItems) item.classList.toggle('is-playing', name === playingKey);
   };
   player.subscribe((state) => {
-    const id = state.track ? state.context?.uri?.match(PLAYLIST_CONTEXT_PATTERN)?.[1] : null;
-    const key = id ? `playlist:${id}` : null;
+    const key = state.track ? contextKey(state.context?.uri) : null;
     if (key === playingKey) return;
     playingKey = key;
     markPlaying();
@@ -593,3 +624,4 @@ document.addEventListener('visibilitychange', () => {
     send('idle');
   }, IDLE_AFTER_MS);
 });
+

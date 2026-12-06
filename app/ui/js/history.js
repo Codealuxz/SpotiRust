@@ -4,6 +4,8 @@ import { log } from './bridge.js';
 const LOCAL_KEY = 'spotirust.history';
 const IMPORT_KEY = 'spotirust.wrapped';
 const PLAY_MIN_MS = 30000;
+// Écoute qui compte pour les recommandations : en dessous, le titre a été passé.
+const HEARD_MIN_MS = 45000;
 const SAVE_INTERVAL_MS = 15000;
 const MAX_TRACKS = 1500;
 const MAX_DAYS = 400;
@@ -11,6 +13,10 @@ const MAX_TEXT = 160;
 const MAX_STEP_MS = 2000;
 const TOP_KEPT = 50;
 const MONTHS = 12;
+const SCROBBLE_MIN_MS = 30000;
+const SCROBBLE_AFTER_MS = 240000;
+// ListenBrainz ne donne pas la durée écoutée : une écoute vaut une durée moyenne de titre.
+const AVERAGE_PLAY_MS = 210000;
 const TRACK_URI_PATTERN = /^spotify:track:[0-9A-Za-z]{22}$/;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const YEAR_PATTERN = /^\d{4}$/;
@@ -33,7 +39,8 @@ function readLocal() {
   const tracks = {};
   for (const [uri, entry] of Object.entries(stored.tracks ?? {})) {
     if (!TRACK_URI_PATTERN.test(uri) || !entry) continue;
-    tracks[uri] = { n: amount(entry.n), ms: amount(entry.ms), name: text(entry.name), artist: text(entry.artist), image: IMAGE_URL_PATTERN.test(entry.image ?? '') ? entry.image : null };
+    // Les compteurs d'avant ce seuil n'ont que les écoutes de 30 s : elles en tiennent lieu.
+    tracks[uri] = { n: amount(entry.n), heard: amount(entry.heard ?? entry.n), heardAt: amount(entry.heardAt ?? entry.last), ms: amount(entry.ms), last: amount(entry.last), name: text(entry.name), artist: text(entry.artist), image: IMAGE_URL_PATTERN.test(entry.image ?? '') ? entry.image : null };
   }
   const days = {};
   for (const [day, ms] of Object.entries(stored.days ?? {})) if (DAY_PATTERN.test(day)) days[day] = amount(ms);
@@ -41,7 +48,13 @@ function readLocal() {
 }
 
 const local = readLocal();
-let playing = { uri: null, ms: 0, counted: false };
+let playing = { uri: null, ms: 0, counted: false, heard: false, scrobbled: false };
+const scrobbleListeners = new Set();
+
+export function onScrobble(listener) {
+  scrobbleListeners.add(listener);
+  return () => scrobbleListeners.delete(listener);
+}
 let dirty = false;
 let lastSave = 0;
 
@@ -67,8 +80,9 @@ window.addEventListener('pagehide', saveLocal);
 export function recordListening(track, elapsed) {
   if (!TRACK_URI_PATTERN.test(track?.uri ?? '')) return;
   const step = Math.min(amount(elapsed), MAX_STEP_MS);
-  if (playing.uri !== track.uri) playing = { uri: track.uri, ms: 0, counted: false };
-  const entry = local.tracks[track.uri] ??= { n: 0, ms: 0, name: '', artist: '', image: null };
+  if (playing.uri !== track.uri) playing = { uri: track.uri, ms: 0, counted: false, heard: false, scrobbled: false };
+  const entry = local.tracks[track.uri] ??= { n: 0, heard: 0, heardAt: 0, ms: 0, last: 0, name: '', artist: '', image: null };
+  entry.last = Date.now();
   entry.name = text(track.name);
   entry.artist = text((track.artists ?? []).map((artist) => artist?.name).filter(Boolean).join(', '));
   const image = track.album?.images?.at(-1)?.url;
@@ -79,25 +93,100 @@ export function recordListening(track, elapsed) {
     playing.counted = true;
     entry.n += 1;
   }
+  // Un titre plus court que le seuil compte s'il est écouté presque en entier.
+  const duration = amount(track.duration_ms);
+  const heardAfter = duration > 0 ? Math.min(HEARD_MIN_MS, duration * 0.9) : HEARD_MIN_MS;
+  if (!playing.heard && playing.ms >= heardAfter) {
+    playing.heard = true;
+    entry.heard += 1;
+  }
+  if (playing.heard) entry.heardAt = Date.now();
+  // Règle commune aux services d'écoute (Last.fm, ListenBrainz) : un titre de plus de 30 s compte après la moitié de sa durée, ou 4 minutes.
+  if (!playing.scrobbled && duration > SCROBBLE_MIN_MS && playing.ms >= Math.min(duration / 2, SCROBBLE_AFTER_MS)) {
+    playing.scrobbled = true;
+    for (const listener of scrobbleListeners) listener(track, Math.round((Date.now() - playing.ms) / 1000));
+  }
   const day = dayOf(new Date());
   local.days[day] = (local.days[day] ?? 0) + step;
   dirty = true;
   if (performance.now() - lastSave > SAVE_INTERVAL_MS) saveLocal();
 }
 
+const keyOf = (artist, name) => `${artist.split(', ')[0].toLowerCase()}\u0001${name.toLowerCase()}`;
+let external = { tracks: {}, days: {}, first: 0 };
+
+// Historique ListenBrainz agrégé (voir listenbrainz.js) : fusionné avec le compteur local sans compter deux fois une même écoute.
+export function setExternalHistory(history) {
+  external = history ?? { tracks: {}, days: {}, first: 0 };
+}
+
+// Faux pour un titre que l'app n'a jamais vu écouté 45 s d'affilée. Un titre joué ailleurs (téléphone) reste admis : sa durée d'écoute est inconnue.
+export function wasHeard(track) {
+  const entry = TRACK_URI_PATTERN.test(track?.uri ?? '') ? local.tracks[track.uri] : null;
+  return !entry || entry.heard > 0;
+}
+
+// Dernière vraie écoute connue d'un titre (45 s au moins), par l'app ou par ListenBrainz (téléphone, autres appareils).
+export function lastPlayed(track) {
+  const mine = (TRACK_URI_PATTERN.test(track?.uri ?? '') && local.tracks[track.uri]?.heardAt) || 0;
+  const name = text(track?.name);
+  const artist = text((track?.artists ?? []).map((credit) => credit?.name).filter(Boolean).join(', '));
+  return Math.max(mine, (external.tracks[keyOf(artist, name)]?.last ?? 0) * 1000);
+}
+
+function mergedTracks() {
+  const merged = new Map();
+  for (const [uri, entry] of Object.entries(local.tracks)) merged.set(keyOf(entry.artist, entry.name), { uri, ...entry });
+  for (const [key, entry] of Object.entries(external.tracks)) {
+    const known = merged.get(key);
+    if (!known) {
+      merged.set(key, { uri: null, n: entry.n, ms: entry.n * AVERAGE_PLAY_MS, name: entry.name, artist: entry.artist, image: null });
+    } else if (entry.n > known.n) {
+      const perPlay = known.n > 0 ? known.ms / known.n : AVERAGE_PLAY_MS;
+      merged.set(key, { ...known, n: entry.n, ms: Math.round(entry.n * perPlay) });
+    }
+  }
+  return [...merged.values()];
+}
+
+const dayMs = (day) => Math.max(local.days[day] ?? 0, (external.days[day] ?? 0) * AVERAGE_PLAY_MS);
+
+export { dayOf };
+
 export function localStats(dayCount) {
-  const tracks = Object.entries(local.tracks).map(([uri, entry]) => ({ uri, ...entry })).sort((first, second) => second.ms - first.ms);
+  const tracks = mergedTracks().sort((first, second) => second.ms - first.ms);
   const today = new Date();
   const days = Array.from({ length: dayCount }, (unused, index) => {
     const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (dayCount - 1 - index));
-    return { date, ms: local.days[dayOf(date)] ?? 0 };
+    return { date, ms: dayMs(dayOf(date)) };
   });
+  const artists = new Map();
+  for (const track of tracks) {
+    // Seul le premier artiste est crédité : un titre à plusieurs ne doit pas compter deux fois.
+    const name = track.artist.split(', ')[0];
+    if (!name) continue;
+    const entry = artists.get(name) ?? { name, ms: 0, n: 0, image: null };
+    entry.ms += track.ms;
+    entry.n += track.n;
+    entry.image ??= track.image;
+    artists.set(name, entry);
+  }
+  let streak = 0;
+  for (let back = 0; back < MAX_DAYS; back += 1) {
+    const heard = dayMs(dayOf(new Date(today.getFullYear(), today.getMonth(), today.getDate() - back))) > 0;
+    // Aujourd'hui peut encore être vide sans casser la série en cours.
+    if (!heard && back > 0) break;
+    if (heard) streak += 1;
+  }
   return {
-    since: new Date(local.since),
+    since: new Date(external.first > 0 ? Math.min(local.since, external.first * 1000) : local.since),
     ms: tracks.reduce((sum, track) => sum + track.ms, 0),
     plays: tracks.reduce((sum, track) => sum + track.n, 0),
+    distinct: tracks.length,
     tracks: tracks.slice(0, TOP_KEPT),
+    artists: [...artists.values()].sort((first, second) => second.ms - first.ms).slice(0, TOP_KEPT),
     days,
+    streak,
   };
 }
 

@@ -1,4 +1,5 @@
-import { log, send, on } from './bridge.js';
+import { log, send, on, request } from './bridge.js';
+import { IS_MAC } from './platform.js';
 
 const STORAGE_KEY = 'spotirust.fx';
 const COMMAND = 'spotirust:fx';
@@ -43,11 +44,16 @@ export const RANGES = {
   pan8d: { min: 0, max: 1, neutral: 0 },
   pan8dPeriod: { min: 3, max: 20, neutral: 9 },
   lowpass: { min: 0, max: 1, neutral: 0 },
+  punch: { min: 0, max: 1, neutral: 0 },
+  karaoke: { min: 0, max: 1, neutral: 0 },
+  lofi: { min: 0, max: 1, neutral: 0 },
+  width: { min: -1, max: 1, neutral: 0 },
+  vinyl: { min: 0, max: 1, neutral: 0 },
   gain: { min: -12, max: 12, neutral: 0 },
 };
-const NUMERIC_KEYS = ['rate', 'bass', 'reverb', 'reverbSize', 'echo', 'echoTime', 'pan8d', 'pan8dPeriod', 'lowpass'];
+const NUMERIC_KEYS = ['rate', 'bass', 'reverb', 'reverbSize', 'echo', 'echoTime', 'pan8d', 'pan8dPeriod', 'lowpass', 'punch', 'karaoke', 'lofi', 'width', 'vinyl'];
 // Réglages qui passent par le traitement du son ; la vitesse et la hauteur n'en dépendent pas.
-const AUDIO_KEYS = ['bass', 'reverb', 'echo', 'pan8d', 'lowpass'];
+const AUDIO_KEYS = ['bass', 'reverb', 'echo', 'pan8d', 'lowpass', 'punch', 'karaoke', 'lofi', 'width', 'vinyl'];
 const NATIVE_KEYS = NUMERIC_KEYS.filter((key) => key !== 'rate');
 
 // Courbes en points [fréquence, gain dB], interpolées pour n'importe quel nombre de bandes.
@@ -61,18 +67,31 @@ export const EQ_PRESETS = [
   { id: 'electro', name: 'Électro', curve: [[30, 6], [60, 5], [250, 0], [1000, -1], [4000, 2], [16000, 4.5]] },
 ];
 
+// Chaque préréglage règle aussi l'égaliseur : un mix est un son complet, pas seulement des effets.
+const WARM_EQ = [[30, 2], [120, 2.5], [500, 0.5], [2000, -1], [6000, -2.5], [16000, -4]];
+const BRIGHT_EQ = [[30, 0], [500, -1], [2000, 1], [6000, 3], [16000, 4]];
+const MUFFLED_EQ = [[30, 3], [250, 2], [1000, -3], [4000, -8], [16000, -12]];
 export const PRESETS = [
   { id: 'normal', name: 'Normal', values: {} },
   { id: 'slowed', name: 'Slowed + Reverb', values: { rate: 0.85, preservePitch: false, reverb: 0.38, reverbSize: 3.8, bass: 4, lowpass: 0.15 } },
-  { id: 'nightcore', name: 'Nightcore', values: { rate: 1.25, preservePitch: false, bass: 2 } },
-  { id: 'bass', name: 'Bass boosté', values: { bass: 11 } },
-  { id: 'concert', name: 'Salle de concert', values: { reverb: 0.45, reverbSize: 4.6 } },
-  { id: '8d', name: '8D', values: { pan8d: 0.9, pan8dPeriod: 9, reverb: 0.2, reverbSize: 3 } },
-  { id: 'radio', name: 'Vieille radio', values: { lowpass: 0.6, echo: 0.08, echoTime: 0.12 } },
-  { id: 'fast', name: 'Accéléré', values: { rate: 1.15, preservePitch: true } },
+  { id: 'spedup', name: 'Sped up', values: { rate: 1.2, preservePitch: false, punch: 0.35, width: 0.2 }, eq: BRIGHT_EQ },
+  { id: 'nightcore', name: 'Nightcore', values: { rate: 1.3, preservePitch: false, punch: 0.3, width: 0.35, reverb: 0.08, reverbSize: 1.4 }, eq: [[30, 2], [120, 1.5], [1000, 0], [4000, 2.5], [16000, 3.5]] },
+  { id: 'bass', name: 'Bass boosté', values: { bass: 8, punch: 0.45 }, eq: [[30, 4], [60, 3.5], [120, 1.5], [250, -1], [500, -1.5], [2000, 0], [16000, 1]] },
+  { id: 'club', name: 'Club', values: { punch: 0.75, bass: 4, width: 0.35, reverb: 0.07, reverbSize: 1.5 }, eq: [[30, 5], [120, 3], [500, -1.5], [1000, -2], [3000, -0.5], [8000, 3], [16000, 4.5]] },
+  { id: 'lofi', name: 'Lo-fi chill', values: { rate: 0.92, preservePitch: false, lofi: 0.3, vinyl: 0.45, lowpass: 0.3, reverb: 0.16, reverbSize: 2.6, width: -0.2 }, eq: WARM_EQ },
+  { id: 'vinyl', name: 'Vieux vinyle', values: { vinyl: 0.65, lowpass: 0.12, width: -0.3 }, eq: WARM_EQ },
+  { id: 'concert', name: 'En concert', values: { reverb: 0.42, reverbSize: 4.2, width: 0.5, echo: 0.05, echoTime: 0.09, punch: 0.25 }, eq: [[30, 2], [250, 0], [2000, 1], [8000, 1.5], [16000, 0]] },
+  { id: 'nextdoor', name: 'Soirée d’à côté', values: { lowpass: 0.72, bass: 6, reverb: 0.25, reverbSize: 2.2, width: -0.6 }, eq: MUFFLED_EQ },
+  { id: 'underwater', name: 'Sous l’eau', values: { rate: 0.95, preservePitch: false, lowpass: 0.88, reverb: 0.32, reverbSize: 3.2, bass: 3, pan8d: 0.25, pan8dPeriod: 14 }, eq: MUFFLED_EQ },
+  { id: '8d', name: '8D', values: { pan8d: 0.9, pan8dPeriod: 8, reverb: 0.18, reverbSize: 2.8, width: 0.2 } },
+  { id: 'karaoke', name: 'Karaoké', values: { karaoke: 1, reverb: 0.12, reverbSize: 2 } },
+  { id: 'gameboy', name: '8-bit', values: { lofi: 0.8, width: -0.5, punch: 0.2 }, eq: [[30, -4], [250, 0], [1000, 3], [4000, 2], [16000, -3]] },
+  { id: 'radio', name: 'Vieille radio', values: { lowpass: 0.5, width: -1, lofi: 0.15, echo: 0.06, echoTime: 0.11 }, eq: [[30, -12], [250, -5], [1000, 4], [3000, 3.5], [5000, -5], [16000, -12]] },
 ];
 
 const MIXES_KEY = 'spotirust.mixes';
+const EQ_PRESETS_KEY = 'spotirust.eq-presets';
+const EQ_PRESET_LIMIT = 12;
 const MIX_NAME_LIMIT = 32;
 const MIX_LIMIT = 24;
 
@@ -94,6 +113,7 @@ let nativeTimer = null;
 let playing = false;
 // Écart de tempo passager pendant un enchaînement du Mix : jamais enregistré, jamais montré dans les réglages.
 let transitionRate = 1;
+let vinylVolume = 1;
 
 function zeros(count) {
   return new Array(count).fill(0);
@@ -144,7 +164,7 @@ function bands() {
 // WebKit ne donne aucun échantillon du lecteur à la page : le cadre ne reçoit que la vitesse,
 // le son est traité par le moteur natif.
 function broadcast() {
-  const message = { type: COMMAND, rate: state.rate * transitionRate, preservePitch: transitionRate === 1 ? state.preservePitch : false };
+  const message = { type: COMMAND, rate: state.rate * transitionRate, preservePitch: transitionRate === 1 ? state.preservePitch : false, remote: vinylSpins() };
   // Cible « * » : le cadre qui porte le lecteur n'est pas connu d'avance et le message ne contient que des réglages.
   for (const frame of document.querySelectorAll('iframe')) frame.contentWindow?.postMessage(message, '*');
 }
@@ -160,6 +180,8 @@ function commit() {
 function nativeRequest() {
   const request = { enabled: state.engine && (usesAudioProcessing() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay };
   for (const key of NATIVE_KEYS) request[key] = state[key];
+  request.vinylSpeed = state.rate * transitionRate;
+  request.vinylVolume = vinylVolume;
   request.reverb = state.reverb * REVERB_SCALE;
   return request;
 }
@@ -195,8 +217,46 @@ function curveGain(curve, frequency) {
   return curve[curve.length - 1][1];
 }
 
+// Courbe des bandes actuelles : elle se rejoue sur n'importe quel nombre de bandes.
+function currentCurve() {
+  const gains = state.gains[state.bandCount];
+  if (gains.every((gain) => gain === 0)) return [];
+  return BAND_LAYOUTS[state.bandCount].map((frequency, index) => [frequency, gains[index]]);
+}
+
+function cleanCurve(raw) {
+  if (!Array.isArray(raw)) return null;
+  return raw
+    .filter((point) => Array.isArray(point) && Number.isFinite(Number(point[0])) && Number.isFinite(Number(point[1])))
+    .map(([frequency, gain]) => [Math.min(20000, Math.max(20, Number(frequency))), clamp(Number(gain), RANGES.gain)])
+    .sort((first, second) => first[0] - second[0])
+    .slice(0, 32);
+}
+
 function setCurve(curve) {
   state.gains[state.bandCount] = BAND_LAYOUTS[state.bandCount].map((frequency) => clamp(Math.round(curveGain(curve, frequency) / GAIN_STEP) * GAIN_STEP, RANGES.gain));
+}
+
+// Les craquements s'ajoutent après le volume du lecteur : ils doivent baisser avec lui.
+export function setVinylVolume(gain) {
+  const clean = Number.isFinite(gain) ? Math.min(1, Math.max(0, gain)) : 1;
+  if (Math.abs(clean - vinylVolume) < 0.01) return;
+  vinylVolume = clean;
+  if (state.vinyl > 0) pushNative();
+}
+
+// Freinage et démarrage de platine : seulement quand le moteur remplace vraiment le son de l'app (macOS).
+export function vinylSpins() {
+  return IS_MAC && state.vinyl > 0 && usesAudioProcessing() && status.audio === 'ok';
+}
+
+// Le freinage rend la main quand il est fini, compté côté natif : en arrière-plan, les minuteries de la page traînent.
+export function spinVinyl(up, seconds) {
+  if (up) {
+    send('fx_spin', { up, seconds });
+    return Promise.resolve();
+  }
+  return request('fx_spin', { up, seconds });
 }
 
 export function setTransitionRate(factor) {
@@ -240,7 +300,7 @@ export function onTempo(listener) {
   tempoListeners.add(listener);
 }
 
-function getSettings() {
+export function getSettings() {
   const values = Object.fromEntries(NUMERIC_KEYS.map((key) => [key, state[key]]));
   return { ...values, preservePitch: state.preservePitch, meters: state.meters, engine: state.engine, bandCount: state.bandCount, frequencies: BAND_LAYOUTS[state.bandCount].slice(), gains: state.gains[state.bandCount].slice() };
 }
@@ -273,8 +333,48 @@ export function setBandCount(count) {
   commit();
 }
 
+function loadEqPresets() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(EQ_PRESETS_KEY));
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((preset) => preset && typeof preset.id === 'string' && typeof preset.name === 'string')
+      .slice(0, EQ_PRESET_LIMIT)
+      .map((preset) => ({ id: preset.id, name: preset.name.slice(0, MIX_NAME_LIMIT), curve: cleanCurve(preset.curve) ?? [] }));
+  } catch (error) {
+    log(`égaliseur : courbes enregistrées illisibles (${error.message})`);
+    return [];
+  }
+}
+
+const eqPresets = loadEqPresets();
+
+function storeEqPresets() {
+  localStorage.setItem(EQ_PRESETS_KEY, JSON.stringify(eqPresets));
+  notify();
+}
+
+export const listEqPresets = () => eqPresets.map((preset) => ({ id: preset.id, name: preset.name }));
+export const canSaveEqPreset = () => eqPresets.length < EQ_PRESET_LIMIT;
+
+export function saveEqPreset(name) {
+  const clean = String(name ?? '').trim().slice(0, MIX_NAME_LIMIT);
+  if (!clean || !canSaveEqPreset()) return null;
+  const preset = { id: crypto.randomUUID(), name: clean, curve: currentCurve() };
+  eqPresets.push(preset);
+  storeEqPresets();
+  return preset.id;
+}
+
+export function removeEqPreset(id) {
+  const index = eqPresets.findIndex((entry) => entry.id === id);
+  if (index < 0) return;
+  eqPresets.splice(index, 1);
+  storeEqPresets();
+}
+
 export function applyEqPreset(id) {
-  const preset = EQ_PRESETS.find((entry) => entry.id === id);
+  const preset = EQ_PRESETS.find((entry) => entry.id === id) ?? eqPresets.find((entry) => entry.id === id);
   if (!preset) return;
   setCurve(preset.curve);
   commit();
@@ -284,6 +384,7 @@ export function applyPreset(id) {
   const preset = PRESETS.find((entry) => entry.id === id);
   if (!preset) return;
   assign({ ...neutralEffects(), ...preset.values });
+  setCurve(preset.eq ?? []);
   commit();
 }
 
@@ -304,7 +405,7 @@ function loadMixes() {
     return raw
       .filter((mix) => mix && typeof mix.id === 'string' && typeof mix.name === 'string')
       .slice(0, MIX_LIMIT)
-      .map((mix) => ({ id: mix.id, name: mix.name.slice(0, MIX_NAME_LIMIT), values: effectValues(mix.values) }));
+      .map((mix) => ({ id: mix.id, name: mix.name.slice(0, MIX_NAME_LIMIT), values: effectValues(mix.values), eq: cleanCurve(mix.eq) ?? undefined }));
   } catch (error) {
     log(`mix : liste enregistrée illisible (${error.message})`);
     return [];
@@ -318,14 +419,14 @@ function storeMixes() {
   notify();
 }
 
-export const listMixes = () => mixes.map((mix) => ({ ...mix, values: { ...mix.values } }));
+export const listMixes = () => mixes.map((mix) => ({ ...mix, values: { ...mix.values }, eq: mix.eq?.map((point) => [...point]) }));
 export const canSaveMix = () => mixes.length < MIX_LIMIT;
 
-// Enregistre les effets en cours (vitesse, hauteur, graves, réverb, écho, 8D, filtre) sous un nom ; l'égaliseur reste à part.
+// Enregistre tout le son en cours sous un nom : les effets et la courbe de l'égaliseur.
 export function saveMix(name) {
   const clean = String(name ?? '').trim().slice(0, MIX_NAME_LIMIT);
   if (!clean || !canSaveMix()) return null;
-  const mix = { id: crypto.randomUUID(), name: clean, values: effectValues(state) };
+  const mix = { id: crypto.randomUUID(), name: clean, values: effectValues(state), eq: currentCurve() };
   mixes.push(mix);
   storeMixes();
   return mix.id;
@@ -335,6 +436,7 @@ export function overwriteMix(id) {
   const mix = mixes.find((entry) => entry.id === id);
   if (!mix) return;
   mix.values = effectValues(state);
+  mix.eq = currentCurve();
   storeMixes();
 }
 
@@ -349,6 +451,8 @@ export function applyMix(id) {
   const mix = mixes.find((entry) => entry.id === id);
   if (!mix) return;
   assign({ ...neutralEffects(), ...mix.values });
+  // Un mix enregistré avant l'égaliseur garde celui en cours.
+  if (mix.eq) setCurve(mix.eq);
   commit();
 }
 
@@ -405,6 +509,11 @@ export function describe() {
   if (state.echo > 0) parts.push(`écho ${percent(state.echo)}`);
   if (state.pan8d > 0) parts.push(`8D ${percent(state.pan8d)}`);
   if (state.lowpass > 0) parts.push(`filtre ${percent(state.lowpass)}`);
+  if (state.punch > 0) parts.push(`punch ${percent(state.punch)}`);
+  if (state.width !== 0) parts.push(state.width < 0 ? `stéréo resserrée ${percent(-state.width)}` : `stéréo élargie ${percent(state.width)}`);
+  if (state.karaoke > 0) parts.push(`karaoké ${percent(state.karaoke)}`);
+  if (state.lofi > 0) parts.push(`lo-fi ${percent(state.lofi)}`);
+  if (state.vinyl > 0) parts.push(`vinyle ${percent(state.vinyl)}`);
   if (state.gains[state.bandCount].some((gain) => gain !== 0)) parts.push(`égaliseur ${state.bandCount} bandes`);
   return parts.length ? parts.join(' · ') : 'Aucun effet';
 }
@@ -460,7 +569,36 @@ on('fx_state', (payload) => {
   if (next.audio === status.audio && next.reason === status.reason) return;
   Object.assign(status, next);
   notify();
+  broadcast();
 });
+
+const karaoke = { state: 'missing', progress: 0, latency: 0 };
+const karaokeListeners = new Set();
+const KARAOKE_STATES = new Set(['missing', 'downloading', 'download_failed', 'off', 'loading', 'ready', 'failed']);
+
+export function getKaraoke() {
+  return { ...karaoke };
+}
+
+export function onKaraoke(listener) {
+  karaokeListeners.add(listener);
+  return () => karaokeListeners.delete(listener);
+}
+
+function takeKaraoke(payload) {
+  if (!KARAOKE_STATES.has(payload?.state)) return;
+  karaoke.state = payload.state;
+  karaoke.progress = Number.isFinite(payload.progress) ? Math.min(100, Math.max(0, payload.progress)) : 0;
+  karaoke.latency = Number.isFinite(payload.latency) ? Math.max(0, payload.latency) : 0;
+  for (const listener of karaokeListeners) listener(getKaraoke());
+}
+
+export function downloadKaraoke() {
+  send('karaoke_download');
+}
+
+on('fx_karaoke', takeKaraoke);
+request('karaoke_model').then(takeKaraoke);
 
 // Fenêtre cachée : le moteur cesse d'envoyer les niveaux des jauges.
 document.addEventListener('visibilitychange', pushNative);

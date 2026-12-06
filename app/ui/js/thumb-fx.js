@@ -42,7 +42,7 @@ export const THUMB_TINT_LABELS = [...DUOTONES.map((duotone) => duotone.label), '
 const THUMB_TINT_INKS = [...DUOTONES.map((duotone) => duotone.ink), SOURCE_INK];
 export const THUMB_SIZES = GRIDS.pixel.length;
 export const THUMB_SOURCE_SIZE = SOURCE_SIZE;
-export const THUMB_BASES = ['cover', 'noise'];
+export const THUMB_BASES = ['cover', 'noise', 'image'];
 export const THUMB_SEED_MAX = 99999;
 const NOISE_OCTAVES = 3;
 const NOISE_CELLS = 2.2;

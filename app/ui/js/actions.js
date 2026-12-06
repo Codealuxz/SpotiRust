@@ -1,17 +1,24 @@
 import { get, post, put, del } from './api.js';
-import { log } from './bridge.js';
+import { log, request } from './bridge.js';
+import { forgetLikedLibrary } from './liked-library.js';
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { openMenu, closeMenus, isMenuAnchoredTo, notify, notifyUndo, openDialog } from './menu.js';
 import {
-  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, knownPlaylist, isOwnPlaylist,
-  rememberPlaylist, forgetPlaylist, patchPlaylist, readFolders, folderOf, createFolder, renameFolder, deleteFolder, moveToFolder, unpinPlaylist, writeThumbStyle, LIKED_ID,
+  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, changeFollowed, EPISODES_ID, knownPlaylist, isOwnPlaylist, isEditablePlaylist,
+  rememberPlaylist, forgetPlaylist, patchPlaylist, readFolders, folderOf, createFolder, renameFolder, deleteFolder, moveToFolder, pinPlaylist, unpinPlaylist, renamePinned, writeThumbStyle, LIKED_ID,
 } from './library.js';
 import { pickThumbStyle } from './thumb-picker.js';
 import { playlistCover, coverUpload } from './thumbs.js';
 import { radioFor } from './recommend.js';
+import { buildMix, mixKindOf } from './mixes.js';
+import { isExcluded, setExcluded } from './excluded.js';
+import { loadSmart, smartOf, forgetSmart, fillSmart, rulesForm, forgottenRules, SMART_DESCRIPTION, FORGOTTEN_NAME } from './smart.js';
+import { exportPlaylist, snapshotBefore, readVersions, restoreVersion, versionLabel, tracksInText, importTracks, IMPORT_MAX_BYTES } from './playlist-tools.js';
 
+// Laisse au lecteur le temps d'annoncer son vrai mode après un lancement.
+const SHUFFLE_CHECK_MS = 5000;
 const STATUS_NETWORK = 0;
 const STATUS_BAD_REQUEST = 400;
 const STATUS_UNAUTHORIZED = 401;
@@ -48,6 +55,7 @@ const MENU_LABELS = {
   playlist: 'Actions de la playlist',
   album: 'Actions de l’album',
   artist: 'Actions de l’artiste',
+  show: 'Actions de l’émission',
   folder: 'Actions du dossier',
   create: 'Créer',
 };
@@ -56,6 +64,11 @@ const SAVE_LABEL = 'Ajouter aux Titres likés';
 const SAVED_LABEL = 'Enregistré dans Titres likés : ajouter à une playlist ou retirer';
 const LIBRARY_ADD_LABEL = 'Ajouter à la bibliothèque';
 const LIBRARY_REMOVE_LABEL = 'Supprimer de la bibliothèque';
+// Suivre un artiste passe par la même route de bibliothèque que le reste depuis février 2026.
+const LIBRARY_LABELS = {
+  artist: { add: 'Suivre', remove: 'Ne plus suivre', added: 'Artiste suivi', removed: 'Tu ne suis plus cet artiste' },
+  show: { add: 'Suivre l’émission', remove: 'Ne plus suivre l’émission', added: 'Émission suivie', removed: 'Émission retirée' },
+};
 const LIKED_NAME = 'Titres likés';
 const LIKE_LABEL = 'Enregistrer dans Titres likés';
 const UNLIKE_LABEL = 'Retirer des Titres likés';
@@ -79,6 +92,10 @@ const SOURCE_EMPTY = 'Aucun titre à ajouter.';
 const BULK_BUSY = 'Un ajout est déjà en cours, patiente quelques secondes.';
 const CREATE_ERROR = 'Impossible de créer la playlist.';
 const EDIT_ERROR = 'Impossible de modifier la playlist.';
+const SMART_ERROR = 'Impossible de remplir la playlist intelligente.';
+const EXPORT_ERROR = 'Impossible d’exporter la playlist.';
+const RESTORE_ERROR = 'Impossible de restaurer cette version.';
+const VISIBILITY_ERROR = 'Impossible de changer la visibilité de la playlist.';
 const REMOVE_ERROR = 'Impossible de retirer ce titre de la playlist.';
 const COPY_ERROR = 'Copie impossible.';
 
@@ -103,6 +120,21 @@ const queueChanges = createSignal();
 const sidebarPinChanges = createSignal();
 
 export const onLikedChange = likedChanges.subscribe;
+const likedTotals = createSignal();
+export const onLikedTotal = likedTotals.subscribe;
+
+// Playlists où l'on sait un titre présent, pour cette session : relire toutes les playlists à chaque ouverture du panneau coûterait trop d'appels.
+const knownPlacements = new Map();
+
+function placeTrack(uri, playlistId, inside) {
+  const ids = knownPlacements.get(uri) ?? new Set();
+  if (inside) ids.add(playlistId);
+  else ids.delete(playlistId);
+  if (ids.size) knownPlacements.set(uri, ids);
+  else knownPlacements.delete(uri);
+}
+
+const isPlaced = (uri, playlistId) => knownPlacements.get(uri)?.has(playlistId) === true;
 export const onQueueChange = queueChanges.subscribe;
 export const onSidebarPinsChange = sidebarPinChanges.subscribe;
 
@@ -148,6 +180,7 @@ async function sendWithFallback(change, path, query, body) {
 // Titres, albums et playlists passent par la même route de bibliothèque ; seuls les titres comptent comme « likés ».
 async function setSaved(uri, saved) {
   await sendWithFallback(saved ? put : del, PATH_LIBRARY, { uris: uri }, { uris: [uri] });
+  if (isTrackUri(uri)) forgetLikedLibrary();
   (isTrackUri(uri) ? likedChanges : savedChanges).emit(isTrackUri(uri) ? { uri, liked: saved } : { uri, saved });
 }
 
@@ -170,8 +203,20 @@ export async function isLiked(uri) {
 // Départ sur un titre tiré au sort, puis mode aléatoire : sinon la lecture commence toujours par le premier.
 export async function shufflePlay(contextUri, total = null) {
   const offsetIndex = Number.isFinite(total) && total > 1 ? Math.floor(Math.random() * total) : null;
+  // Le mode est réglé avant le lancement : réglé après, Spotify garde parfois la suite du contexte dans l'ordre.
+  const early = await player.setShuffle(true).then(() => true, (error) => {
+    log(`aléatoire : réglage avant lecture refusé (${statusOf(error)})`);
+    return false;
+  });
   await player.play({ contextUri, offsetIndex });
-  await player.setShuffle(true);
+  if (!early) await player.setShuffle(true);
+  // Si le lecteur annonce encore l'ordre normal une fois lancé, le mode est renvoyé une fois.
+  setTimeout(() => {
+    const state = player.getState();
+    if (state.context?.uri !== contextUri || state.shuffle) return;
+    log('aléatoire : mode perdu au lancement, renvoyé');
+    player.setShuffle(true).catch((error) => log(`aléatoire : renvoi refusé (${statusOf(error)})`));
+  }, SHUFFLE_CHECK_MS);
 }
 
 function paintSave(button, liked) {
@@ -370,13 +415,29 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       queueChanges.emit();
     }),
 
+    // Ne relit que les likes récents : un titre liké ailleurs (téléphone) qui manquait apparaît sans tout reparcourir.
+    async refreshLiked() {
+      const result = await request('liked_refresh');
+      if (!Number.isFinite(result?.added)) {
+        fail('actualisation des titres likés', { status: result?.status }, LIKED_ERROR);
+        return;
+      }
+      forgetLikedLibrary();
+      likedTotals.emit(result.total);
+      notify(result.added ? `${countTitles(result.added)} ajouté${result.added > 1 ? 's' : ''} aux ${LIKED_NAME}` : `${LIKED_NAME} déjà à jour`);
+      if (currentRoute()?.name === 'liked') reload();
+    },
+
+    // Renvoie true si le changement a eu lieu.
     async changeLiked(uri, liked) {
       try {
         await setSaved(uri, liked);
         if (liked) notify(`Ajouté aux ${LIKED_NAME}`);
         else notifyUndo(`Retiré des ${LIKED_NAME}`, () => actions.changeLiked(uri, true));
+        return true;
       } catch (error) {
         fail('mise à jour des likes', error, explain(error, {}, LIKED_ERROR));
+        return false;
       }
     },
 
@@ -411,7 +472,9 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       }
       if (kind === 'playlist' && saved) rememberPlaylist(known);
       if (kind === 'playlist' && !saved) forgetPlaylist(id);
-      notify(saved ? 'Ajouté à la bibliothèque' : 'Retiré de la bibliothèque');
+      if (kind === 'artist') changeFollowed({ ...entity, id }, saved);
+      const labels = LIBRARY_LABELS[kind];
+      notify(saved ? labels?.added ?? 'Ajouté à la bibliothèque' : labels?.removed ?? 'Retiré de la bibliothèque');
       return true;
     },
 
@@ -422,10 +485,12 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       adding.add(key);
       try {
         if (await playlistContains(playlist.id, uri)) {
+          placeTrack(uri, playlist.id, true);
           notify(`Déjà dans ${quoted(playlistLabel(playlist))}`);
           return true;
         }
         await post(`/v1/playlists/${playlist.id}/items`, { body: { uris: [uri] } });
+        placeTrack(uri, playlist.id, true);
         notify(`Ajouté à ${quoted(playlistLabel(playlist))}`);
         return true;
       } catch (error) {
@@ -492,13 +557,158 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       }
     },
 
-    async removeFromPlaylist(playlistId, uri, onRemoved) {
+    async setPlaylistPublic(playlist, isPublic) {
+      try {
+        await put(`/v1/playlists/${playlist.id}`, { body: { public: isPublic } });
+        patchPlaylist(playlist.id, { public: isPublic });
+        notify(isPublic ? 'Playlist rendue publique' : 'Playlist rendue privée');
+        const route = currentRoute();
+        if (route?.name === 'playlist' && route.id === playlist.id) reload();
+      } catch (error) {
+        fail('visibilité de playlist', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, VISIBILITY_ERROR));
+      }
+    },
+
+    async createSmart(forgotten) {
+      const rules = forgotten ? forgottenRules() : { ...forgottenRules(), forgotten: false, order: 'added', limit: 100 };
+      const form = rulesForm(rules);
+      const values = await openDialog({
+        title: forgotten ? FORGOTTEN_NAME : 'Playlist intelligente',
+        message: forgotten
+          ? 'Des titres likés depuis plus de deux mois, que tu n’as pas écoutés depuis trois mois, sur SpotiRust ou sur ListenBrainz. Renouvelés chaque jour.'
+          : 'Choisis les règles : la playlist se remplit avec tes titres likés qui les respectent, et se remet à jour chaque jour.',
+        fields: [{ name: 'name', label: 'Nom', value: forgotten ? FORGOTTEN_NAME : 'Ma playlist intelligente', required: true, maxLength: MAX_PLAYLIST_NAME }],
+        body: form.node,
+        confirmLabel: 'Créer',
+      });
+      if (!values) return;
+      const chosen = form.read();
+      let playlist;
+      try {
+        playlist = await post(PATH_CREATE_PLAYLIST, { body: { name: values.name, public: false, description: SMART_DESCRIPTION } });
+      } catch (error) {
+        fail('création de playlist intelligente', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, CREATE_ERROR));
+        return;
+      }
+      if (!entityId(playlist)) {
+        fail('création de playlist intelligente', new Error('réponse sans identifiant'), CREATE_ERROR);
+        return;
+      }
+      rememberPlaylist(playlist);
+      const filling = fillSmart(playlist.id, chosen);
+      navigate({ name: 'playlist', id: playlist.id });
+      try {
+        const count = await filling;
+        notify(count ? `${countTitles(count)} dans ${quoted(values.name)}` : 'Aucun titre liké ne respecte ces règles pour l’instant');
+      } catch (error) {
+        fail('remplissage de playlist intelligente', error, explain(error, {}, SMART_ERROR));
+      }
+    },
+
+    // Ouvre la playlist dès sa création : son remplissage s'y affiche.
+    async buildMix(kind) {
+      notify('Préparation de la playlist…');
+      try {
+        const { count } = await buildMix(kind, (id) => navigate({ name: 'playlist', id }));
+        notify(count ? `${countTitles(count)} dans la playlist` : 'Rien de neuf trouvé pour l’instant');
+      } catch (error) {
+        fail(`playlist ${kind}`, error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, CREATE_ERROR));
+      }
+    },
+
+    async refreshSmart(playlist, rules = null) {
+      const entry = smartOf(playlist.id);
+      if (!entry) return;
+      const filling = fillSmart(playlist.id, rules ?? entry.rules);
+      const route = currentRoute();
+      if (route?.name === 'playlist' && route.id === playlist.id) reload();
+      try {
+        const count = await filling;
+        notify(`${countTitles(count)} dans ${quoted(playlistLabel(playlist))}`);
+      } catch (error) {
+        fail('mise à jour de playlist intelligente', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, SMART_ERROR));
+      }
+    },
+
+    async editSmart(playlist) {
+      const entry = smartOf(playlist.id);
+      if (!entry) return;
+      const form = rulesForm(entry.rules);
+      const confirmed = await openDialog({ title: 'Règles de la playlist', body: form.node, confirmLabel: 'Appliquer' });
+      if (confirmed) await actions.refreshSmart(playlist, form.read());
+    },
+
+    stopSmart(playlist) {
+      forgetSmart(playlist.id);
+      notify('La playlist ne sera plus mise à jour : son contenu reste tel quel');
+    },
+
+    async exportPlaylist(playlist) {
+      notify('Export en préparation…');
+      try {
+        const { file, count } = await exportPlaylist(playlist);
+        notify(`${countTitles(count)} exportés dans Téléchargements : ${file}`);
+      } catch (error) {
+        fail('export de playlist', error, error.message ?? EXPORT_ERROR);
+      }
+    },
+
+    // Ajoute les titres d'un CSV exporté par SpotiRust (ou de tout fichier texte avec des liens Spotify).
+    async importPlaylist(playlist) {
+      const file = await chooseFile('.csv,.txt,text/csv,text/plain');
+      if (!file) return;
+      try {
+        if (file.size > IMPORT_MAX_BYTES) throw new Error('Fichier trop lourd (5 Mo au plus).');
+        const uris = tracksInText(await file.text());
+        if (uris.length === 0) throw new Error('Aucun titre Spotify trouvé dans ce fichier.');
+        const confirmed = await openDialog({
+          title: `Importer ${countTitles(uris.length)} ?`,
+          message: 'Ceux qui ne sont pas encore dans la playlist sont ajoutés à la fin. Le contenu actuel est gardé comme version.',
+          confirmLabel: 'Importer',
+        });
+        if (!confirmed) return;
+        notify('Import en cours…');
+        const { added, skipped } = await importTracks(playlist, uris);
+        notify(added ? `${countTitles(added)} ajoutés${skipped ? `, ${skipped} déjà présents` : ''}` : 'Tous ces titres sont déjà dans la playlist');
+        const route = currentRoute();
+        if (added && route?.name === 'playlist' && route.id === playlist.id) reload();
+      } catch (error) {
+        fail('import de playlist', error, error.message ?? 'Import impossible.');
+      }
+    },
+
+    async restoreVersion(playlist, version) {
+      const confirmed = await openDialog({
+        title: `Revenir à la version du ${versionLabel(version)} ?`,
+        message: 'Le contenu actuel est gardé comme version : tu pourras y revenir.',
+        confirmLabel: 'Restaurer',
+      });
+      if (!confirmed) return;
+      try {
+        await restoreVersion(playlist, version);
+        notify('Version restaurée');
+        const route = currentRoute();
+        if (route?.name === 'playlist' && route.id === playlist.id) reload();
+      } catch (error) {
+        fail('restauration de playlist', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, RESTORE_ERROR));
+      }
+    },
+
+    // Renvoie true si le titre a été retiré.
+    async removeFromPlaylist(playlistId, uri, onRemoved = null) {
+      const name = knownPlaylist(playlistId)?.name;
+      await snapshotBefore(playlistId, name);
       try {
         await del(`/v1/playlists/${playlistId}/items`, { body: { items: [{ uri }] } });
-        onRemoved(uri);
-        notify('Retiré de la playlist');
+        placeTrack(uri, playlistId, false);
+        onRemoved?.(uri);
+        notify(name ? `Retiré de ${quoted(name)}` : 'Retiré de la playlist');
+        const route = currentRoute();
+        if (!onRemoved && route?.name === 'playlist' && route.id === playlistId) reload();
+        return true;
       } catch (error) {
         fail('retrait d’un titre', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, REMOVE_ERROR));
+        return false;
       }
     },
 
@@ -511,11 +721,18 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       }
     },
 
-    togglePin(id) {
+    // Une playlist hors bibliothèque (Spotify, d'un ami…) entre dans la liste en s'épinglant, et en sort en se désépinglant.
+    togglePin(id, name = null) {
       try {
+        const outside = name !== null && !isLibraryPlaylist(id);
+        if (outside && !isSidebarPinned(id)) {
+          pinPlaylist(id);
+          renamePinned(id, name);
+        }
         const pinned = toggleSidebarPin(id);
+        if (outside && !pinned) unpinPlaylist(id);
         sidebarPinChanges.emit();
-        notify(pinned ? 'Épinglée en haut de la liste' : 'Désépinglée');
+        notify(pinned ? 'Épinglé en haut de la liste' : 'Désépinglé');
       } catch (error) {
         report(error);
       }
@@ -528,7 +745,7 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       if (!choice) return;
       const { pref, upload } = choice;
       try {
-        writeThumbStyle(playlist.id, pref.style === 'original' && pref.base !== 'noise' ? null : pref);
+        writeThumbStyle(playlist.id, pref.style === 'original' && pref.base === 'cover' ? null : pref);
         notify('Miniature mise à jour');
         reload();
       } catch (error) {
@@ -684,13 +901,27 @@ function trackItems(track, actions, context) {
     { label: 'Aller à l’album', icon: 'disc', disabled: !albumId, onSelect: () => actions.navigate({ name: 'album', id: albumId }) },
     { label: 'Aller à la radio', icon: 'radio', disabled: !playable, onSelect: () => actions.startRadio(track) },
     SEPARATOR,
+    excludeItem(track, uri),
     shareItem('track', id, actions),
   ];
 }
 
-function pinItem(id, actions) {
+function excludeItem(track, uri) {
+  const excluded = isExcluded(uri);
+  return {
+    label: excluded ? 'Remettre dans mes recommandations' : 'Exclure de mes recommandations',
+    icon: 'eyeOff',
+    disabled: !uri?.startsWith('spotify:track:'),
+    async onSelect() {
+      const heard = await setExcluded(track, !excluded);
+      notify(excluded ? 'Titre remis dans tes recommandations' : `Titre exclu de tes recommandations${heard ? ', ListenBrainz prévenu' : ''}`);
+    },
+  };
+}
+
+function pinItem(id, actions, name = null) {
   const pinned = isSidebarPinned(id);
-  return { label: pinned ? 'Désépingler' : 'Épingler', icon: pinned ? 'pinFilled' : 'pin', onSelect: () => actions.togglePin(id) };
+  return { label: pinned ? 'Désépingler' : 'Épingler', icon: pinned ? 'pinFilled' : 'pin', onSelect: () => actions.togglePin(id, name) };
 }
 
 const thumbItem = (playlist, actions) => ({ label: 'Changer la miniature…', icon: 'image', onSelect: () => actions.changeThumb(playlist) });
@@ -738,14 +969,80 @@ function playlistItems(entity, actions) {
       toItem: (target) => ({ label: playlistLabel(target), thumb: thumbOf(target), onSelect: () => actions.copyAll('playlist', id, target) }),
     }, actions),
     SEPARATOR,
-    ...(isOwnPlaylist(playlist) ? [{ label: 'Modifier les détails', icon: 'edit', onSelect: () => actions.editPlaylist(playlist) }] : []),
+    ...(isOwnPlaylist(playlist) ? [
+      { label: 'Modifier les détails', icon: 'edit', onSelect: () => actions.editPlaylist(playlist) },
+      ...visibilityItems(playlist, actions),
+    ] : []),
+    ...(mixKindOf(id) ? [{ label: 'Refaire maintenant', icon: 'refresh', onSelect: () => actions.buildMix(mixKindOf(id)) }] : []),
+    ...(smartOf(id) ? [
+      { label: 'Mettre à jour maintenant', icon: 'refresh', onSelect: () => actions.refreshSmart(playlist) },
+      { label: 'Modifier les règles', icon: 'sliders', onSelect: () => actions.editSmart(playlist) },
+      { label: 'Ne plus mettre à jour', icon: 'close', onSelect: () => actions.stopSmart(playlist) },
+    ] : []),
     thumbItem({ id, name: playlist.name, images: playlist.images }, actions),
     libraryItem(playlist, inLibrary, actions),
-    // Seules les playlists de la bibliothèque figurent dans la barre latérale : épingler ou ranger les autres n'aurait aucun effet visible.
-    ...(inLibrary ? [pinItem(id, actions), folderItem(id, actions)] : []),
+    pinItem(id, actions, playlist.name ?? ''),
+    // Les dossiers ne rangent que la bibliothèque.
+    ...(inLibrary ? [folderItem(id, actions)] : []),
     SEPARATOR,
     shareItem('playlist', id, actions),
+    backupItem(playlist, actions),
   ];
+}
+
+function backupItem(playlist, actions) {
+  const editable = isEditablePlaylist(playlist);
+  return {
+    label: 'Sauvegarde',
+    icon: 'download',
+    children: [
+      { label: 'Exporter en CSV', icon: 'download', onSelect: () => actions.exportPlaylist(playlist) },
+      ...(editable ? [
+        { label: 'Importer un CSV…', icon: 'plus', onSelect: () => actions.importPlaylist(playlist) },
+        versionsItem(playlist, actions),
+      ] : []),
+    ],
+  };
+}
+
+// Fenêtre de choix de fichier de macOS ; null si elle est fermée sans choix.
+function chooseFile(accept) {
+  return new Promise((resolve) => {
+    const input = el('input', { attrs: { type: 'file', accept, hidden: true } });
+    input.addEventListener('change', () => {
+      resolve(input.files?.[0] ?? null);
+      input.remove();
+    });
+    input.addEventListener('cancel', () => {
+      resolve(null);
+      input.remove();
+    });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+function versionsItem(playlist, actions) {
+  return {
+    label: 'Restaurer une version',
+    icon: 'reset',
+    children: async () => {
+      const versions = await readVersions(playlist.id);
+      if (versions.length === 0) return [{ label: 'Aucune version gardée pour l’instant', disabled: true }];
+      return [
+        { heading: 'Gardées avant chaque modification' },
+        ...versions.map((version) => ({ label: versionLabel(version), icon: 'reset', onSelect: () => actions.restoreVersion(playlist, version) })),
+      ];
+    },
+  };
+}
+
+// Spotify refuse qu'une playlist collaborative soit publique : l'option n'est pas proposée.
+function visibilityItems(playlist, actions) {
+  if (playlist.collaborative) return [];
+  return [playlist.public === false
+    ? { label: 'Rendre publique', icon: 'globe', onSelect: () => actions.setPlaylistPublic(playlist, true) }
+    : { label: 'Rendre privée', icon: 'lock', onSelect: () => actions.setPlaylistPublic(playlist, false) }];
 }
 
 // Playlist générée par Spotify, épinglée dans la barre latérale : l'API n'en laisse lire ni le détail ni le contenu.
@@ -758,6 +1055,8 @@ function pinnedItems(pin, actions) {
     { label: 'Lecture aléatoire', icon: 'shuffle', onSelect: () => actions.shuffle(uri, null) },
     SEPARATOR,
     thumbItem({ id, name: pin.name, images: pin.images }, actions),
+    // Sans nom : épingler ou désépingler la garde dans la liste, seul « Retirer » l'en sort.
+    pinItem(id, actions),
     { label: 'Retirer', icon: 'close', onSelect: () => actions.unpin(id) },
     shareItem('playlist', id, actions),
   ];
@@ -766,6 +1065,7 @@ function pinnedItems(pin, actions) {
 const likedListItems = (actions) => [
   { label: 'Lire', icon: 'play', onSelect: () => actions.playLiked(false) },
   { label: 'Lecture aléatoire', icon: 'shuffle', onSelect: () => actions.playLiked(true) },
+  { label: 'Actualiser', icon: 'refresh', onSelect: () => actions.refreshLiked() },
   SEPARATOR,
   pinItem(LIKED_ID, actions),
   folderItem(LIKED_ID, actions),
@@ -796,11 +1096,27 @@ function albumItems(album, actions) {
 function artistItems(artist, actions) {
   const id = entityId(artist);
   if (!id) return null;
+  const uri = `spotify:artist:${id}`;
   return [
-    { label: 'Lire', icon: 'play', onSelect: () => actions.play(`spotify:artist:${id}`) },
+    { label: 'Lire', icon: 'play', onSelect: () => actions.play(uri) },
     { label: 'Ouvrir', icon: 'user', onSelect: () => actions.navigate({ name: 'artist', id }) },
     SEPARATOR,
+    savedItem(uri, LIBRARY_LABELS.artist, (saved) => actions.changeSaved('artist', artist, saved)),
+    pinItem(`artist:${id}`, actions),
     shareItem('artist', id, actions),
+  ];
+}
+
+function showItems(show, actions) {
+  const id = entityId(show);
+  if (!id) return null;
+  const uri = `spotify:show:${id}`;
+  return [
+    { label: 'Lire', icon: 'play', onSelect: () => actions.play(uri) },
+    { label: 'Ouvrir', icon: 'podcast', onSelect: () => actions.navigate({ name: 'show', id }) },
+    SEPARATOR,
+    savedItem(uri, LIBRARY_LABELS.show, (saved) => actions.changeSaved('show', show, saved)),
+    shareItem('show', id, actions),
   ];
 }
 
@@ -811,22 +1127,22 @@ const folderItems = (folder, actions) => [
 
 const createItems = (actions) => [
   { label: NEW_PLAYLIST, icon: 'playlistAdd', onSelect: () => actions.createPlaylist() },
+  { label: 'Playlist intelligente', icon: 'sparkle', onSelect: () => actions.createSmart(false) },
+  { label: FORGOTTEN_NAME, icon: 'reset', onSelect: () => actions.createSmart(true) },
   { label: NEW_FOLDER, icon: 'folder', onSelect: () => actions.newFolder() },
 ];
 
 function saveTarget(playlist, uri, actions) {
-  let added = false;
+  let added = isPlaced(uri, playlist.id);
   return {
     label: playlistLabel(playlist),
     thumb: thumbOf(playlist),
-    checked: false,
+    checked: added,
     keepOpen: true,
+    // Recliquer une liste cochée retire le titre, comme une case à cocher.
     async onSelect() {
-      if (added) {
-        notify(`Déjà dans ${quoted(playlistLabel(playlist))}`);
-        return null;
-      }
-      added = await actions.addToPlaylist(playlist, uri);
+      if (added) added = !(await actions.removeFromPlaylist(playlist.id, uri));
+      else added = await actions.addToPlaylist(playlist, uri);
       return { checked: added };
     },
   };
@@ -869,6 +1185,7 @@ export function createMenus(host) {
     playlist: (entity) => playlistItems(entity, actions),
     album: (entity) => albumItems(entity, actions),
     artist: (entity) => artistItems(entity, actions),
+    show: (entity) => showItems(entity, actions),
   };
 
   async function toggleSavePanel(anchor, track) {
@@ -881,6 +1198,7 @@ export function createMenus(host) {
     savePanelLoading = true;
     const targets = await editableTargets((playlist) => saveTarget(playlist, uri, actions));
     savePanelLoading = false;
+    let liked = true;
     openMenu([
       { heading: 'Enregistré dans' },
       {
@@ -888,16 +1206,16 @@ export function createMenus(host) {
         thumb: thumbOf({ id: LIKED_ID, name: LIKED_NAME }),
         checked: true,
         keepOpen: true,
-        // Ce panneau sert à ajouter : recliquer une liste déjà cochée ne retire rien, le cœur du titre s'en charge.
-        onSelect: () => {
-          notify(`Déjà dans ${quoted(LIKED_NAME)}`);
-          return null;
+        async onSelect() {
+          if (await actions.changeLiked(uri, !liked)) liked = !liked;
+          return { checked: liked };
         },
       },
+      ...targets.filter((item) => item.checked),
       SEPARATOR,
       { heading: 'Ajouter à une playlist' },
       { label: NEW_PLAYLIST, icon: 'plus', onSelect: () => actions.createPlaylist((playlist) => actions.addToPlaylist(playlist, uri)) },
-      ...targets,
+      ...targets.filter((item) => !item.checked),
     ], { label: SAVE_PANEL_LABEL, anchor });
   }
 
@@ -941,7 +1259,7 @@ export function createMenus(host) {
     function show(value) {
       if (value === saved) return;
       saved = value;
-      const label = value ? LIBRARY_REMOVE_LABEL : LIBRARY_ADD_LABEL;
+      const label = value ? LIBRARY_LABELS[kind]?.remove ?? LIBRARY_REMOVE_LABEL : LIBRARY_LABELS[kind]?.add ?? LIBRARY_ADD_LABEL;
       button.classList.toggle('is-on', value);
       button.replaceChildren(icon(value ? 'checkCircle' : 'plusCircle', 24));
       button.title = label;
@@ -976,6 +1294,10 @@ export function createMenus(host) {
     album: (node, album) => attach(node, MENU_LABELS.album, () => itemsFor.album(album)),
     artist: (node, artist) => attach(node, MENU_LABELS.artist, () => itemsFor.artist(artist)),
     liked: (node) => attach(node, MENU_LABELS.playlist, () => likedListItems(actions)),
+    episodes: (node) => attach(node, MENU_LABELS.playlist, () => [
+      { label: 'Ouvrir', icon: 'podcast', onSelect: () => actions.navigate({ name: EPISODES_ID }) },
+      pinItem(EPISODES_ID, actions),
+    ]),
     pinned: (node, pin) => attach(node, MENU_LABELS.playlist, () => pinnedItems(pin, actions)),
     folder: (node, folder) => attach(node, MENU_LABELS.folder, () => folderItems(folder, actions)),
     // Menus ouverts par un bouton (« … » d'un en-tête, « + » de la barre latérale) plutôt qu'au clic droit.
@@ -984,6 +1306,9 @@ export function createMenus(host) {
     toggleLiked: actions.toggleLiked,
     addToPlaylist: actions.addToPlaylist,
     editPlaylist: actions.editPlaylist,
+    createPlaylist: () => actions.createPlaylist(),
+    createSmart: (forgotten) => actions.createSmart(forgotten),
+    buildMix: (kind) => actions.buildMix(kind),
     saveButton,
     libraryButton,
     toggleSavePanel,

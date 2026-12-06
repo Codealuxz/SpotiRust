@@ -1,15 +1,18 @@
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
-import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix } from './fx.js';
+import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, openDownload } from './update.js';
+import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset } from './fx.js';
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
 import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
 import { readToastPrefs, writeToastPrefs, previewToast } from './toast.js';
 import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHapticPrefs, previewHaptic } from './haptics.js';
-import { openDialog, notify } from './menu.js';
+import { openDialog, openMenu, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
 import { IS_MAC, THIS_DEVICE } from './platform.js';
+import { listenbrainzState, askListenbrainzLink, logoutListenbrainz, readListenbrainzPrefs, writeListenbrainzPrefs, syncListenbrainz, forgetListenbrainzHistory, listenbrainzHistorySize, listenbrainzSyncedAt, problemText, lovedStats, listenbrainzRecommendations, openListenbrainzPlaylist } from './listenbrainz.js';
+import { readDeskPrefs, writeDeskPrefs, GLOBAL_SHORTCUTS, GLOBAL_PREFIX } from './desk.js';
 import { SHORTCUTS, FIXED_SHORTCUTS, comboOf, comboFor, keysOf, assign, clear as clearShortcut, resetAll, isCustom } from './shortcuts.js';
 
 const NO_EFFECT = 'Aucun effet';
@@ -35,6 +38,11 @@ const MODULES = [
   { title: 'Réverbération', hint: 'Place le son dans une salle.', iconName: 'disc', keys: ['reverb', 'reverbSize'] },
   { title: 'Écho', hint: 'Répète le son après un délai.', iconName: 'repeat', keys: ['echo', 'echoTime'] },
   { title: '8D', hint: 'Fait tourner le son autour de toi. À écouter au casque.', iconName: 'refresh', keys: ['pan8d', 'pan8dPeriod'] },
+  { title: 'Punch', hint: 'Compresseur qui fait claquer les kicks et resserre les graves.', iconName: 'speaker', keys: ['punch'] },
+  { title: 'Largeur stéréo', hint: 'À gauche, le son se resserre jusqu’au mono. À droite, il s’élargit autour de toi.', iconName: 'mix', keys: ['width'] },
+  { title: 'Karaoké', hint: 'Une IA sépare la voix des instruments et la retire. Le son prend environ une seconde de retard.', iconName: 'lyrics', keys: ['karaoke'] },
+  { title: 'Lo-fi', hint: 'Son granuleux et numérique, façon vieille console 8-bit.', iconName: 'mixer', keys: ['lofi'] },
+  { title: 'Vinyle', hint: 'Craquements, souffle et son adouci, comme un vieux disque.', iconName: 'disc', keys: ['vinyl'] },
 ];
 const SLIDER_KEY_STEPS = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1, PageUp: 10, PageDown: -10 };
 const TITLE = 'Effets audio';
@@ -78,6 +86,7 @@ const compact = (value, digits) => String(Number(value.toFixed(digits))).replace
 const formatRate = (value) => `${value.toFixed(2).replace('.', ',')}×`;
 const formatDecibels = (value) => `${signed(value)}${NBSP}dB`;
 const formatPercent = (value) => `${Math.round(value * PERCENT)}${NBSP}%`;
+const formatWidth = (value) => (value === 0 ? 'Normal' : value <= -1 ? 'Mono' : `${value > 0 ? '+' : '−'}${Math.round(Math.abs(value) * PERCENT)}${NBSP}%`);
 const formatSeconds = (value) => `${compact(value, 1)}${NBSP}s`;
 const formatMilliseconds = (value) => `${Math.round(value * MS_PER_SECOND)}${NBSP}ms`;
 const formatFrequency = (hertz) => (hertz >= KILO ? `${compact(hertz / KILO, 1)}${NBSP}kHz` : `${hertz}${NBSP}Hz`);
@@ -103,6 +112,11 @@ const KNOBS = {
   pan8d: { label: '8D', step: 0.01, format: formatPercent, tag: '8D' },
   pan8dPeriod: { label: 'Tour', ariaLabel: 'Durée d’un tour 8D', step: 0.5, format: formatSeconds },
   lowpass: { label: 'Filtre', step: 0.01, format: formatPercent, tag: 'filtre' },
+  punch: { label: 'Punch', step: 0.01, format: formatPercent, tag: 'punch' },
+  karaoke: { label: 'Voix retirée', ariaLabel: 'Karaoké', step: 0.01, format: formatPercent, tag: 'karaoké' },
+  lofi: { label: 'Écrasement', ariaLabel: 'Lo-fi', step: 0.01, format: formatPercent, tag: 'lo-fi' },
+  width: { label: 'Largeur', ariaLabel: 'Largeur stéréo', step: 0.01, format: formatWidth, tag: 'largeur' },
+  vinyl: { label: 'Grain', ariaLabel: 'Grain du vinyle', step: 0.01, format: formatPercent, tag: 'vinyle' },
 };
 
 function pressable(className, children, onPress, attrs = {}) {
@@ -262,23 +276,103 @@ function resetButton(className, children) {
 
 /* Panneau flottant */
 
+const QUICK_STORAGE_KEY = 'spotirust.fx-quick';
+// Le karaoké reste sur sa carte : il demande une confirmation et un téléchargement qu'un curseur rapide sauterait.
+const QUICK_EXCLUDED = new Set(['karaoke']);
+const QUICK_MAX = 8;
+
+function readQuick() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(QUICK_STORAGE_KEY) ?? 'null');
+    const keys = Array.isArray(stored?.keys) ? stored.keys.filter((key) => key in KNOBS && !QUICK_EXCLUDED.has(key)) : null;
+    return { keys: keys?.length ? [...new Set(keys)].slice(0, QUICK_MAX) : [...PANEL_KNOBS], columns: stored?.columns === 2 ? 2 : 1 };
+  } catch {
+    return { keys: [...PANEL_KNOBS], columns: 1 };
+  }
+}
+
+function writeQuick(quick) {
+  localStorage.setItem(QUICK_STORAGE_KEY, JSON.stringify(quick));
+}
+
 function buildPanel(openSettings) {
-  const controls = PANEL_KNOBS.map(sliderControl);
-  const [speed, bass, reverb] = controls;
+  const quick = readQuick();
+  let editing = false;
+  let knobs = [];
+  let last = null;
   const blockedNote = el('p', { class: 'fx-panel-blocked' });
   const link = pressable('link fx-panel-link', [el('span', { text: 'Tous les réglages' }), icon('chevron', 14)], openSettings);
+  const grid = el('div', { class: 'fx-panel-knobs' });
+  const adder = el('div', { class: 'fx-quick-add', attrs: { role: 'group', 'aria-label': 'Ajouter un effet' } });
+  const layoutButtons = [1, 2].map((columns) => pressable('fx-chip', [document.createTextNode(columns === 1 ? '1 colonne' : '2 colonnes')], () => {
+    quick.columns = columns;
+    save();
+  }, { 'aria-pressed': 'false' }));
+  const editor = el('div', { class: 'fx-quick-editor' }, [
+    el('span', { class: 'fx-quick-heading', text: 'Disposition' }),
+    el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Disposition' } }, layoutButtons),
+    el('span', { class: 'fx-quick-heading', text: 'Ajouter' }),
+    adder,
+  ]);
+  const edit = pressable('fx-icon-button fx-quick-edit', [icon('edit', 15)], () => {
+    editing = !editing;
+    render();
+  }, { 'aria-label': 'Modifier les effets rapides', title: 'Modifier les effets rapides', 'aria-pressed': 'false' });
   const node = el('div', { class: 'fx-panel', attrs: { role: 'dialog', 'aria-label': TITLE, tabindex: '-1' } }, [
-    el('div', { class: 'fx-panel-head' }, [el('span', { class: 'fx-panel-title', text: 'Effets' }), resetButton('fx-icon-button fx-reset', [icon('reset', 15)])]),
-    el('div', { class: 'fx-panel-knobs' }, [speed.node, bass.node, reverb.node]),
+    el('div', { class: 'fx-panel-head' }, [el('span', { class: 'fx-panel-title', text: 'Effets' }), el('span', { class: 'fx-panel-tools' }, [edit, resetButton('fx-icon-button fx-reset', [icon('reset', 15)])])]),
+    grid,
+    editor,
     el('div', { class: 'fx-panel-foot' }, [blockedNote, link]),
   ]);
-  controls.push({
+
+  function save() {
+    writeQuick(quick);
+    render();
+  }
+
+  function knobCard(key) {
+    const control = sliderControl(key);
+    const remove = pressable('fx-quick-remove', [icon('close', 12)], () => {
+      quick.keys = quick.keys.filter((name) => name !== key);
+      save();
+    }, { 'aria-label': `Retirer ${KNOBS[key].ariaLabel ?? KNOBS[key].label}`, title: 'Retirer' });
+    // Le dernier curseur reste : un panneau vide ne servirait à rien.
+    if (quick.keys.length <= 1) remove.setAttribute('aria-disabled', 'true');
+    return { node: el('div', { class: 'fx-quick-item' }, [control.node, remove]), sync: control.sync };
+  }
+
+  function render() {
+    knobs = quick.keys.map(knobCard);
+    grid.replaceChildren(...knobs.map((knob) => knob.node));
+    grid.classList.toggle('is-two', quick.columns === 2);
+    grid.classList.toggle('is-odd', quick.keys.length % 2 === 1);
+    node.classList.toggle('is-editing', editing);
+    node.classList.toggle('is-wide', quick.columns === 2);
+    edit.setAttribute('aria-pressed', String(editing));
+    layoutButtons.forEach((button, index) => button.setAttribute('aria-pressed', String(quick.columns === index + 1)));
+    const missing = Object.keys(KNOBS).filter((key) => !quick.keys.includes(key) && !QUICK_EXCLUDED.has(key));
+    const full = quick.keys.length >= QUICK_MAX;
+    adder.replaceChildren(...missing.map((key) => {
+      const chip = pressable('fx-chip fx-quick-chip', [icon('plus', 12), document.createTextNode(KNOBS[key].ariaLabel ?? KNOBS[key].label)], () => {
+        quick.keys = [...quick.keys, key];
+        save();
+      });
+      if (full) chip.setAttribute('aria-disabled', 'true');
+      return chip;
+    }));
+    if (last) for (const knob of knobs) knob.sync(...last);
+  }
+
+  render();
+  return {
+    node,
     sync(settings, status) {
+      last = [settings, status];
+      for (const knob of knobs) knob.sync(settings, status);
       blockedNote.hidden = !isBlocked(status);
       blockedNote.textContent = blockedTexts(status).short;
     },
-  });
-  return combine(node, controls);
+  };
 }
 
 function createPanelController(button, onOpenSettings) {
@@ -473,8 +567,28 @@ function equalizerSection() {
   const counts = bandCountSelector();
   const flatten = pressable('fx-ghost', [document.createTextNode('Remettre à plat')], () => applyEqPreset(EQ_FLAT_ID));
   const presets = EQ_PRESETS.map((preset) => pressable('fx-chip', [document.createTextNode(preset.name)], () => applyEqPreset(preset.id)));
-  const lockable = [...counts.buttons, flatten, ...presets];
+  const saveCurve = pressable('fx-chip fx-eq-save', [icon('plus', 12), document.createTextNode('Enregistrer')], askEqName);
+  const mine = el('div', { class: 'fx-chips fx-eq-mine', attrs: { role: 'group', 'aria-label': 'Mes courbes' } });
+  let shownMine = null;
+  let mineButtons = [];
+  const lockable = [...counts.buttons, flatten, ...presets, saveCurve];
   let bands = [];
+
+  function renderMine() {
+    const list = listEqPresets();
+    const signature = JSON.stringify(list);
+    if (signature === shownMine) return;
+    shownMine = signature;
+    mineButtons = list.map((preset) => {
+      const apply = pressable('fx-chip fx-eq-chip', [document.createTextNode(preset.name)], () => applyEqPreset(preset.id));
+      const remove = pressable('fx-eq-remove', [icon('close', 11)], async () => {
+        const confirmed = await openDialog({ title: `Supprimer « ${preset.name} » ?`, message: 'La courbe enregistrée disparaît. Les mix qui l’utilisent gardent leur propre copie.', confirmLabel: 'Supprimer', danger: true });
+        if (confirmed) removeEqPreset(preset.id);
+      }, { 'aria-label': `Supprimer la courbe ${preset.name}`, title: 'Supprimer' });
+      return { node: el('span', { class: 'fx-eq-mine-item' }, [apply, remove]), buttons: [apply, remove] };
+    });
+    mine.replaceChildren(...mineButtons.map((item) => item.node), saveCurve);
+  }
 
   function rebuild(frequencies) {
     bands = frequencies.map((frequency, index) => createBand(index, frequency));
@@ -485,6 +599,8 @@ function equalizerSection() {
     el('div', { class: 'eq-toolbar' }, [counts.node, el('span', { class: 'eq-toolbar-label', text: 'bandes' }), flatten]),
     buildGraph(bandsNode),
     el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Courbes d’égaliseur' } }, presets),
+    el('span', { class: 'fx-quick-heading', text: 'Mes courbes' }),
+    mine,
   ], { audio: true });
 
   return {
@@ -497,7 +613,8 @@ function equalizerSection() {
         band.setDisabled(blocked);
       });
       counts.sync(settings);
-      setLocked(lockable, blocked);
+      renderMine();
+      setLocked([...lockable, ...mineButtons.flatMap((item) => item.buttons)], blocked);
       node.classList.toggle('is-blocked', blocked);
     },
   };
@@ -530,12 +647,58 @@ function playbackPage() {
   };
   const speedCard = section('Vitesse', [speed.node, el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Vitesses courantes' } }, steps)], { className: 'is-big-dial' });
   const optionsCard = section('Options', [switchRow(processing, PROCESSING_HINT), switchRow(pitch, PITCH_HINT), switchRow(meters, METERS_HINT)]);
-  return combine(el('div', { class: 'settings-stack' }, [speedCard, optionsCard]), [speed, processing, pitch, meters, quick]);
+  const fade = fadeControl();
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard]), [speed, processing, pitch, meters, quick, fade]);
+}
+
+const switchNode = (label, onToggle) => pressable('fx-switch', [
+  el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+  el('span', { class: 'fx-switch-label', text: label }),
+], onToggle, { role: 'switch', 'aria-checked': 'false' });
+
+// Deux réglages séparés : le fondu classique, et le Mix (bouton de la barre de lecture) qui le remplace tant qu'il est actif.
+function fadeControl() {
+  const crossfade = switchNode('Fondu enchaîné', () => player.setCrossfade(!player.getState().crossfade));
+  const crossLengths = choiceRow('Durée du fondu', player.CROSSFADE_LENGTHS, (id) => {
+    player.setCrossfadeLength(id);
+    show();
+  });
+  const paused = el('p', { class: 'settings-hint', text: 'En pause tant que le Mix est actif : il reprend dès que tu coupes le Mix.' });
+  const mixToggle = switchNode('Mix', () => player.setMix(!player.getState().mix));
+  const mixLengths = choiceRow('Durée des enchaînements du Mix', player.MIX_FADES, (id) => {
+    player.setMixFade(id);
+    show();
+  });
+  function show() {
+    const { crossfade: fading, mix } = player.getState();
+    crossfade.setAttribute('aria-checked', String(fading));
+    crossLengths.show(player.getCrossfadeLength());
+    setLocked([...crossLengths.node.children], !fading || mix);
+    paused.hidden = !(fading && mix);
+    mixToggle.setAttribute('aria-checked', String(mix));
+    mixLengths.show(player.getMixFade());
+    setLocked([...mixLengths.node.children], !mix);
+  }
+  player.subscribe(show);
+  show();
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Fondu enchaîné', [switchRow({ node: crossfade }, 'Sur les toutes dernières secondes, le volume baisse et le titre suivant remonte aussitôt. Rien d’autre ne change : ni vitesse, ni tonalité, ni intro sautée.'), crossLengths.node, paused]),
+      section('Mix', [switchRow({ node: mixToggle }, 'Enchaînements façon DJ : intro sautée, tempo calé, effets de transition. C’est le bouton Mix de la barre de lecture ; il remplace le fondu enchaîné tant qu’il est actif.'), mixLengths.node], { hint: 'Auto tire une durée différente à chaque titre.' }),
+    ]),
+    sync: show,
+  };
 }
 
 function effectsPage() {
-  const controls = [];
+  const speed = sliderControl(SPEED_KEY);
+  const controls = [speed];
   const cards = MODULES.map(({ title, hint, iconName, keys }) => {
+    if (keys.includes('karaoke')) {
+      const card = karaokeCard({ title, hint, iconName });
+      controls.push(card);
+      return card.node;
+    }
     const sliders = keys.map(sliderControl);
     controls.push(...sliders);
     const node = section(title, sliders.map((slider) => slider.node), { audio: true, hint, className: 'fx-unit' });
@@ -543,11 +706,296 @@ function effectsPage() {
     controls.push({ sync: (settings, status) => node.classList.toggle('is-blocked', isBlocked(status)) });
     return node;
   });
-  const summary = summaryLine('fx-mix-summary');
+  const band = mixBand();
+  controls.push(band);
+  const speedBar = el('section', { class: 'settings-section fx-speed-bar' }, [speed.node]);
   const resetAll = resetButton('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: 'Tout réinitialiser' })]);
-  controls.push(summary);
-  cards.push(section('En cours', [summary.node, resetAll], { className: 'fx-unit' }));
-  return combine(el('div', { class: 'settings-stack is-grid' }, cards), controls);
+  return { ...combine(el('div', { class: 'fx-effects' }, [speedBar, el('div', { class: 'settings-stack is-grid' }, cards), band.node]), controls), headAction: resetAll };
+}
+
+const KARAOKE_COST = 'Le modèle tourne sur la carte graphique : compte environ 1,5 Go de mémoire en plus, un processeur plus chargé, et un son qui arrive avec une seconde de retard environ.';
+const KARAOKE_SIZE = '67 Mo, une seule fois';
+const KARAOKE_LOCKED = new Set(['missing', 'downloading', 'download_failed']);
+// Le modèle peut mettre plusieurs secondes à se charger la première fois (compilation pour la puce).
+const KARAOKE_START_TIMEOUT_MS = 20000;
+const KARAOKE_FADE_MS = 120;
+const KARAOKE_START_MARGIN_MS = 150;
+
+const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+function waitKaraoke(test, timeout) {
+  return new Promise((resolve) => {
+    if (test(getKaraoke())) {
+      resolve(getKaraoke());
+      return;
+    }
+    const timer = setTimeout(() => {
+      stop();
+      resolve(getKaraoke());
+    }, timeout);
+    const stop = onKaraoke((next) => {
+      if (!test(next)) return;
+      clearTimeout(timer);
+      stop();
+      resolve(next);
+    });
+  });
+}
+
+/* Bascules du karaoké, d'où qu'elles viennent (carte, mix, préréglage) : la musique s'arrête le temps du changement. */
+
+// Durée typique d'un chargement : sert à faire avancer le pourcentage avant que le modèle réponde.
+const KARAOKE_EXPECTED_MS = 1500;
+const KARAOKE_WAIT_SHARE = 90;
+const loading = { active: false, progress: 0 };
+const loadingListeners = new Set();
+let karaokeFlow = false;
+let karaokeBefore = null;
+
+function showLoading(progress) {
+  loading.active = progress !== null;
+  loading.progress = progress ?? 0;
+  for (const listener of loadingListeners) listener({ ...loading });
+}
+
+function onLoading(listener) {
+  loadingListeners.add(listener);
+  listener({ ...loading });
+  return () => loadingListeners.delete(listener);
+}
+
+// Le pourcentage est estimé tant que le modèle charge ; une fois prêt, il finit sur la durée du retard à prendre.
+async function startKaraoke() {
+  karaokeFlow = true;
+  const began = performance.now();
+  showLoading(0);
+  const timer = setInterval(() => {
+    const elapsed = performance.now() - began;
+    showLoading(Math.min(KARAOKE_WAIT_SHARE, Math.round(KARAOKE_WAIT_SHARE * (1 - Math.exp(-elapsed / KARAOKE_EXPECTED_MS)))));
+  }, 80);
+  try {
+    await player.holdPlayback(async () => {
+      const ready = await waitKaraoke((next) => next.state === 'failed' || (next.state === 'ready' && next.latency > 0), KARAOKE_START_TIMEOUT_MS);
+      clearInterval(timer);
+      if (ready.state === 'ready') {
+        const from = loading.progress;
+        const steps = 10;
+        const pause = (ready.latency + KARAOKE_START_MARGIN_MS) / steps;
+        for (let step = 1; step <= steps; step += 1) {
+          showLoading(Math.round(from + ((100 - from) * step) / steps));
+          await wait(pause);
+        }
+      }
+      return 0;
+    });
+  } finally {
+    clearInterval(timer);
+    showLoading(null);
+    karaokeFlow = false;
+  }
+}
+
+// Extinction : le son entendu avait du retard ; la lecture recule d'autant, moins ce qui a encore été joué avant la coupure.
+async function stopKaraoke(latency, apply) {
+  karaokeFlow = true;
+  try {
+    await player.holdPlayback(async (pausedAt) => {
+      const played = pausedAt === null ? latency : performance.now() - pausedAt;
+      apply?.();
+      await wait(KARAOKE_FADE_MS);
+      return Math.max(0, latency - played);
+    });
+  } finally {
+    karaokeFlow = false;
+  }
+}
+
+subscribe((settings) => {
+  const value = settings.karaoke ?? 0;
+  const before = karaokeBefore;
+  karaokeBefore = value;
+  if (before === null || karaokeFlow) return;
+  const model = getKaraoke();
+  if (before === 0 && value > 0 && !KARAOKE_LOCKED.has(model.state)) startKaraoke();
+  // Coupé par un mix ou une remise à zéro : le retard est rattrapé après coup.
+  else if (before > 0 && value === 0 && model.state === 'ready') stopKaraoke(model.latency, null);
+});
+
+// Barre de chargement partagée par la carte et le bandeau des mix.
+function loadingNode(className) {
+  const label = el('span', { class: 'fx-load-label' });
+  const fill = el('span', { class: 'fx-load-fill' });
+  const node = el('div', { class: `fx-load ${className}`, attrs: { role: 'progressbar', 'aria-label': 'Préparation du karaoké', 'aria-valuemin': '0', 'aria-valuemax': '100' } }, [
+    el('span', { class: 'fx-load-text' }, [el('span', { text: 'Préparation du karaoké' }), label]),
+    el('span', { class: 'fx-load-track' }, [fill]),
+  ]);
+  let mounted = false;
+  const stop = onLoading((state) => {
+    if (mounted && !node.isConnected) {
+      stop();
+      return;
+    }
+    mounted = mounted || node.isConnected;
+    node.classList.toggle('is-active', state.active);
+    label.textContent = `${state.progress} %`;
+    fill.style.transform = `scaleX(${state.progress / 100})`;
+    node.setAttribute('aria-valuenow', String(state.progress));
+  });
+  return node;
+}
+
+// Carte du karaoké : grisée tant que le modèle n'est pas là, une fenêtre avant de l'allumer, une confirmation sur place avant de l'éteindre.
+function karaokeCard({ title, hint, iconName }) {
+  const key = 'karaoke';
+  const spec = KNOBS[key];
+  const range = RANGES[key];
+  let current = 0;
+  let asking = false;
+  let model = getKaraoke();
+  let blocked = false;
+
+  const slider = createSlider({ label: spec.label, ariaLabel: spec.ariaLabel, min: range.min, max: range.max, neutral: range.neutral, step: spec.step, format: spec.format, onChange: (value) => choose(value) });
+
+  const getLabel = el('span', { class: 'fx-karaoke-get-label' });
+  const getNote = el('span', { class: 'fx-karaoke-get-note' });
+  const getFill = el('span', { class: 'fx-karaoke-fill' });
+  const get = pressable('fx-karaoke-get', [
+    icon('download', 18),
+    el('span', { class: 'fx-karaoke-get-text' }, [getLabel, getNote]),
+    el('span', { class: 'fx-karaoke-track' }, [getFill]),
+  ], () => {
+    if (model.state !== 'downloading') downloadKaraoke();
+  });
+
+  const off = pressable('fx-ghost fx-karaoke-off', [el('span', { text: 'Désactiver' })], () => askOff());
+  const keep = pressable('fx-ghost', [el('span', { text: 'Garder' })], () => closeConfirm());
+  const stop = pressable('button fx-karaoke-stop', [el('span', { text: 'Désactiver' })], () => {
+    closeConfirm();
+    stopKaraoke(getKaraoke().latency ?? 0, () => update({ [key]: 0 }));
+  });
+  const confirm = el('div', { class: 'fx-karaoke-confirm', attrs: { role: 'group', 'aria-label': 'Désactiver le karaoké' } }, [
+    el('span', { class: 'fx-karaoke-confirm-text', text: 'Désactiver le karaoké ?' }),
+    el('span', { class: 'fx-karaoke-confirm-actions' }, [keep, stop]),
+  ]);
+
+  const node = section(title, [slider.node, confirm, get, loadingNode('fx-karaoke-load')], { audio: true, hint, className: 'fx-unit fx-karaoke' });
+  const head = node.querySelector('.settings-section-head');
+  head.prepend(icon(iconName, 17));
+  head.append(off);
+
+  function askOff() {
+    node.classList.add('is-confirming');
+    stop.focus();
+  }
+
+  function closeConfirm() {
+    node.classList.remove('is-confirming');
+  }
+
+  async function choose(value) {
+    if (asking) return;
+    if (current === 0 && value > 0) {
+      asking = true;
+      const accepted = await openDialog({ title: 'Activer le karaoké IA ?', message: KARAOKE_COST, confirmLabel: 'Activer' });
+      asking = false;
+      if (accepted) update({ [key]: value });
+      else slider.set(0);
+      return;
+    }
+    if (current > 0 && value === 0) {
+      slider.set(current);
+      askOff();
+      return;
+    }
+    update({ [key]: value });
+  }
+
+  function paint() {
+    const locked = KARAOKE_LOCKED.has(model.state);
+    node.classList.toggle('is-locked', locked);
+    node.classList.toggle('is-on', current > 0 && !locked);
+    node.dataset.model = model.state;
+    slider.setDisabled(blocked || locked);
+    if (locked) closeConfirm();
+    getLabel.textContent = { missing: 'Télécharger le modèle', downloading: `Téléchargement… ${model.progress} %`, download_failed: 'Téléchargement impossible, réessayer' }[model.state] ?? '';
+    getNote.textContent = model.state === 'download_failed' ? 'Vérifie ta connexion' : KARAOKE_SIZE;
+    getFill.style.transform = `scaleX(${model.progress / 100})`;
+  }
+
+  let mounted = false;
+  // La carte disparaît avec la page : l'écouteur part avec elle au premier état reçu ensuite.
+  const unlisten = onKaraoke((next) => {
+    if (mounted && !node.isConnected) {
+      unlisten();
+      return;
+    }
+    mounted = mounted || node.isConnected;
+    model = next;
+    paint();
+  });
+
+  return {
+    node,
+    sync(settings, fxStatus) {
+      current = settings[key] ?? 0;
+      blocked = isBlocked(fxStatus);
+      if (!asking) slider.set(current);
+      node.classList.toggle('is-blocked', blocked);
+      if (current === 0) closeConfirm();
+      paint();
+    },
+  };
+}
+
+async function askEqName() {
+  if (!canSaveEqPreset()) {
+    notify('Trop de courbes enregistrées : supprimes-en une.');
+    return;
+  }
+  const values = await openDialog({ title: 'Enregistrer la courbe', message: 'La forme actuelle de l’égaliseur, rejouable sur 4, 8 ou 12 bandes.', fields: [{ name: 'name', label: 'Nom de la courbe', maxLength: '32', required: true }], confirmLabel: 'Enregistrer' });
+  if (!values) return;
+  if (saveEqPreset(values.name)) notify(`Courbe « ${values.name.trim()} » enregistrée`);
+}
+
+async function askMixName() {
+  if (!canSaveMix()) {
+    notify('Trop de mix enregistrés : supprimes-en un dans la page Mix.');
+    return;
+  }
+  const values = await openDialog({ title: 'Enregistrer le mix', message: describe(), fields: [{ name: 'name', label: 'Nom du mix', maxLength: '32', required: true }], confirmLabel: 'Enregistrer' });
+  if (!values) return;
+  if (saveMix(values.name)) notify(`Mix « ${values.name.trim()} » enregistré`);
+  else notify('Donne un nom au mix.');
+}
+
+function chooseMix(anchor) {
+  const mine = listMixes().map((mix) => ({ label: mix.name, icon: 'sliders', onSelect: () => applyMix(mix.id) }));
+  openMenu([
+    ...(mine.length ? [{ heading: 'Mes mix' }, ...mine, { separator: true }] : []),
+    { heading: 'Préréglages' },
+    ...PRESETS.map((preset) => ({ label: preset.name, icon: 'disc', onSelect: () => applyPreset(preset.id) })),
+  ], { label: 'Choisir un mix', anchor, below: false });
+}
+
+// Bandeau du bas de la page Effets : le mix en cours et les deux gestes qu'on fait dessus.
+function mixBand() {
+  const sig = signature();
+  const summary = summaryLine('fx-band-summary');
+  const choose = pressable('fx-ghost', [icon('sliders', 15), el('span', { text: 'Choisir un mix' })], () => chooseMix(choose), { 'aria-haspopup': 'menu' });
+  const save = pressable('button fx-band-save', [icon('plus', 15), el('span', { text: 'Enregistrer le mix' })], askMixName);
+  const node = el('section', { class: 'fx-band' }, [
+    sig.node,
+    el('div', { class: 'fx-band-text' }, [el('span', { class: 'fx-band-title', text: 'Mix' }), summary.node]),
+    el('div', { class: 'fx-band-actions' }, [choose, save]),
+    loadingNode('fx-band-load'),
+  ]);
+  return {
+    node,
+    sync(settings, status) {
+      sig.set(settings);
+      summary.sync(settings, status);
+    },
+  };
 }
 
 const SIGNATURE_BARS = [
@@ -557,6 +1005,11 @@ const SIGNATURE_BARS = [
   { label: 'Écho', level: (values) => values.echo ?? 0 },
   { label: '8D', level: (values) => values.pan8d ?? 0 },
   { label: 'Filtre', level: (values) => values.lowpass ?? 0 },
+  { label: 'Punch', level: (values) => values.punch ?? 0 },
+  { label: 'Largeur', level: (values) => Math.abs(values.width ?? 0) },
+  { label: 'Karaoké', level: (values) => values.karaoke ?? 0 },
+  { label: 'Lo-fi', level: (values) => values.lofi ?? 0 },
+  { label: 'Vinyle', level: (values) => values.vinyl ?? 0 },
 ];
 
 // Aperçu d'un mix : une barre par effet, d'autant plus haute que l'effet est poussé.
@@ -1079,6 +1532,8 @@ const STORED_ITEMS = [
   { key: 'spotirust.api-cache', label: 'Réponses de Spotify gardées en cache', clearable: true },
   { key: 'spotirust.peeks', label: 'Aperçus des playlists Spotify', clearable: true },
   { key: 'spotirust.thumbStyles', label: 'Miniatures personnalisées', clearable: true },
+  { key: 'spotirust.fx-quick', label: 'Effets rapides choisis', clearable: true },
+  { key: 'spotirust.eq-presets', label: 'Courbes d’égaliseur enregistrées', clearable: true },
   { key: 'spotirust.sidebarOrder', label: 'Ordre des playlists dans la colonne', clearable: true },
   { key: 'spotirust.bpm', label: 'Tempo des titres déjà écoutés', clearable: true },
   { key: 'spotirust.history', label: 'Compteur d’écoutes de la Rétrospective', clearable: true },
@@ -1094,9 +1549,20 @@ const STORED_ITEMS = [
 ];
 // Les dossiers de l'app sur le disque, mesurés par Rust.
 const DISK_ITEMS = [
-  { id: 'cache', label: 'Cache web', hint: 'pochettes, lecteur Spotify, scripts : macOS le vide seul si la place manque' },
+  {
+    id: 'cache', label: 'Pochettes et cache web', hint: 'pochettes, lecteur Spotify, scripts : macOS le vide seul si la place manque',
+    clear: { label: 'Vider', title: 'Vider le cache web ?', message: 'Les pochettes et le lecteur seront téléchargés de nouveau au fil de la navigation : les pages seront un peu plus lentes à s’afficher au début. Ta session et tes réglages restent.' },
+  },
   { id: 'web', label: 'Données web', hint: 'session du lecteur et réglages listés plus bas' },
-  { id: 'settings', label: 'Apps Spotify reliées', hint: 'la liste de tes apps développeur' },
+  {
+    id: 'responses', label: 'Réponses Spotify gardées', hint: 'playlists, albums et titres likés lus récemment, pour un affichage immédiat',
+    clear: { label: 'Vider', title: 'Vider les réponses gardées ?', message: 'Tout sera redemandé à Spotify : l’app fera plus de requêtes pendant un moment, et la page artiste devra relire tes titres likés.' },
+  },
+  {
+    id: 'model', label: 'Modèle IA du karaoké', hint: 'retéléchargé depuis la carte Karaoké si tu le réactives',
+    clear: { label: 'Supprimer', title: 'Supprimer le modèle IA ?', message: 'Le karaoké ne marchera plus jusqu’à ce que tu retélécharges le modèle (67 Mo) depuis la carte Karaoké.' },
+  },
+  { id: 'settings', label: 'Données de l’app', hint: 'apps Spotify reliées, historique ListenBrainz, mix enregistrés' },
 ];
 
 const sizeOf = (key) => new Blob([key, localStorage.getItem(key) ?? '']).size;
@@ -1118,6 +1584,43 @@ function svg(tag, attrs = {}, children = []) {
   for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
   node.append(...children);
   return node;
+}
+
+function updatePage() {
+  const state = el('p', { class: 'update-state', attrs: { role: 'status' } });
+  const get = pressable('button', [icon('download', 16), el('span', { text: 'Télécharger la nouvelle version' })], openDownload);
+  const refresh = icon('refresh', 15);
+  const check = pressable('fx-ghost', [refresh, el('span', { text: 'Vérifier maintenant' })], () => look());
+  const auto = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: 'Vérifier automatiquement' }),
+  ], () => {
+    setAutoUpdate(!autoUpdateEnabled());
+    auto.setAttribute('aria-checked', String(autoUpdateEnabled()));
+  }, { role: 'switch', 'aria-checked': String(autoUpdateEnabled()) });
+  let looking = false;
+  let looked = false;
+  get.hidden = true;
+
+  async function look() {
+    if (looking) return;
+    looking = true;
+    looked = true;
+    replay(refresh, 'is-rolling');
+    state.textContent = 'Vérification…';
+    const found = await checkForUpdate();
+    looking = false;
+    get.hidden = !found.newer;
+    if (found.latest === null) state.textContent = `Version ${found.current ?? 'inconnue'}. Impossible de joindre GitHub pour l’instant.`;
+    else if (found.newer) state.textContent = `Version ${found.current} installée, la ${found.latest} est disponible.`;
+    else state.textContent = `Version ${found.current} : tu es à jour.`;
+  }
+
+  const node = el('div', { class: 'settings-stack' }, [
+    section('Version', [state, el('div', { class: 'fx-mix' }, [get, check])]),
+    section('Automatique', [switchRow({ node: auto }, 'Une fois par jour, SpotiRust regarde s’il existe une version plus récente et te prévient. Le téléchargement s’ouvre dans ton navigateur : l’app n’est pas signée, elle ne se remplace donc pas toute seule.')]),
+  ]);
+  return { node, onShow: () => { if (!looked) look(); } };
 }
 
 function storagePage() {
@@ -1142,9 +1645,29 @@ function storagePage() {
       el('span', { class: 'disk-item-name', text: item.label }),
       el('span', { class: 'disk-item-size', text: formatSize(sizes[index]) }),
       el('span', { class: 'disk-item-hint', text: item.hint }),
+      clearButton(item, sizes[index]),
     ])));
     totalValue.textContent = formatSize(total);
     totalLabel.textContent = `occupés sur ${THIS_DEVICE}. Aucune musique n’est stockée.`;
+  }
+
+  function clearButton(item, bytes) {
+    if (!item.clear || bytes <= 0 || (item.id === 'cache' && !IS_MAC)) return null;
+    const busy = item.id === 'model' && (getKaraoke().state === 'downloading' || (getSettings().karaoke ?? 0) > 0);
+    const button = pressable('fx-ghost disk-clear', [icon('trash', 14), el('span', { text: item.clear.label })], async () => {
+      const confirmed = await openDialog({ title: item.clear.title, message: item.clear.message, confirmLabel: item.clear.label, danger: true });
+      if (!confirmed) return;
+      button.setAttribute('aria-disabled', 'true');
+      const done = await request('storage_clear', { what: item.id });
+      if (done === false) notify('Impossible de vider maintenant, réessaie plus tard.');
+      // La suppression du modèle passe par le moteur audio : on laisse au disque le temps de suivre.
+      setTimeout(refreshDisk, item.id === 'model' ? 400 : 0);
+    });
+    if (busy) {
+      button.setAttribute('aria-disabled', 'true');
+      button.title = 'Désactive le karaoké avant de supprimer le modèle';
+    }
+    return button;
   }
 
   function keyRow(label, bytes, share, { onClear = null, hint = null } = {}) {
@@ -1201,7 +1724,7 @@ function storagePage() {
   };
 }
 
-const PROCESS_LABELS = { app: 'SpotiRust', web: 'Interface et lecteur', gpu: 'Affichage', network: 'Réseau', other: 'Autres assistants' };
+const PROCESS_LABELS = { app: 'SpotiRust', audio: 'Moteur audio et effets', web: 'Interface et lecteur', gpu: 'Affichage', network: 'Réseau', other: 'Autres assistants' };
 
 // Une carte par mesure : anneau, valeur et courbe des dernières secondes.
 function gauge(label) {
@@ -1273,7 +1796,7 @@ function resourcesPage() {
 
   const node = el('div', { class: 'settings-stack' }, [
     section('En direct', [el('div', { class: 'gauge-grid' }, [memory.node, cpu.node, gpu.node])]),
-    section('Par processus', [list], { hint: 'L’app tourne en plusieurs processus, comptés ensemble comme dans le Moniteur d’activité.' }),
+    section('Par processus', [list], { hint: 'L’app tourne en plusieurs processus, comptés ensemble comme dans le Moniteur d’activité. Le moteur audio vit dans SpotiRust : sa part en est retirée.' }),
   ]);
   // La mesure ne tourne que page affichée et fenêtre visible, et s'arrête quand les réglages quittent l'écran.
   let shown = false;
@@ -1377,6 +1900,147 @@ function shortcutsPage() {
   };
 }
 
+function switchControl(label, read, write) {
+  const node = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: label }),
+  ], () => {
+    write(!read());
+    node.setAttribute('aria-checked', String(read()));
+  }, { role: 'switch', 'aria-checked': String(read()) });
+  return { node };
+}
+
+function deskPage() {
+  const tray = switchControl(IS_MAC ? 'Lecteur dans la barre des menus' : 'Lecteur dans la zone de notification', () => readDeskPrefs().tray, (on) => writeDeskPrefs({ tray: on }));
+  const hotkeys = switchControl('Raccourcis globaux', () => readDeskPrefs().hotkeys, (on) => writeDeskPrefs({ hotkeys: on }));
+  const list = el('div', { class: 'shortcut-list' }, GLOBAL_SHORTCUTS.map((item) => el('div', { class: 'shortcut-row' }, [
+    el('span', { class: 'keys-name' }, [el('span', { text: item.label })]),
+    el('span', { class: 'shortcut-keys' }, [keycaps([...GLOBAL_PREFIX, item.key])]),
+  ])));
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      section('Barre', [switchRow(tray, IS_MAC ? 'Une note dans la barre des menus : titre en cours, lecture, titre suivant ou précédent et like, sans ouvrir la fenêtre.' : 'Une note près de l’horloge : titre en cours, lecture, titre suivant ou précédent et like, sans ouvrir la fenêtre.')]),
+      section('Raccourcis globaux', [switchRow(hotkeys, 'Actifs même quand une autre app est au premier plan. Une combinaison déjà prise par une autre app reste à celle-ci.'), list]),
+    ]),
+  };
+}
+
+const SINCE = new Intl.RelativeTimeFormat('fr-FR', { numeric: 'auto' });
+function sinceText(at) {
+  const minutes = Math.round((Date.now() - at) / 60000);
+  if (minutes < 60) return SINCE.format(-minutes, 'minute');
+  const hours = Math.round(minutes / 60);
+  return hours < 48 ? SINCE.format(-hours, 'hour') : SINCE.format(-Math.round(hours / 24), 'day');
+}
+
+function listenbrainzPage() {
+  const state = el('p', { class: 'update-state', attrs: { role: 'status' } });
+  const historyState = el('p', { class: 'settings-hint', attrs: { role: 'status' } });
+  const link = pressable('button', [icon('user', 16), el('span', { text: 'Relier mon compte' })], async () => {
+    const reply = await askListenbrainzLink();
+    if (reply && !reply.error) {
+      paint(reply);
+      fetchHistory();
+    }
+  });
+  const unlink = pressable('fx-ghost', [icon('logout', 15), el('span', { text: 'Délier' })], () => {
+    logoutListenbrainz();
+    paint({ user: null });
+  });
+  const scrobble = switchControl('Envoyer mes écoutes', () => readListenbrainzPrefs().scrobble, (on) => writeListenbrainzPrefs({ scrobble: on }));
+  const forget = pressable('fx-ghost', [icon('trash', 15), el('span', { text: 'Oublier les écoutes récupérées' })], () => {
+    forgetListenbrainzHistory();
+    paintHistory();
+  });
+  const history = section('Écoutes hors de SpotiRust', [historyState, el('div', { class: 'fx-mix' }, [forget])], {
+    hint: 'Pour compter aussi ce que tu écoutes sur ton téléphone : sur listenbrainz.org, ouvre Réglages › Music services et connecte Spotify. SpotiRust récupère ensuite ces écoutes toutes les 6 heures, sans compter deux fois une même écoute.',
+  });
+
+  const lovedState = el('p', { class: 'settings-hint', attrs: { role: 'status' } });
+  const loved = section('Likes envoyés', [lovedState], { hint: 'Tes likes disent à ListenBrainz ce que tu aimes, pour mieux choisir ses recommandations. Un titre absent de sa base musicale est ignoré.' });
+  const recoState = el('p', { class: 'settings-hint', attrs: { role: 'status' } });
+  const recoList = el('div', { class: 'fx-mix' });
+  const reco = section('Recommandations', [recoState, recoList], { hint: 'ListenBrainz calcule chaque semaine des playlists pour toi (Weekly Jams, Weekly Exploration) à partir de tes écoutes. Il en faut quelques semaines avant les premières.' });
+
+  async function paintLoved() {
+    const stats = await lovedStats();
+    if (!stats) {
+      lovedState.textContent = 'Tes 100 derniers likes partiront dans les minutes qui suivent le démarrage.';
+      return;
+    }
+    const first = stats.sent === null ? 'Tes 100 derniers likes ont été envoyés' : `${stats.sent} de tes 100 derniers likes envoyés, ${stats.unknown} introuvables`;
+    const since = stats.since ? `, puis ${stats.since} depuis` : '';
+    lovedState.textContent = `${first} ${sinceText(stats.at)}${since}. Chaque nouveau like part tout de suite.`;
+  }
+
+  async function paintReco() {
+    recoState.textContent = 'Lecture…';
+    const reply = await listenbrainzRecommendations();
+    const playlists = reply?.playlists ?? [];
+    if (reply?.error) {
+      recoState.textContent = `Recommandations indisponibles (${reply.error}).`;
+    } else if (playlists.length === 0) {
+      recoState.textContent = 'Pas encore de recommandations : ListenBrainz les prépare une fois qu’il a assez de tes écoutes.';
+    } else {
+      recoState.textContent = `${playlists.length} playlist${playlists.length > 1 ? 's' : ''} prête${playlists.length > 1 ? 's' : ''} pour toi :`;
+    }
+    recoList.replaceChildren(...playlists.map((playlist) => pressable('fx-ghost', [icon('link', 15), el('span', { text: playlist.title || 'Playlist' })], () => openListenbrainzPlaylist(playlist.id))));
+  }
+
+  function paint(account) {
+    const linked = Boolean(account?.user);
+    loved.hidden = !linked;
+    reco.hidden = !linked;
+    if (linked) {
+      paintLoved();
+      paintReco().catch((error) => {
+        recoState.textContent = `Recommandations indisponibles (${error.name}).`;
+      });
+    }
+    const problem = account?.problem ? ` ${problemText(account.problem)}` : '';
+    state.textContent = linked ? `Relié au compte ${account.user}.${problem}` : 'Pas encore relié. Le compte est gratuit, et chaque utilisateur relie le sien.';
+    link.hidden = linked;
+    unlink.hidden = !linked;
+    history.hidden = !linked;
+  }
+
+  function paintHistory() {
+    const count = listenbrainzHistorySize();
+    const syncedAt = listenbrainzSyncedAt();
+    const when = syncedAt ? `, mise à jour ${sinceText(syncedAt)}` : '';
+    historyState.textContent = count ? `${count.toLocaleString('fr-FR')} écoutes récupérées${when}.` : `Aucune écoute en dehors de SpotiRust pour l’instant${when}.`;
+    forget.hidden = !count;
+  }
+
+  async function fetchHistory() {
+    historyState.textContent = 'Récupération des écoutes…';
+    try {
+      await syncListenbrainz();
+    } catch (error) {
+      historyState.textContent = error.message;
+      return;
+    }
+    paintHistory();
+  }
+
+  paintHistory();
+  const node = el('div', { class: 'settings-stack' }, [
+    section('Compte', [state, el('div', { class: 'fx-mix' }, [link, unlink])]),
+    section('Envoi', [switchRow(scrobble, 'Chaque titre écouté plus de la moitié de sa durée, ou 4 minutes, est ajouté à ton profil ListenBrainz.')]),
+    loved,
+    reco,
+    history,
+  ]);
+  return {
+    node,
+    onShow: () => listenbrainzState().then((account) => {
+      paint(account);
+      paintHistory();
+    }),
+  };
+}
+
 const SETTINGS_GROUPS = [
   { id: 'sound', label: 'Son' },
   { id: 'look', label: 'Apparence' },
@@ -1402,14 +2066,19 @@ function settingsPages(onLogout, profile) {
       { title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() },
       ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface.', ...hapticPage() }] : []),
     ],
-    keys: [{ title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() }],
+    keys: [
+      { title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() },
+      { title: 'Hors de la fenêtre', intro: 'Piloter la lecture sans revenir dans SpotiRust.', ...deskPage() },
+    ],
     storage: [
       { title: 'Stockage', intro: `Ce que SpotiRust garde sur ${THIS_DEVICE}, et de quoi le vider.`, ...storagePage() },
+      { title: 'Mise à jour', intro: 'La version installée et la dernière publiée.', ...updatePage() },
       { title: 'Ressources', intro: `Ce que SpotiRust consomme en ce moment : mémoire${IS_MAC ? ', processeur et carte graphique' : ' et processeur'}.`, ...resourcesPage() },
     ],
     account: [
       { title: 'Session', intro: 'Le compte Spotify relié à cette app.', ...accountPage(onLogout, profile) },
       { title: 'App Spotify', intro: 'L’app développeur Spotify par laquelle passent la connexion et les requêtes.', ...spotifyAppsPage() },
+      { title: 'ListenBrainz', intro: 'Envoyer tes écoutes à ListenBrainz et fusionner tout ton historique avec celui de SpotiRust.', ...listenbrainzPage() },
     ],
   };
 }
@@ -1443,14 +2112,15 @@ function settingsTree(groups, onPick) {
 }
 
 // Paramètres : catégories à gauche, une seule page affichée à droite.
-export function renderSettings(view, { onLogout, tab = null, profile = null } = {}) {
+export function renderSettings(view, { onLogout, tab = null, page: startPage = 0, profile = null } = {}) {
   const groups = settingsPages(onLogout, profile);
   const pages = Object.values(groups).flat();
   const kind = el('div', { class: 'settings-page-kind' });
   const title = el('h1', { class: 'settings-page-title' });
   const intro = el('p', { class: 'settings-page-intro' });
   const body = el('div', { class: 'settings-page-body' }, pages.map((entry) => entry.node));
-  const page = el('div', { class: 'settings-page' }, [el('header', { class: 'settings-page-head' }, [kind, title, intro]), body]);
+  const headAction = el('div', { class: 'settings-page-action' });
+  const page = el('div', { class: 'settings-page' }, [el('header', { class: 'settings-page-head' }, [kind, el('div', { class: 'settings-page-title-row' }, [title, headAction]), intro]), body]);
 
   function pick(id, index) {
     const target = groups[id]?.[index] ?? groups[id]?.[0];
@@ -1461,9 +2131,10 @@ export function renderSettings(view, { onLogout, tab = null, profile = null } = 
     kind.textContent = SETTINGS_GROUPS.find((entry) => entry.id === id).label;
     title.textContent = target.title;
     intro.textContent = target.intro;
+    headAction.replaceChildren(...(target.headAction ? [target.headAction] : []));
     tree.show(id, lastSettingsPage.index);
     replay(page, 'is-entering');
-    view.parentElement?.scrollTo({ top: 0 });
+    page.scrollTo({ top: 0 });
   }
 
   const tree = settingsTree(groups, pick);
@@ -1472,7 +2143,7 @@ export function renderSettings(view, { onLogout, tab = null, profile = null } = 
     page,
   ]);
   view.replaceChildren(root);
-  if (SETTINGS_GROUPS.some((entry) => entry.id === tab)) pick(tab, 0);
+  if (SETTINGS_GROUPS.some((entry) => entry.id === tab)) pick(tab, startPage);
   else pick(lastSettingsPage.group, lastSettingsPage.index);
   return subscribe((settings, status) => {
     for (const entry of pages) entry.sync?.(settings, status);

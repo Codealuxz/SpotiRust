@@ -1,5 +1,5 @@
 import { get, getFast, clearCache } from './api.js';
-import { log } from './bridge.js';
+import { log, request, send } from './bridge.js';
 import { THUMB_STYLES, THUMB_TINTS, THUMB_SIZES, THUMB_BASES, THUMB_SEED_MAX } from './thumb-fx.js';
 
 const PLAYLIST_PAGE = 50;
@@ -46,6 +46,12 @@ const PLAYLIST_URI_PATTERN = new RegExp(`^spotify:playlist:(${PLAYLIST_ID})$`);
 const PLAYLIST_URL_PATTERN = new RegExp(`^https://open\\.spotify\\.com/(?:intl-[0-9A-Za-z-]{2,10}/)?playlist/(${PLAYLIST_ID})/?(?:[?#]\\S*)?$`);
 
 export const LIKED_ID = 'liked';
+export const EPISODES_ID = 'episodes';
+const ARTIST_KEY_PATTERN = new RegExp(`^artist:${PLAYLIST_ID}$`);
+const FOLLOWED_PAGE = 50;
+const MAX_FOLLOWED_PAGES = 10;
+const RECENT_STORAGE_KEY = 'spotirust.sidebarRecent';
+const MAX_RECENT = 600;
 export const SORT_KEYS = ['custom', 'title', 'artist', 'album', 'added', 'duration'];
 export const DEFAULT_SORT = Object.freeze({ key: 'custom', desc: false });
 
@@ -127,6 +133,32 @@ function refreshPlaylists() {
   playlists.reset();
   playlists.read().then(emitLibraryChange, (error) => log(`playlists non rafraîchies : ${error.status ?? error.name}`));
 }
+// Artistes suivis, parcourus par curseur : ils prennent place dans la liste latérale avec les playlists.
+async function fetchFollowed() {
+  const artists = [];
+  let after = null;
+  for (let page = 0; page < MAX_FOLLOWED_PAGES; page++) {
+    const body = await get('/v1/me/following', { type: 'artist', limit: FOLLOWED_PAGE, ...(after ? { after } : {}) });
+    artists.push(...(body?.artists?.items ?? []).filter((artist) => PLAYLIST_ID_PATTERN.test(artist?.id ?? '')));
+    after = body?.artists?.cursors?.after ?? null;
+    if (!after || !body?.artists?.next) break;
+  }
+  return artists;
+}
+
+const followed = cachedList('artistes suivis', fetchFollowed);
+export const loadFollowedArtists = followed.read;
+
+// Suivi ou abandon d'un artiste : la liste est corrigée sur place, sans relire Spotify.
+export function changeFollowed(artist, following) {
+  followed.read().then((artists) => {
+    const index = artists.findIndex((entry) => entry.id === artist?.id);
+    if (following && index < 0 && PLAYLIST_ID_PATTERN.test(artist?.id ?? '')) artists.unshift(artist);
+    if (!following && index >= 0) artists.splice(index, 1);
+    emitLibraryChange();
+  }, (error) => log(`artistes suivis non mis à jour : ${error.status ?? error.name}`));
+}
+
 const topArtists = cachedList('top artistes', () => fetchTop('artists', TOP_ARTISTS_LIMIT, TOP_ARTISTS_RANGE));
 const topTracks = cachedList('top titres', () => fetchTop('tracks', TOP_TRACKS_LIMIT, TOP_TRACKS_RANGE));
 const pinnedDetails = new Map();
@@ -174,6 +206,7 @@ export async function loadEditablePlaylists() {
 export function clearLibrary() {
   clearCache();
   playlists.reset();
+  followed.reset();
   topArtists.reset();
   topTracks.reset();
   profile.reset();
@@ -326,9 +359,10 @@ export function readSidebarPins() {
     return [];
   }
   if (!Array.isArray(ids)) return [];
-  const valid = ids.filter((id) => typeof id === 'string' && PLAYLIST_ID_PATTERN.test(id));
-  return [...new Set(valid)].slice(0, MAX_SIDEBAR_PINS);
+  return [...new Set(ids.filter(isPinKey))].slice(0, MAX_SIDEBAR_PINS);
 }
+
+const isPinKey = (id) => typeof id === 'string' && (PLAYLIST_ID_PATTERN.test(id) || ARTIST_KEY_PATTERN.test(id) || id === EPISODES_ID);
 
 // « Titres likés » est épinglé tant que l'utilisateur n'a pas choisi le contraire.
 const isLikedPinned = () => localStorage.getItem(LIKED_PIN_STORAGE_KEY) !== LIKED_UNPINNED;
@@ -352,17 +386,70 @@ function toggleLikedPin() {
 
 // Renvoie le nouvel état : true si la playlist est désormais épinglée.
 export function toggleSidebarPin(id) {
-  if (id === LIKED_ID) return toggleLikedPin();
-  if (!PLAYLIST_ID_PATTERN.test(id)) throw new Error('Playlist non reconnue.');
+  return setSidebarPin(id, !isSidebarPinned(id));
+}
+
+// Renvoie l'état obtenu ; sert au menu comme au glisser-déposer de la liste.
+export function setSidebarPin(id, wanted) {
+  if (id === LIKED_ID) {
+    if (isLikedPinned() !== wanted) toggleLikedPin();
+    return wanted;
+  }
+  if (!isPinKey(id)) throw new Error('Élément non reconnu.');
   const pins = readSidebarPins();
-  const pinned = pins.includes(id);
+  if (pins.includes(id) === wanted) return wanted;
   // Les favoris de playlists sorties de la bibliothèque sont oubliés au passage, pour ne pas peser dans la limite.
-  const kept = libraryIds.size ? pins.filter((pin) => libraryIds.has(pin)) : pins;
-  if (!pinned && kept.length >= MAX_SIDEBAR_PINS) throw new Error(`Limite de ${MAX_SIDEBAR_PINS} playlists épinglées atteinte.`);
-  const next = pinned ? kept.filter((pin) => pin !== id) : [...kept, id];
+  const linked = new Set(readPinned().map((pin) => pin.id));
+  const kept = libraryIds.size ? pins.filter((pin) => !PLAYLIST_ID_PATTERN.test(pin) || libraryIds.has(pin) || linked.has(pin)) : pins;
+  if (wanted && kept.length >= MAX_SIDEBAR_PINS) throw new Error(`Limite de ${MAX_SIDEBAR_PINS} éléments épinglés atteinte.`);
+  const next = wanted ? [...kept, id] : kept.filter((pin) => pin !== id);
   store(SIDEBAR_PINS_STORAGE_KEY, JSON.stringify(next), 'favoris de la barre latérale');
   log(`favoris de la barre latérale : ${next.length}`);
-  return !pinned;
+  return wanted;
+}
+
+// Dernière écoute de chaque élément de la liste, par clé de page (« playlist:id », « artist:id », « liked », « episodes »).
+export function readRecent() {
+  const stored = readStored(RECENT_STORAGE_KEY, 'dernières écoutes');
+  return stored !== null && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+}
+
+// Sans `at`, l'élément passe en tête ; avec, il prend ce rang (glisser-déposer dans la liste).
+export function markRecent(key, at = Date.now(), silent = false) {
+  if (typeof key !== 'string' || !key) return;
+  const entries = Object.entries(readRecent()).filter(([other, value]) => other !== key && Number.isFinite(value));
+  entries.push([key, at]);
+  entries.sort((first, second) => first[1] - second[1]);
+  try {
+    store(RECENT_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries.slice(-MAX_RECENT))), 'dernières écoutes');
+  } catch (error) {
+    log(`dernière écoute non mémorisée : ${error.message}`);
+  }
+  if (!silent) emitLibraryChange();
+}
+
+// Ordre posé à la main : le premier reçoit le rang le plus récent, les suivants juste en dessous.
+export function orderRecent(keys) {
+  const now = Date.now();
+  keys.forEach((key, index) => markRecent(key, now - index, true));
+  emitLibraryChange();
+}
+
+// Clé de page d'une route, si elle a sa place dans la liste latérale.
+export function routeKey(route) {
+  if (route?.name === LIKED_ID || route?.name === EPISODES_ID) return route.name;
+  if ((route?.name === 'playlist' || route?.name === 'artist') && PLAYLIST_ID_PATTERN.test(route.id ?? '')) return `${route.name}:${route.id}`;
+  return null;
+}
+
+// Clé de page de ce qui joue : playlist, artiste, titres likés ou épisodes enregistrés.
+export function contextKey(uri) {
+  const parts = typeof uri === 'string' ? uri.split(':') : [];
+  if (parts[0] !== 'spotify') return null;
+  if ((parts[1] === 'playlist' || parts[1] === 'artist') && PLAYLIST_ID_PATTERN.test(parts[2] ?? '')) return `${parts[1]}:${parts[2]}`;
+  if (parts[1] === 'user' && parts[3] === 'collection') return parts[4] === 'your-episodes' ? EPISODES_ID : parts.length === 4 ? LIKED_ID : null;
+  if (parts[1] === 'collection' && parts.length === 2) return LIKED_ID;
+  return null;
 }
 
 function readStored(key, label) {
@@ -500,6 +587,27 @@ function loadThumbStyles() {
 export function readThumbStyle(id) {
   thumbStyles ??= loadThumbStyles();
   return thumbStyles.get(id) ?? null;
+}
+
+// Images choisies par l'utilisateur pour ses miniatures (JPEG carré en data URL), gardées dans le stockage de l'app :
+// trop lourdes pour le localStorage. Lues au démarrage ; les vignettes se redessinent une fois qu'elles sont là.
+const THUMB_IMAGES_KEY = 'thumb-images';
+const THUMB_IMAGE_PATTERN = /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/;
+let thumbImages = new Map();
+const thumbImagesReady = request('store_get', { key: THUMB_IMAGES_KEY }).then((stored) => {
+  const entries = stored && typeof stored === 'object' ? Object.entries(stored) : [];
+  thumbImages = new Map(entries.filter(([id, url]) => isListId(id) && typeof url === 'string' && THUMB_IMAGE_PATTERN.test(url)));
+  if (thumbImages.size) emitLibraryChange();
+}, (error) => log(`images de miniatures illisibles : ${error.message}`));
+
+export const readThumbImage = (id) => thumbImages.get(id) ?? null;
+
+export async function writeThumbImage(id, url) {
+  await thumbImagesReady;
+  if (!isListId(id) || (url !== null && !THUMB_IMAGE_PATTERN.test(url))) throw new Error('Image non reconnue.');
+  if (url) thumbImages.set(id, url);
+  else thumbImages.delete(id);
+  send('store_put', { key: THUMB_IMAGES_KEY, value: Object.fromEntries(thumbImages) });
 }
 
 // « pref » à null rend sa miniature d'origine à la playlist.

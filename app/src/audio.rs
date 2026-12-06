@@ -2,15 +2,21 @@
 //! niveaux pour les jauges de l'interface.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use audiofx::{Band, Engine, EngineError, METER_BANDS, Params, Tempo, Transition, TransitionKind, find_audio_pids, restore_app_volume};
+use audiofx::{Band, Engine, EngineError, KaraokeStatus, METER_BANDS, Params, Spin, Tempo, Transition, TransitionKind, find_audio_pids, restore_app_volume};
+#[cfg(target_os = "macos")]
+use audiofx::SOURCE_GAIN;
 use serde::Deserialize;
 
 use crate::haptic::{self, Haptic};
+use crate::karaoke_model;
 
+const LATENCY_STEP_MS: u32 = 50;
 const TICK: Duration = Duration::from_millis(50);
 // Sans jauges à l'écran ou en pause, le pilote ne fait que surveiller la capture.
 const QUIET_TICK: Duration = Duration::from_millis(500);
@@ -131,6 +137,10 @@ pub struct FxBand {
     gain: f32,
 }
 
+const fn unit() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FxRequest {
@@ -154,6 +164,20 @@ pub struct FxRequest {
     pan8d: f32,
     pan8d_period: f32,
     lowpass: f32,
+    #[serde(default)]
+    punch: f32,
+    #[serde(default)]
+    karaoke: f32,
+    #[serde(default)]
+    lofi: f32,
+    #[serde(default)]
+    width: f32,
+    #[serde(default)]
+    vinyl: f32,
+    #[serde(default = "unit")]
+    vinyl_speed: f32,
+    #[serde(default = "unit")]
+    vinyl_volume: f32,
     bands: Vec<FxBand>,
 }
 
@@ -169,6 +193,13 @@ impl FxRequest {
             pan8d: self.pan8d,
             pan8d_period: self.pan8d_period,
             lowpass: self.lowpass,
+            punch: self.punch,
+            karaoke: self.karaoke,
+            lofi: self.lofi,
+            width: self.width,
+            vinyl: self.vinyl,
+            vinyl_speed: self.vinyl_speed,
+            vinyl_volume: self.vinyl_volume,
             bands: self
                 .bands
                 .iter()
@@ -207,7 +238,68 @@ impl FxTransition {
 enum Command {
     Configure(FxRequest),
     Transition(FxTransition),
+    SourceGain(f32),
+    Spin(Spin, f32),
+    DownloadModel,
+    DeleteModel,
+    ModelProgress(f32),
+    ModelDownloaded(Result<PathBuf, String>),
 }
+
+/// Où en est le modèle du karaoké, de son téléchargement jusqu'au moteur.
+#[derive(Clone, Copy, PartialEq)]
+pub enum KaraokeState {
+    /// Le modèle n'est pas sur le disque : il attend qu'on demande son téléchargement.
+    Missing,
+    Downloading(u8),
+    DownloadFailed,
+    /// Modèle présent, karaoké coupé.
+    Off,
+    Loading,
+    /// Karaoké en marche, avec le retard du son en millisecondes.
+    Ready(u32),
+    Failed,
+}
+
+enum Model {
+    Missing,
+    Downloading,
+    Ready(PathBuf),
+    Failed,
+}
+
+impl KaraokeState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Downloading(_) => "downloading",
+            Self::DownloadFailed => "download_failed",
+            Self::Off => "off",
+            Self::Loading => "loading",
+            Self::Ready(_) => "ready",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn latency_ms(self) -> u32 {
+        if let Self::Ready(latency) = self { latency } else { 0 }
+    }
+
+    pub fn progress(self) -> u8 {
+        match self {
+            Self::Downloading(progress) => progress,
+            Self::Ready(_) => 100,
+            _ => 0,
+        }
+    }
+}
+
+/// Volume auquel l'interface peut faire jouer l'app pendant la capture. Sur macOS, le partage d'écran entend l'app
+/// avant la coupure du tap : jouée presque en silence, elle ne double plus la version traitée. Sur Windows, rien à faire.
+#[cfg(target_os = "macos")]
+pub const OFFERED_SOURCE_GAIN: f32 = SOURCE_GAIN;
+#[cfg(not(target_os = "macos"))]
+pub const OFFERED_SOURCE_GAIN: f32 = 1.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FxState {
@@ -238,20 +330,29 @@ pub enum FxEvent {
     Tempo(Tempo),
     /// Une secousse à donner au trackpad, calée sur la musique.
     Beat(Haptic),
+    /// Le son capté n'était pas atténué : la compensation est coupée, l'interface doit la redemander.
+    SourceTrip,
+    Karaoke(KaraokeState),
 }
 
 #[derive(Clone)]
 pub struct AudioFx {
     commands: Sender<Command>,
+    karaoke: Arc<Mutex<KaraokeState>>,
 }
 
 impl AudioFx {
     pub fn spawn(notify: impl Fn(FxEvent) + Send + 'static) -> std::io::Result<Self> {
         let (commands, inbox) = mpsc::channel();
+        let karaoke = Arc::new(Mutex::new(if karaoke_model::installed().is_some() { KaraokeState::Off } else { KaraokeState::Missing }));
         thread::Builder::new()
             .name("audiofx-pilot".into())
-            .spawn(move || Pilot::new(notify).run(&inbox))?;
-        Ok(Self { commands })
+            .spawn({
+                let commands = commands.clone();
+                let karaoke = Arc::clone(&karaoke);
+                move || Pilot::new(notify, commands, karaoke).run(&inbox)
+            })?;
+        Ok(Self { commands, karaoke })
     }
 
     pub fn configure(&self, request: FxRequest) {
@@ -260,6 +361,27 @@ impl AudioFx {
 
     pub fn transition(&self, transition: FxTransition) {
         self.send(Command::Transition(transition));
+    }
+
+    pub fn source_gain(&self, gain: f32) {
+        self.send(Command::SourceGain(gain));
+    }
+
+    pub fn karaoke_state(&self) -> KaraokeState {
+        *self.karaoke.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn download_karaoke(&self) {
+        self.send(Command::DownloadModel);
+    }
+
+    /// Le modèle n'est supprimé que karaoké coupé : en marche, il est encore lu.
+    pub fn delete_karaoke(&self) {
+        self.send(Command::DeleteModel);
+    }
+
+    pub fn spin(&self, up: bool, seconds: f32) {
+        self.send(Command::Spin(if up { Spin::Up } else { Spin::Down }, seconds));
     }
 
     fn send(&self, command: Command) {
@@ -293,10 +415,18 @@ struct Pilot<N> {
     /// Sur Windows, un arrêt brutal du moteur peut laisser l'app presque muette : c'est vérifié une fois qu'elle joue.
     volume_checked: bool,
     born: Instant,
+    /// Le téléchargement du modèle se termine par une commande, comme si l'interface l'envoyait.
+    commands: Sender<Command>,
+    model: Model,
+    karaoke: KaraokeState,
+    /// Copie de l'état lue par la page à son chargement, sans passer par le pilote.
+    shared_karaoke: Arc<Mutex<KaraokeState>>,
 }
 
 impl<N: Fn(FxEvent)> Pilot<N> {
-    fn new(notify: N) -> Self {
+    fn new(notify: N, commands: Sender<Command>, shared_karaoke: Arc<Mutex<KaraokeState>>) -> Self {
+        let model = karaoke_model::installed().map_or(Model::Missing, Model::Ready);
+        let karaoke = if matches!(model, Model::Ready(_)) { KaraokeState::Off } else { KaraokeState::Missing };
         Self {
             notify,
             app_pid: std::process::id() as i32,
@@ -310,6 +440,10 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             pulses: VecDeque::new(),
             volume_checked: false,
             born: Instant::now(),
+            commands,
+            model,
+            karaoke,
+            shared_karaoke,
         }
     }
 
@@ -364,6 +498,47 @@ impl<N: Fn(FxEvent)> Pilot<N> {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Configure(request) => self.apply(request),
+            Command::SourceGain(gain) => {
+                if let Some(running) = &self.running {
+                    running.engine.set_source_gain(gain);
+                }
+            }
+            Command::DownloadModel => {
+                if matches!(self.model, Model::Missing | Model::Failed) {
+                    self.fetch_model();
+                }
+            }
+            Command::DeleteModel => {
+                if self.karaoke_wanted() || matches!(self.model, Model::Downloading) {
+                    println!("[karaoké] modèle en service : suppression refusée");
+                } else {
+                    if let Some(running) = &self.running {
+                        running.engine.set_karaoke_model(None);
+                    }
+                    karaoke_model::remove();
+                    self.model = Model::Missing;
+                    self.report_karaoke(KaraokeState::Missing);
+                    println!("[karaoké] modèle supprimé");
+                }
+            }
+            Command::ModelProgress(progress) => {
+                if matches!(self.model, Model::Downloading) {
+                    self.report_karaoke(KaraokeState::Downloading((progress * 100.0) as u8));
+                }
+            }
+            Command::ModelDownloaded(Ok(path)) => {
+                println!("[karaoké] modèle téléchargé");
+                self.model = Model::Ready(path);
+            }
+            Command::ModelDownloaded(Err(error)) => {
+                eprintln!("[karaoké] téléchargement du modèle impossible : {error}");
+                self.model = Model::Failed;
+            }
+            Command::Spin(spin, seconds) => {
+                if let Some(running) = &self.running {
+                    running.engine.spin(spin, seconds);
+                }
+            }
             // Sans moteur en marche, il n'y a rien à superposer : la page retombe sur un fondu simple.
             Command::Transition(request) => {
                 if let (Some(running), Some(transition)) = (&self.running, request.transition()) {
@@ -400,7 +575,69 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         self.set_state(state);
     }
 
+    fn karaoke_wanted(&self) -> bool {
+        self.request.as_ref().is_some_and(|request| request.enabled && request.karaoke > 0.0)
+    }
+
+    fn report_karaoke(&mut self, state: KaraokeState) {
+        if state != self.karaoke {
+            self.karaoke = state;
+            *self.shared_karaoke.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+            (self.notify)(FxEvent::Karaoke(state));
+        }
+    }
+
+    fn fetch_model(&mut self) {
+        if let Some(path) = karaoke_model::installed() {
+            self.model = Model::Ready(path);
+            return;
+        }
+        self.model = Model::Downloading;
+        self.report_karaoke(KaraokeState::Downloading(0));
+        let commands = self.commands.clone();
+        let started = thread::Builder::new().name("karaoke-download".into()).spawn(move || {
+            let result = karaoke_model::download(|progress| {
+                let _ = commands.send(Command::ModelProgress(progress));
+            });
+            let _ = commands.send(Command::ModelDownloaded(result));
+        });
+        if let Err(error) = started {
+            eprintln!("[karaoké] {error}");
+            self.model = Model::Failed;
+        }
+    }
+
+    /// Le modèle n'occupe le processeur et la mémoire que pendant que le karaoké est demandé.
+    /// Il n'est jamais téléchargé sans qu'on le demande : sans lui, le karaoké attend.
+    fn drive_karaoke(&mut self) {
+        let wanted = self.karaoke_wanted();
+        if !wanted && let Some(running) = &self.running {
+            running.engine.set_karaoke_model(None);
+        }
+        let state = match (&self.model, &self.running) {
+            (Model::Downloading, _) => return,
+            (Model::Missing, _) => KaraokeState::Missing,
+            (Model::Failed, _) => KaraokeState::DownloadFailed,
+            (Model::Ready(_), _) if !wanted => KaraokeState::Off,
+            (Model::Ready(_), None) => KaraokeState::Loading,
+            (Model::Ready(path), Some(running)) => {
+                // Un séparateur en échec n'est pas relancé en boucle : il attend la prochaine activation.
+                if self.karaoke != KaraokeState::Failed {
+                    running.engine.set_karaoke_model(Some(path));
+                }
+                match running.engine.karaoke_status() {
+                    // Arrondi : le retard bouge un peu à chaque relevé, la page n'a besoin que de son ordre de grandeur.
+                    KaraokeStatus::Ready => KaraokeState::Ready(running.engine.karaoke_latency_ms() / LATENCY_STEP_MS * LATENCY_STEP_MS),
+                    KaraokeStatus::Failed => KaraokeState::Failed,
+                    KaraokeStatus::Off | KaraokeStatus::Loading => KaraokeState::Loading,
+                }
+            }
+        };
+        self.report_karaoke(state);
+    }
+
     fn tick(&mut self) {
+        self.drive_karaoke();
         if self.running.is_some() {
             self.watch();
         } else if self.wanted() {
@@ -472,6 +709,10 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             }
         }
 
+        if running.engine.take_source_trip() {
+            println!("[fx] son de l'app non atténué : compensation coupée");
+            (self.notify)(FxEvent::SourceTrip);
+        }
         if let Some(error) = failure {
             eprintln!("[fx] {error}");
             self.give_up(FxState::Failed);

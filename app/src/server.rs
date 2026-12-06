@@ -26,7 +26,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 39] = [
+const ASSETS: [Asset; 55] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -37,6 +37,22 @@ const ASSETS: [Asset; 39] = [
     Asset { path: "/js/history.js", file: "js/history.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/history.js") },
     Asset { path: "/js/retro.js", file: "js/retro.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/retro.js") },
     Asset { path: "/js/genres.js", file: "js/genres.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/genres.js") },
+    Asset { path: "/js/update.js", file: "js/update.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/update.js") },
+    Asset { path: "/js/charts.js", file: "js/charts.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/charts.js") },
+    Asset { path: "/js/desk.js", file: "js/desk.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/desk.js") },
+    Asset { path: "/js/podcasts.js", file: "js/podcasts.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/podcasts.js") },
+    Asset { path: "/js/playlist-tools.js", file: "js/playlist-tools.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/playlist-tools.js") },
+    Asset { path: "/js/listenbrainz.js", file: "js/listenbrainz.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/listenbrainz.js") },
+    Asset { path: "/js/smart.js", file: "js/smart.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/smart.js") },
+    Asset { path: "/mini.html", file: "mini.html", content_type: HTML, embedded: include_str!("../ui/mini.html") },
+    Asset { path: "/mini.css", file: "mini.css", content_type: CSS, embedded: include_str!("../ui/mini.css") },
+    Asset { path: "/js/mini.js", file: "js/mini.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mini.js") },
+    Asset { path: "/js/mixes.js", file: "js/mixes.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mixes.js") },
+    Asset { path: "/js/roulette.js", file: "js/roulette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/roulette.js") },
+    Asset { path: "/js/excluded.js", file: "js/excluded.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/excluded.js") },
+    Asset { path: "/js/building.js", file: "js/building.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/building.js") },
+    Asset { path: "/js/liked-library.js", file: "js/liked-library.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/liked-library.js") },
+    Asset { path: "/js/palette.js", file: "js/palette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/palette.js") },
     Asset { path: "/js/thermal.js", file: "js/thermal.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/thermal.js") },
     Asset { path: "/js/dom.js", file: "js/dom.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/dom.js") },
     Asset { path: "/js/icons.js", file: "js/icons.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/icons.js") },

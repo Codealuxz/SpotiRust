@@ -383,7 +383,7 @@ function trapDialogKeys(event, form) {
 // Fenêtre modale : résout avec les valeurs des champs (objet vide s'il n'y en a pas), ou null si elle est annulée.
 // « body » est un contenu libre, placé avant les boutons, pour les dialogues qui ne se résument pas à des champs de texte.
 // window.prompt et window.confirm ne sont pas fiables dans la vue web de l'app.
-export function openDialog({ title, message = null, fields = [], body = null, confirmLabel, danger = false }) {
+export function openDialog({ title, message = null, fields = [], body = null, confirmLabel, cancelLabel = CANCEL_LABEL, danger = false }) {
   closeMenus({ refocus: false });
   closeDialog(null);
   return new Promise((resolve) => {
@@ -395,7 +395,7 @@ export function openDialog({ title, message = null, fields = [], body = null, co
       ...fields.map(dialogField),
       body,
       el('div', { class: 'dialog-actions' }, [
-        el('button', { class: 'dialog-button', text: CANCEL_LABEL, attrs: { type: 'button' }, on: { click: () => closeDialog(null) } }),
+        el('button', { class: 'dialog-button', text: cancelLabel, attrs: { type: 'button' }, on: { click: () => closeDialog(null) } }),
         el('button', { class: danger ? 'dialog-button is-confirm is-danger' : 'dialog-button is-confirm', text: confirmLabel, attrs: { type: 'submit' } }),
       ]),
     ]);

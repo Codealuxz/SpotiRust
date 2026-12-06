@@ -1,7 +1,10 @@
 import { get, getFast, peek, put } from './api.js';
+import { likedLibrary } from './liked-library.js';
+import { wasHeard } from './history.js';
 import { log, request } from './bridge.js';
-import { el, clear, formatDuration, artistNames, cover, pickImage } from './dom.js';
+import { el, clear, formatDuration, artistNames, artistLinks, cover, pickImage, blurredCover } from './dom.js';
 import { icon } from './icons.js';
+import { STYLES, stylesOf, hasGenres, fetchGenres } from './genres.js';
 import * as player from './player.js';
 import { renderSettings } from './fx-ui.js';
 import { closeMenus, openMenu, isMenuAnchoredTo } from './menu.js';
@@ -9,14 +12,25 @@ import { createMenus, shufflePlay, loadSaved, showSaved, onLikedChange } from '.
 import { discoverSpotifyPlaylists } from './discover.js';
 import { playlistCover, isSpotifyGenerated } from './thumbs.js';
 import { recommend, currentRadio } from './recommend.js';
+import { showCard } from './podcasts.js';
+import { snapshotBefore } from './playlist-tools.js';
+import { buildOf, buildPanel } from './building.js';
+import { MIXES, mixOf, moreSuggestions, shownSuggestions } from './mixes.js';
 import {
   loadPlaylists, loadProfile, findPlaylist, loadTopArtists, loadTopTracks, isDenied,
   parsePlaylistLink, playlistIdFromUri, readPinned, findPinned, pinPlaylist, unpinPlaylist, renamePinned, loadPinnedDetails,
   isEditablePlaylist, isOwnPlaylist, readPeek, writePeek, readSort, writeSort, SORT_KEYS, DEFAULT_SORT, LIKED_ID,
+  markRecent, routeKey, contextKey, readRecent, patchPlaylist,
 } from './library.js';
 
 const PAGE_SIZE = 50;
+const RUNTIME_FIELDS = 'total,items(item(duration_ms),track(duration_ms))';
+const RUNTIME_SCAN_MAX = 5000;
+const MS_PER_MIN = 60000;
+const runtimes = new Map();
+const ALBUM_PAGES = 20;
 const SEARCH_LIMIT = 10;
+const FOLLOWED_PAGES = 10;
 // Spotify refuse désormais plus de 10 albums par requête sur la discographie d'un artiste.
 const ARTIST_ALBUM_LIMIT = 10;
 const ARTIST_ALBUM_PAGES = 3;
@@ -47,14 +61,21 @@ const SEARCH_FILTERS = [
   { key: 'artist', label: 'Artistes' },
   { key: 'album', label: 'Albums' },
   { key: 'playlist', label: 'Playlists' },
+  { key: 'show', label: 'Podcasts' },
 ];
 const COVER_MOSAIC = 32;
 const MOSAIC_TILES = 4;
 const CARD_LEAVE_MS = 200;
 const QUEUE_REFRESH_DELAY_MS = 700;
 const SPOTIFY_OWNER_ID = 'spotify';
-const SEARCH_TYPES = 'track,album,artist,playlist';
+const SEARCH_TYPES = 'track,album,artist,playlist,show';
 const RENDER_CHUNK = 50;
+// Styles demandés par petits lots : les puces se remplissent au fil de l'eau (une requête par seconde côté service).
+const STYLE_BATCH = 4;
+const STYLE_PAGE = 0.7;
+// Un peu plus que le repos imposé côté natif après un refus du service.
+const STYLE_PAUSE_MS = 95000;
+const STYLE_RETRIES = 3;
 const ADVANCE_MARGIN = 600;
 const FULL_LOAD_MAX = 3000;
 const FILTER_DEBOUNCE_MS = 160;
@@ -93,6 +114,7 @@ const SORTERS = {
 };
 // Minuscules sans accents : « ete » trouve « Été ».
 const normalize = (text) => text.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+const visibilityOf = (playlist) => playlist.collaborative ? 'Collaborative' : playlist.public === false ? 'Privée' : 'Publique';
 const isDefaultSort = (sort) => sort.key === DEFAULT_SORT.key && !sort.desc;
 const PLAYLIST_RESTRICTION = 'Spotify ne laisse une app tierce lister que les playlists dont tu es propriétaire ou collaborateur. La lecture reste possible avec le bouton ci-dessus.';
 const FOR_YOU_HINT = 'Aucune playlist Spotify ici pour l’instant. Ajoute Radar des sorties, Découvertes de la semaine, ta daylist ou tes Daily Mix à ta bibliothèque dans Spotify, ou colle leur lien ci-dessous : elles apparaîtront ici.';
@@ -134,9 +156,10 @@ function greeting() {
 }
 
 // Un seul appel pour l'accueil : les titres écoutés et leurs contextes (playlist, album) en sortent tous les deux.
-async function recentHistory() {
+// « heardOnly » écarte les titres passés avant 45 s : l'accueil s'en sert pour suggérer.
+async function recentHistory({ heardOnly = false } = {}) {
   const page = await get('/v1/me/player/recently-played', { limit: HISTORY_LIMIT });
-  return (page?.items ?? []).filter((entry) => entry?.track);
+  return (page?.items ?? []).filter((entry) => entry?.track && (!heardOnly || wasHeard(entry.track)));
 }
 
 // Décrit le contexte d'une écoute s'il est affichable : un album (repris du titre), une playlist de la bibliothèque, épinglée ou générée par Spotify.
@@ -170,9 +193,9 @@ function recentContexts(history, playlists) {
 }
 
 // Spotify répond 403 ou 404 pour ses propres playlists : l'en-tête vient alors de la bibliothèque ou de l'épingle.
-async function resolvePlaylist(id) {
+async function resolvePlaylist(id, onFresh = null) {
   try {
-    return { playlist: await getFast(`/v1/playlists/${id}`), listable: true };
+    return { playlist: await getFast(`/v1/playlists/${id}`, {}, onFresh), listable: true };
   } catch (error) {
     if (!isDenied(error)) throw error;
     const saved = await findPlaylist(id).catch((libraryError) => {
@@ -189,6 +212,7 @@ async function resolvePlaylist(id) {
 }
 
 const ROUTE_STACK_LIMIT = 50;
+const SUGGESTION_BATCH = 12;
 
 export function createRouter(main, { toast, onRouteChange, onLogout }) {
   let renderToken = 0;
@@ -199,6 +223,11 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   const cleanups = [];
   const past = [];
   const ahead = [];
+  // Une lecture lancée depuis la page d'une playlist, d'un artiste, des likés ou des épisodes fait remonter cet élément dans la liste.
+  player.onPlayRequest((contextUri) => {
+    const key = contextKey(contextUri) ?? routeKey(currentRoute);
+    if (key) markRecent(key);
+  });
 
   const isStale = (token) => token !== renderToken;
   const report = (error) => toast(error.message ?? String(error));
@@ -259,6 +288,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       row.classList.toggle('is-current', Boolean(track) && (uri === track.uri || uri === track.linkedUri));
     }
   }
+
+  const toArtist = (id) => navigate({ name: 'artist', id });
 
   function link(text, route) {
     return el('button', {
@@ -322,7 +353,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const indexCell = el('span', { class: 'track-index' }, [el('span', { class: 'number', text: String(number) }), icon('play', 14), bars]);
     const text = el('span', { class: 'track-text' }, [
       el('div', { class: 'track-name', text: track.name }),
-      el('div', { class: 'track-artist', text: artistNames(track.artists) }),
+      el('div', { class: 'track-artist' }, artistLinks(track.artists, toArtist)),
     ]);
     const mainCell = el('span', { class: 'track-main' }, [showCover ? cover(track.album?.images, COVER_ROW) : null, text]);
     const albumCell = el('span', { class: 'track-album' }, showAlbum && track.album ? [link(track.album.name, { name: 'album', id: track.album.id })] : []);
@@ -343,7 +374,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
 
   // Liste de titres rendue par tranches. Sans recherche ni tri, les pages suivantes sont chargées quand la fin approche ;
   // avec, toute la liste est chargée d'abord (dans la limite de FULL_LOAD_MAX) pour que le résultat porte sur l'ensemble.
-  function trackList(view, token, { load, loadCached = null, playTrack, showCover = true, showAlbum = true, allSaved = false, context = null, addedAt = null, sort: initialSort = DEFAULT_SORT, reorder = null }) {
+  function trackList(view, token, { load, loadCached = null, playTrack, showCover = true, showAlbum = true, allSaved = false, context = null, addedAt = null, sort: initialSort = DEFAULT_SORT, reorder = null, onGrow = null, loadEverything = null }) {
     const entries = [];
     const rowEntries = new WeakMap();
     let aligned = true;
@@ -365,13 +396,15 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     let done = false;
     let loading = null;
     let query = '';
+    let filter = null;
     let sort = { ...initialSort };
     let applied = 0;
     // Pages affichées depuis la mémoire : elles sont relues auprès de Spotify une fois la liste à l'écran.
     let fromMemory = false;
     let verifying = null;
+    let adopted = false;
 
-    const isDerived = () => query !== '' || !isDefaultSort(sort);
+    const isDerived = () => query !== '' || filter !== null || !isDefaultSort(sort);
     const allTracks = () => entries.map((entry) => entry.track);
 
     function say(text, busy = false) {
@@ -391,6 +424,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       for (const track of kept) entries.push({ track, position: entries.length, addedAt: addedAt?.(track) ?? null });
       offset += page.size;
       done = !page.hasMore;
+      onGrow?.(allTracks());
     }
 
     function loadPage() {
@@ -419,6 +453,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         done = !hasMore;
         renumber();
         rebuild(true);
+        onGrow?.(allTracks());
         const placed = next.filter((entry) => entry.row?.isConnected);
         const shifts = placed.map((entry) => (tops.has(entry) ? tops.get(entry) - entry.row.getBoundingClientRect().top : 0));
         placed.forEach((entry, index) => {
@@ -443,16 +478,17 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       const fresh = [];
       let size = 0;
       let hasMore = true;
-      while (size < until && hasMore) {
+      // Au moins une page : une liste gardée vide (lue pendant son remplissage) ne serait sinon jamais relue.
+      do {
         const page = await load(size);
         if (isStale(token)) return;
         fresh.push(...page.tracks.filter(Boolean));
         size += page.size;
         hasMore = page.hasMore && page.size > 0;
-      }
+      } while (size < until && hasMore);
       const same = fresh.length === entries.length && fresh.every((track, index) => track.uri === entries[index].track.uri);
       // Pendant un déplacement à la souris, la liste n'est pas remaniée sous le pointeur : elle le sera à la prochaine ouverture.
-      if (same || moving) return;
+      if (same || moving || adopted) return;
       log(`liste mise à jour : ${entries.length} titres en mémoire, ${fresh.length} chez Spotify`);
       swap(fresh, size, hasMore);
     }
@@ -473,7 +509,11 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           showAlbum,
           liked: allSaved,
           context,
-          onPlay: () => playTrack(entry.track, entries.indexOf(entry), allTracks()).catch(report),
+          // Avec un filtre de style, la lecture enchaîne sur les titres gardés, pas sur toute la liste.
+          onPlay: () => {
+            const pool = filter ? shown : entries;
+            playTrack(entry.track, pool.indexOf(entry), pool.map((other) => other.track)).catch(report);
+          },
         });
         entry.number = entry.row.querySelector('.number');
         rowEntries.set(entry.row, entry);
@@ -502,7 +542,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
 
     function derive() {
       if (!isDerived()) return entries;
-      const kept = query ? entries.filter(matches) : [...entries];
+      const kept = entries.filter((entry) => (!query || matches(entry)) && (!filter || filter(entry.track)));
       const compare = SORTERS[sort.key];
       const direction = sort.desc ? -1 : 1;
       return kept.sort((first, second) => ((compare?.(first, second) ?? 0) || first.position - second.position) * direction);
@@ -517,11 +557,37 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       list.classList.add('is-settled');
       list.replaceChildren();
       do renderMore(); while (rendered < Math.min(wanted, shown.length));
-      empty.textContent = query ? EMPTY_FILTER : EMPTY_LIST;
+      empty.textContent = query || filter ? EMPTY_FILTER : EMPTY_LIST;
       empty.hidden = shown.length > 0;
     }
 
+    // Toute la liste fournie d'un coup (index local) : les lignes déjà posées sont gardées, les ajouts plus récents que l'index restent en tête.
+    function adopt(all) {
+      const known = new Map(entries.map((entry) => [entry.track.uri, entry]));
+      const listed = new Set(all.map((track) => track.uri));
+      const next = [
+        ...entries.filter((entry) => !listed.has(entry.track.uri)),
+        ...all.map((track) => known.get(track.uri) ?? { track, position: 0, addedAt: addedAt?.(track) ?? null }),
+      ];
+      entries.splice(0, entries.length, ...next);
+      renumber();
+      offset = entries.length;
+      done = true;
+      adopted = true;
+      onGrow?.(allTracks());
+    }
+
     async function loadAll() {
+      if (loadEverything && !done) {
+        say('Chargement de toute la liste…', true);
+        const all = await loadEverything();
+        if (isStale(token)) return;
+        if (all?.length) {
+          adopt(all);
+          say('');
+          return;
+        }
+      }
       while (!done && entries.length < FULL_LOAD_MAX) {
         say(`Chargement de toute la playlist… ${entries.length} titres`, true);
         await loadPage();
@@ -729,6 +795,15 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         sort = { ...next };
         run(apply());
       },
+      setFilter(next) {
+        filter = next;
+        run(apply());
+      },
+      // Le filtre dépend de données arrivées après coup (styles des artistes) : la liste est recalculée sans bouger le défilement.
+      refilter() {
+        if (filter) rebuild(true);
+      },
+      shown: () => shown.map((entry) => entry.track),
       // Retire toutes les lignes de ce titre : la suppression par URI vise chacune de ses occurrences.
       removeUri(uri) {
         const kept = entries.filter((entry) => entry.track.uri !== uri);
@@ -736,6 +811,139 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         entries.splice(0, entries.length, ...kept);
         renumber();
         rebuild(true);
+      },
+    };
+  }
+
+  // Puces de styles au-dessus d'une liste : elles apparaissent à mesure que les styles des artistes sont connus.
+  function styleBar(token, { onPick, onNew }) {
+    const row = el('div', { class: 'thumb-row liked-styles', attrs: { role: 'group', 'aria-label': 'Filtrer par style' } });
+    const chips = new Map();
+    const tried = new Set();
+    let tracks = [];
+    let picked = null;
+    let reading = false;
+    let order = '';
+    const arrow = (side, label) => el('button', { class: `liked-styles-arrow is-${side}`, attrs: { type: 'button', title: label, 'aria-label': label }, on: { click: () => row.scrollBy({ left: (side === 'left' ? -1 : 1) * row.clientWidth * STYLE_PAGE, behavior: 'smooth' }) } }, [icon('chevron', 16)]);
+    const back = arrow('left', 'Styles précédents');
+    const forth = arrow('right', 'Styles suivants');
+    const wrap = el('div', { class: 'liked-styles-wrap' }, [back, row, forth]);
+    wrap.hidden = true;
+
+    // Une flèche ne reste que tant qu'il y a encore des puces de son côté.
+    function showArrows() {
+      back.classList.toggle('is-off', row.scrollLeft <= 1);
+      forth.classList.toggle('is-off', row.scrollLeft + row.clientWidth >= row.scrollWidth - 1);
+    }
+    row.addEventListener('scroll', showArrows, { passive: true });
+    const sized = new ResizeObserver(showArrows);
+    sized.observe(row);
+    onLeave(() => sized.disconnect());
+
+    // Glisser à la souris fait défiler la ligne ; le clic qui suit ne choisit pas de style.
+    row.addEventListener('pointerdown', (down) => {
+      if (down.button !== 0 || down.pointerType !== 'mouse') return;
+      const from = row.scrollLeft;
+      let dragging = false;
+      const move = (event) => {
+        if (!dragging && Math.abs(event.clientX - down.clientX) < DRAG_THRESHOLD) return;
+        dragging = true;
+        row.classList.add('is-dragging');
+        row.scrollLeft = from - (event.clientX - down.clientX);
+      };
+      const stop = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', stop);
+        window.removeEventListener('pointercancel', stop);
+        row.classList.remove('is-dragging');
+        if (!dragging) return;
+        const swallow = (event) => event.stopPropagation();
+        row.addEventListener('click', swallow, { capture: true, once: true });
+        setTimeout(() => row.removeEventListener('click', swallow, { capture: true }));
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', stop);
+      window.addEventListener('pointercancel', stop);
+    });
+
+    function chipOf(style) {
+      if (!chips.has(style.id)) {
+        const count = el('span', { class: 'liked-styles-count' });
+        chips.set(style.id, { count, node: el('button', { class: 'thumb-choice', attrs: { type: 'button', 'aria-pressed': 'false' }, on: { click: () => pick(style.id) } }, [el('span', { text: style.label }), count]) });
+      }
+      return chips.get(style.id);
+    }
+
+    function show() {
+      const counts = new Map();
+      for (const track of tracks) for (const id of stylesOf(track)) counts.set(id, (counts.get(id) ?? 0) + 1);
+      // Les styles les plus présents d'abord : le nombre de titres dit tout de suite ce qui domine.
+      const present = STYLES.filter((style) => counts.has(style.id) || style.id === picked).sort((first, second) => (counts.get(second.id) ?? 0) - (counts.get(first.id) ?? 0));
+      for (const style of present) {
+        const chip = chipOf(style);
+        chip.node.setAttribute('aria-pressed', String(style.id === picked));
+        chip.count.textContent = (counts.get(style.id) ?? 0).toLocaleString('fr-FR');
+      }
+      const nextOrder = present.map((style) => style.id).join(' ');
+      if (nextOrder !== order) {
+        order = nextOrder;
+        row.replaceChildren(...present.map((style) => chips.get(style.id).node));
+      }
+      wrap.hidden = present.length === 0;
+      showArrows();
+    }
+
+    function pick(id) {
+      picked = picked === id ? null : id;
+      show();
+      onPick(picked);
+    }
+
+    const unread = () => {
+      const artists = new Map();
+      for (const track of tracks) {
+        const artist = track.artists?.[0];
+        if (artist?.id && artist.name && !hasGenres(artist) && !tried.has(artist.id)) artists.set(artist.id, { id: artist.id, name: artist.name });
+      }
+      return [...artists.values()];
+    };
+
+    async function read() {
+      if (reading) return;
+      reading = true;
+      let refusals = 0;
+      try {
+        for (let left = unread(); left.length > 0 && !isStale(token); left = unread()) {
+          const batch = left.slice(0, STYLE_BATCH);
+          for (const artist of batch) tried.add(artist.id);
+          const changed = await fetchGenres(batch, () => isStale(token));
+          if (isStale(token)) return;
+          // Aucun artiste du lot n'a répondu : le service freine. On attend avant de les redemander, et on s'arrête s'il insiste.
+          if (!batch.some(hasGenres)) {
+            refusals += 1;
+            if (refusals > STYLE_RETRIES) return;
+            for (const artist of batch) tried.delete(artist.id);
+            await new Promise((resolve) => setTimeout(resolve, STYLE_PAUSE_MS));
+            continue;
+          }
+          refusals = 0;
+          if (changed) {
+            show();
+            onNew();
+          }
+        }
+      } finally {
+        reading = false;
+      }
+    }
+
+    return {
+      nodes: [wrap],
+      picked: () => picked,
+      feed(all) {
+        tracks = all;
+        show();
+        read().catch((error) => log(`styles : lecture interrompue (${error.name})`));
       },
     };
   }
@@ -825,10 +1033,10 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   }
 
   // Loupe qui se déploie en champ. Échap ou un champ vide qui perd le focus la referme.
-  function filterTool(onQuery) {
+  function filterTool(onQuery, label = FILTER_LABEL) {
     let timer = null;
-    const input = el('input', { attrs: { type: 'search', placeholder: FILTER_LABEL, 'aria-label': FILTER_LABEL, spellcheck: 'false', autocomplete: 'off', tabindex: '-1' } });
-    const opener = barButton('search', FILTER_LABEL, () => {
+    const input = el('input', { attrs: { type: 'search', placeholder: label, 'aria-label': label, spellcheck: 'false', autocomplete: 'off', tabindex: '-1' } });
+    const opener = barButton('search', label, () => {
       node.classList.add('is-open');
       opener.setAttribute('aria-expanded', 'true');
       input.tabIndex = 0;
@@ -903,10 +1111,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const drawn = frame.matches('img') ? frame : frame.querySelector('img');
     const source = drawn?.currentSrc || drawn?.src || images?.find((image) => typeof image?.url === 'string' && image.url.startsWith('https://'))?.url;
     if (!source) return null;
-    const image = el('img', { attrs: { src: source, alt: '', decoding: 'async' } });
-    const node = el('div', { class: 'view-backdrop', attrs: { 'aria-hidden': 'true' } }, [image]);
-    image.addEventListener('load', () => node.classList.add('is-ready'));
-    image.addEventListener('error', () => node.remove());
+    const node = el('div', { class: 'view-backdrop', attrs: { 'aria-hidden': 'true' } });
+    node.append(blurredCover(source, { onReady: () => node.classList.add('is-ready'), onError: () => node.remove() }));
     return node;
   }
 
@@ -932,7 +1138,39 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     return holder;
   }
 
-  function head(view, { kind = null, title, meta, images, round = false, bar = null, art = null, nameKey = null, onTitle = null, backdrop: backdropImages = null }) {
+  // Durée totale à côté du nombre de titres : elle arrive après coup, sans retarder l'affichage de la page.
+  function formatRuntime(ms) {
+    const minutes = Math.round(ms / MS_PER_MIN);
+    if (minutes < 60) return `${minutes} min`;
+    const rest = minutes % 60;
+    return rest ? `${Math.floor(minutes / 60)} h ${rest} min` : `${Math.floor(minutes / 60)} h`;
+  }
+
+  function showRuntime(view, token, pending) {
+    pending.then((ms) => {
+      if (isStale(token) || !(ms > 0)) return;
+      const meta = view.querySelector('.view-meta');
+      if (!meta) return;
+      meta.append(el('span', { class: 'view-runtime', text: ` · ${formatRuntime(ms)}` }));
+    }, (error) => log(`durée indisponible : ${error?.status ?? error?.name}`));
+  }
+
+  const sumDurations = (tracks) => tracks.reduce((sum, track) => sum + (Number.isFinite(track?.duration_ms) ? track.duration_ms : 0), 0);
+
+  // Une page légère par tranche de 50 (seulement les durées), gardée tant que la playlist ne change pas.
+  async function playlistRuntime(id, snapshot, total) {
+    const key = `${id}:${snapshot ?? ''}`;
+    if (runtimes.has(key)) return runtimes.get(key);
+    if (!Number.isFinite(total) || total <= 0 || total > RUNTIME_SCAN_MAX) return 0;
+    const offsets = [];
+    for (let offset = 0; offset < total; offset += PAGE_SIZE) offsets.push(offset);
+    const pages = await Promise.all(offsets.map((offset) => get(`/v1/playlists/${id}/items`, { limit: PAGE_SIZE, offset, fields: RUNTIME_FIELDS })));
+    const ms = sumDurations(pages.flatMap((page) => (page?.items ?? []).map((entry) => entry?.item ?? entry?.track)));
+    runtimes.set(key, ms);
+    return ms;
+  }
+
+  function head(view, { kind = null, title, meta, images, round = false, bar = null, aside = null, art = null, nameKey = null, onTitle = null, backdrop: backdropImages = null }) {
     const drawn = art ? playlistCover({ ...art, images }, COVER_HEAD) : null;
     const frame = drawn ?? (images !== undefined ? cover(images, COVER_HEAD, round ? 'cover is-round' : 'cover') : null);
     if (frame && round) frame.style.borderRadius = '50%';
@@ -950,15 +1188,16 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           : el('h1', { class: 'view-title', text: title, attrs: { 'data-playlist-name': nameKey } }),
         meta ? el('div', { class: 'view-meta', text: meta }) : null,
       ]),
+      aside ? el('div', { class: 'view-head-aside' }, [aside]) : null,
     ]));
     if (bar) view.append(bar);
   }
 
-  function card({ name, sub, images, round = false, route, attachMenu = null, art = null, size = COVER_CARD }, index) {
-    const node = el('button', { class: round ? 'card is-round' : 'card', on: { click: () => navigate(route) } }, [
+  function card({ name, sub, artists = null, images, round = false, route, onOpen = null, attachMenu = null, art = null, size = COVER_CARD }, index) {
+    const node = el('button', { class: round ? 'card is-round' : 'card', on: { click: () => (onOpen ? onOpen() : navigate(route)) } }, [
       art ? playlistCover({ ...art, images }, size) : cover(images, size),
       el('div', { class: 'card-name', text: name }),
-      sub ? el('div', { class: 'card-sub', text: sub }) : null,
+      artists?.length ? el('div', { class: 'card-sub' }, artistLinks(artists, toArtist)) : sub ? el('div', { class: 'card-sub', text: sub }) : null,
     ]);
     node.style.setProperty('--i', index);
     attachMenu?.(node);
@@ -996,6 +1235,78 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       log(`artiste : titres likés indisponibles (${error.name})`);
       holder.remove();
     });
+  }
+
+  // Grille de bibliothèque avec sa loupe : le filtre masque les cartes sans refaire la page.
+  // `header` : réglages de l'en-tête de page ; la recherche s'y place, sur la ligne du titre.
+  function searchableCards(view, label, entries, emptyText, header) {
+    const searchable = (text) => String(text ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+    const nodes = entries.map((entry, index) => ({ node: card(entry.item, index), text: searchable(entry.text) }));
+    const none = el('p', { class: 'empty', text: 'Aucun résultat.' });
+    none.hidden = true;
+    head(view, { ...header, aside: el('div', { class: 'bar-tools' }, [filterTool((query) => {
+      const words = searchable(query).split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const { node, text } of nodes) {
+        node.hidden = !words.every((word) => text.includes(word));
+        if (!node.hidden) shown++;
+      }
+      none.hidden = shown > 0;
+    }, label)]) });
+    if (nodes.length === 0) view.append(el('p', { class: 'empty', text: emptyText }));
+    view.append(el('div', { class: 'cards' }, nodes.map(({ node }) => node)), none);
+  }
+
+  // Tout en bas de l'accueil : des titres proches de tes goûts, chargés quand on arrive au bout, lot après lot.
+  function suggestionsSection(view, token) {
+    const grid = el('div', { class: 'cards' });
+    const status = el('p', { class: 'suggestions-status', attrs: { role: 'status' } });
+    const sentinel = el('div', { class: 'suggestions-sentinel', attrs: { 'aria-hidden': 'true' } });
+    const loaded = [];
+    let busy = false;
+    let done = false;
+    const add = (tracks) => {
+      for (const track of tracks) {
+        loaded.push(track);
+        const node = card({
+          name: track.name,
+          artists: track.artists,
+          images: track.album?.images ?? [],
+          onOpen: () => player.play({ uris: loaded.map((known) => known.uri), offsetUri: track.uri }),
+        }, loaded.length - 1);
+        grid.append(node);
+      }
+    };
+    const observer = new IntersectionObserver(async ([entry]) => {
+      if (!entry?.isIntersecting || busy || done) return;
+      busy = true;
+      status.textContent = 'Recherche de recommandations…';
+      try {
+        const batch = await moreSuggestions(SUGGESTION_BATCH);
+        if (isStale(token)) return observer.disconnect();
+        add(batch.tracks);
+        done = batch.done;
+        status.textContent = done && loaded.length === 0 ? 'Pas de recommandation pour l’instant.' : '';
+      } catch (error) {
+        log(`recommandations de l'accueil : ${describe(error)}`);
+        status.textContent = 'Recommandations indisponibles pour l’instant.';
+        done = true;
+      } finally {
+        busy = false;
+      }
+      if (done) observer.disconnect();
+      // Encore à l'écran après ce lot (grand écran) : le suivant est demandé tout de suite.
+      else if (sentinel.isConnected) {
+        observer.unobserve(sentinel);
+        observer.observe(sentinel);
+      }
+    }, { rootMargin: '0px 0px 120px 0px' });
+    view.append(el('h2', { class: 'section-title', text: 'Recommandations' }), grid, status, sentinel);
+    shownSuggestions().then((known) => {
+      if (isStale(token)) return;
+      add(known);
+      observer.observe(sentinel);
+    }, () => observer.observe(sentinel));
   }
 
   function cards(view, title, items) {
@@ -1039,6 +1350,23 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       if (pickImage(details.images, COVER_CARD)) button.querySelector('.cover').replaceWith(playlistCover({ ...pin, images: details.images }, COVER_CARD));
     }, (error) => log(`épingle : détails indisponibles (${describe(error)})`));
     return el('div', { class: 'card-slot' }, [button, remove]);
+  }
+
+  // Playlists maison : ouvertes si elles existent déjà, sinon un clic les crée et les remplit.
+  async function spotirustMixes(view, playlists) {
+    const entries = await Promise.all(Object.keys(MIXES).map(async (kind) => ({ kind, entry: await mixOf(kind).catch(() => null) })));
+    const items = entries.map(({ kind, entry }) => {
+      const playlist = entry?.id ? (playlists ?? []).find((known) => known?.id === entry.id) : null;
+      if (playlist) return { ...playlistCard(playlist), sub: 'Playlist SpotiRust' };
+      return {
+        name: MIXES[kind].name(),
+        sub: entry?.id ? 'Playlist SpotiRust' : 'Créer la playlist',
+        images: [],
+        art: { id: `mix-${kind}`, name: MIXES[kind].name() },
+        ...(entry?.id ? { route: { name: 'playlist', id: entry.id } } : { onOpen: () => menus.buildMix(kind) }),
+      };
+    });
+    cards(view, 'Fait par SpotiRust', items);
   }
 
   function forYou(view, playlists, userName) {
@@ -1166,7 +1494,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         cover(track.album?.images, RECENT_COVER),
         el('span', { class: 'mini-text' }, [
           el('div', { class: 'mini-name', text: track.name }),
-          el('div', { class: 'mini-artist', text: artistNames(track.artists) }),
+          el('div', { class: 'mini-artist' }, artistLinks(track.artists, toArtist)),
         ]),
         el('span', { class: 'mini-play' }, [icon('play', 14)]),
       ]);
@@ -1462,15 +1790,20 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
 
   const VIEWS = {
     async settings(view, route) {
-      onLeave(renderSettings(view, { onLogout, tab: route.tab ?? null, profile: settle('profil', loadProfile()) }));
+      onLeave(renderSettings(view, { onLogout, tab: route.tab ?? null, page: route.page ?? 0, profile: settle('profil', loadProfile()) }));
     },
 
     async home(view, route, token) {
       view.append(homeBackdrop());
       head(view, { title: greeting(), meta: new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()) });
+      const greetingTitle = view.querySelector('h1');
+      loadProfile().then((user) => {
+        const name = typeof user?.display_name === 'string' ? user.display_name.trim() : '';
+        if (name && greetingTitle?.isConnected) greetingTitle.textContent = `${greeting()}, ${name}`;
+      }, (error) => log(`pseudo indisponible pour l'accueil : ${error.status ?? error.name}`));
       const pending = {
         playlists: settle('pour toi', loadPlaylists()),
-        history: settle('historique', recentHistory()),
+        history: settle('historique', recentHistory({ heardOnly: true })),
         artists: settle('artistes du moment', loadTopArtists()),
         tops: settle('tops en aléatoire', loadTopTracks()),
         profile: settle('profil', loadProfile()),
@@ -1483,11 +1816,14 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       if (isStale(token)) return;
       const profile = await pending.profile;
       if (isStale(token)) return;
+      await spotirustMixes(view, playlists);
+      if (isStale(token)) return;
       forYou(view, playlists, profile?.display_name ?? null);
       shuffleTops(view, tops ?? []);
       const artists = await pending.artists;
       if (isStale(token)) return;
       cards(view, 'Tes artistes du moment', (artists ?? []).map(artistCard));
+      suggestionsSection(view, token);
     },
 
     async profile(view, route, token) {
@@ -1502,6 +1838,12 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       cards(view, 'Tes artistes du moment', (artists ?? []).map(artistCard));
       cards(view, 'Playlists publiques', own.map(playlistCard));
       if (own.length === 0 && !artists?.length) view.append(el('p', { class: 'empty', text: 'Rien à afficher sur ton profil pour l’instant.' }));
+    },
+
+    async stats(view, route, token) {
+      const { renderStats } = await import('./retro.js');
+      if (isStale(token)) return;
+      renderStats(view, { head, navigate, isStale, token, onLeave });
     },
 
     async retro(view, route, token) {
@@ -1551,13 +1893,40 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
               tracks?.setSort(sort);
             }),
           ],
-          onPlay: () => playLiked(player.getState().shuffle),
+          onPlay: async () => {
+            const { shuffle } = player.getState();
+            // Un style choisi ne joue que ses titres ; sinon toute la bibliothèque, lue dans l'index plutôt que chez Spotify.
+            const pool = styles.picked() ? tracks.shown() : await library;
+            if (!pool?.length) return playLiked(shuffle);
+            return player.play({ uris: queueFrom(shuffle ? shuffled(pool) : pool, 0) });
+          },
         }) : null,
       });
+      const library = likedLibrary();
+      showRuntime(view, token, library.then((all) => (all?.length ? sumDurations(all) : 0)));
+      let whole = null;
+      // Les styles portent sur toute la bibliothèque dès que l'index a répondu, pas sur les seules pages affichées.
+      const everything = (loaded) => {
+        if (!whole) return loaded;
+        const listed = new Set(whole.map((track) => track.uri));
+        return [...loaded.filter((track) => !listed.has(track.uri)), ...whole];
+      };
+      library.then((all) => {
+        if (!all?.length || isStale(token)) return;
+        whole = all;
+        styles.feed(everything(tracks.all()));
+      });
+      const styles = styleBar(token, {
+        onPick: (id) => tracks.setFilter(id ? (track) => stylesOf(track).has(id) : null),
+        onNew: () => tracks.refilter(),
+      });
+      if (first.total > 0) view.append(...styles.nodes);
       const tracks = trackList(view, token, {
         allSaved: true,
+        onGrow: (all) => styles.feed(everything(all)),
+        loadEverything: () => library,
         sort: readSort(LIKED_ID),
-        addedAt: (track) => addedDates.get(track),
+        addedAt: (track) => addedDates.get(track) ?? track.added_at ?? null,
         load: async (offset) => toPage(await get('/v1/me/tracks', { limit: PAGE_SIZE, offset })),
         loadCached: async (offset) => {
           const page = offset === 0 ? first : await peek('/v1/me/tracks', { limit: PAGE_SIZE, offset });
@@ -1571,22 +1940,80 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     async playlists(view, route, token) {
       const playlists = await loadPlaylists();
       if (isStale(token)) return;
-      head(view, { kind: 'Bibliothèque', title: 'Playlists', meta: `${playlists.length} playlists` });
-      if (playlists.length === 0) view.append(el('p', { class: 'empty', text: 'Aucune playlist.' }));
-      cards(view, null, playlists.filter(Boolean).map(playlistCard));
+      // Dernières écoutées d'abord ; les jamais écoutées gardent l'ordre de Spotify (ajout le plus récent en tête).
+      const recent = readRecent();
+      const lastPlayed = (playlist) => recent[`playlist:${playlist.id}`] ?? 0;
+      const ordered = playlists.filter(Boolean).map((playlist, index) => ({ playlist, index })).sort((first, second) => lastPlayed(second.playlist) - lastPlayed(first.playlist) || first.index - second.index);
+      searchableCards(view, 'Rechercher une playlist', ordered.map(({ playlist }) => ({ item: playlistCard(playlist), text: `${playlist.name} ${playlist.owner?.display_name ?? ''}` })), 'Aucune playlist.', { kind: 'Bibliothèque', title: 'Playlists', meta: `${playlists.length} playlists` });
     },
 
     async albums(view, route, token) {
-      const page = await getFast('/v1/me/albums', { limit: PAGE_SIZE });
+      // Tous les albums sont lus, pour que la recherche ne rate pas ceux au-delà de la première page.
+      const albums = [];
+      let total = 0;
+      for (let page = 0; page < ALBUM_PAGES; page++) {
+        const body = await getFast('/v1/me/albums', { limit: PAGE_SIZE, offset: page * PAGE_SIZE });
+        if (isStale(token)) return;
+        total = body?.total ?? 0;
+        albums.push(...(body?.items ?? []).map((entry) => entry.album).filter(Boolean));
+        if (albums.length >= total || !body?.next) break;
+      }
+      searchableCards(view, 'Rechercher un album', albums.map((album) => ({ item: albumCard(album), text: `${album.name} ${artistNames(album.artists)}` })), 'Aucun album enregistré.', { kind: 'Bibliothèque', title: 'Albums', meta: `${total} albums enregistrés` });
+    },
+
+    async artists(view, route, token) {
+      const followed = [];
+      let after = null;
+      // La liste des artistes suivis se parcourt par curseur, pas par décalage.
+      for (let page = 0; page < FOLLOWED_PAGES; page++) {
+        const body = await get('/v1/me/following', { type: 'artist', limit: PAGE_SIZE, ...(after ? { after } : {}) });
+        if (isStale(token)) return;
+        followed.push(...(body?.artists?.items ?? []).filter(Boolean));
+        after = body?.artists?.cursors?.after ?? null;
+        if (!after || !body?.artists?.next) break;
+      }
+      followed.sort((first, second) => first.name.localeCompare(second.name, 'fr'));
+      head(view, { kind: 'Bibliothèque', title: 'Artistes suivis', meta: `${followed.length} artistes` });
+      if (followed.length === 0) view.append(el('p', { class: 'empty', text: 'Tu ne suis aucun artiste. Ouvre un artiste puis appuie sur Suivre.' }));
+      cards(view, null, followed.map(artistCard));
+    },
+
+    async episodes(view, route, token) {
+      const { renderEpisodes } = await import('./podcasts.js');
       if (isStale(token)) return;
-      head(view, { kind: 'Bibliothèque', title: 'Albums', meta: `${page.total} albums enregistrés` });
-      const items = page.items.map((entry) => entry.album).filter(Boolean).map(albumCard);
-      if (items.length === 0) view.append(el('p', { class: 'empty', text: 'Aucun album enregistré.' }));
-      cards(view, null, items);
+      await renderEpisodes(view, { head, cards, isStale, token, report });
+    },
+
+    // Ancienne page Podcasts : ses émissions sont maintenant en tête de « Vos épisodes ».
+    async shows(view, route, token) {
+      const { renderEpisodes } = await import('./podcasts.js');
+      if (isStale(token)) return;
+      await renderEpisodes(view, { head, cards, isStale, token, report });
+    },
+
+    async show(view, route, token) {
+      const { renderShow } = await import('./podcasts.js');
+      if (isStale(token)) return;
+      await renderShow(view, route, { head, actionBar, isStale, token, report });
     },
 
     async playlist(view, route, token) {
-      const [{ playlist, listable }] = await Promise.all([resolvePlaylist(route.id), settle('bibliothèque', loadPlaylists())]);
+      // La copie gardée s'affiche tout de suite ; si Spotify renvoie un autre nom ou une autre pochette, la page est refaite.
+      let shown = null;
+      let early = null;
+      const onFresh = (fresh) => {
+        if (!shown) {
+          early = fresh;
+          return;
+        }
+        const changed = fresh?.name !== shown.name || JSON.stringify(fresh?.images ?? []) !== JSON.stringify(shown.images ?? []);
+        if (isStale(token) || !changed) return;
+        patchPlaylist(route.id, { name: fresh.name, images: fresh.images });
+        navigate(currentRoute);
+      };
+      const [{ playlist, listable }] = await Promise.all([resolvePlaylist(route.id, onFresh), settle('bibliothèque', loadPlaylists())]);
+      shown = playlist;
+      if (early) onFresh(early);
       if (isStale(token)) return;
       const total = playlist.items?.total ?? playlist.tracks?.total;
       const entity = { kind: 'playlist', value: { ...playlist, id: route.id } };
@@ -1603,7 +2030,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       head(view, {
         kind: 'Playlist',
         title: playlist.name,
-        meta: [playlist.owner?.display_name, Number.isFinite(total) ? `${total} titres` : null].filter(Boolean).join(' · '),
+        meta: [playlist.owner?.display_name, isOwnPlaylist(playlist) ? visibilityOf(playlist) : null, Number.isFinite(total) ? `${total} titres` : null].filter(Boolean).join(' · '),
         images: playlist.images,
         art: { id: route.id, name: playlist.name },
         nameKey: listable ? null : route.id,
@@ -1617,6 +2044,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           onPlay: () => (player.getState().shuffle ? shufflePlay(playlist.uri, total) : player.play({ contextUri: playlist.uri })),
         }),
       });
+      if (listable) showRuntime(view, token, playlistRuntime(route.id, playlist.snapshot_id, total));
+      if (buildOf(route.id)) view.append(buildPanel(route.id, () => !isStale(token) && navigate(currentRoute)));
       if (!listable) {
         peeked = restricted(view, token, route.id, playlist.uri);
         return;
@@ -1630,7 +2059,10 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       };
       tracks = trackList(view, token, {
         sort: readSort(route.id),
-        reorder: editable ? (from, to) => put(`/v1/playlists/${route.id}/items`, { body: { range_start: from, insert_before: to > from ? to + 1 : to, range_length: 1 } }) : null,
+        reorder: editable ? async (from, to) => {
+          await snapshotBefore(route.id, playlist.name);
+          return put(`/v1/playlists/${route.id}/items`, { body: { range_start: from, insert_before: to > from ? to + 1 : to, range_length: 1 } });
+        } : null,
         addedAt: (track) => addedDates.get(track),
         context: editable ? { playlistId: route.id, onRemoved: (uri) => tracks.removeUri(uri) } : null,
         load: async (offset) => toPage(await get(itemsPath, { limit: PAGE_SIZE, offset })),
@@ -1711,7 +2143,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         title: artist.name,
         images: artist.images,
         round: true,
-        bar: actionBar({ entity: { kind: 'artist', value: artist }, contextUri: artist.uri, onPlay: () => player.play({ contextUri: artist.uri }) }),
+        bar: actionBar({ entity: { kind: 'artist', value: artist }, library: true, contextUri: artist.uri, onPlay: () => player.play({ contextUri: artist.uri }) }),
       });
       let top = [];
       try {
@@ -1789,7 +2221,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       }
 
       if (filter.key !== SEARCH_FILTERS[0].key) {
-        const toCard = { artist: artistCard, album: albumCard, playlist: playlistCard }[filter.key];
+        const toCard = { artist: artistCard, album: albumCard, playlist: playlistCard, show: showCard }[filter.key];
         const grid = el('div', { class: 'cards' });
         let offset = 0;
         let count = 0;
@@ -1827,6 +2259,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       const artists = (results.artists?.items ?? []).filter(Boolean).map((artist) => ({ ...artistCard(artist), sub: null, size: COVER_STRIP }));
       const playlists = (results.playlists?.items ?? []).filter(Boolean).map(playlistCard);
       const albums = (results.albums?.items ?? []).filter(Boolean).map(albumCard);
+      const shows = (results.shows?.items ?? []).filter(Boolean).map(showCard);
       if (artists.length) {
         view.append(
           el('h2', { class: 'section-title', text: 'Artistes' }),
@@ -1844,7 +2277,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       }
       cards(view, 'Playlists', playlists);
       cards(view, 'Albums', albums);
-      if (artists.length + tracks.length + playlists.length + albums.length === 0) nothing();
+      cards(view, 'Podcasts', shows);
+      if (artists.length + tracks.length + playlists.length + albums.length + shows.length === 0) nothing();
     },
   };
 
@@ -1901,5 +2335,5 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     rememberContextName(state);
     for (const watcher of watchers) watcher(state);
   });
-  return { navigate, menus, back, forward, canGoBack: () => past.length > 0, canGoForward: () => ahead.length > 0 };
+  return { navigate, menus, toast, back, forward, canGoBack: () => past.length > 0, canGoForward: () => ahead.length > 0 };
 }

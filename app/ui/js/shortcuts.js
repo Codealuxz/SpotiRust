@@ -20,7 +20,7 @@ export const SHORTCUTS = [
   { id: 'volumeUp', group: 'Lecture', label: 'Monter le volume', combo: 'meta+ArrowUp', repeats: true },
   { id: 'volumeDown', group: 'Lecture', label: 'Baisser le volume', combo: 'meta+ArrowDown', repeats: true },
   { id: 'like', group: 'Lecture', label: 'Aimer ou retirer le titre en cours', combo: 'meta+l' },
-  { id: 'search', group: 'Navigation', label: 'Rechercher', combo: 'meta+k' },
+  { id: 'search', group: 'Navigation', label: 'Palette de commandes', combo: 'meta+k' },
   { id: 'searchQuick', group: 'Navigation', label: 'Rechercher, touche seule', combo: '/' },
 ];
 

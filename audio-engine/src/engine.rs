@@ -10,6 +10,8 @@ use crate::dsp::Processor;
 use crate::mac::Backend;
 use crate::params::{Params, Settings};
 use crate::transition::{Deck, Tempo, Transition};
+use crate::separator::{Control, Ports, Separator};
+use crate::turntable::{Spin, Turntable};
 #[cfg(windows)]
 use crate::win::Backend;
 use crate::{EngineError, Stats};
@@ -23,6 +25,24 @@ const METER_SILENCE: f32 = 1e-15;
 /// Silence d'entrée au-delà duquel plus aucune queue d'écho ou de réverbération n'est audible :
 /// le traitement cesse alors, jusqu'au prochain échantillon non nul.
 const IDLE_AFTER_SECONDS: f32 = 12.0;
+/// Atténuation demandée à l'app pendant la capture (−40 dB) : le partage d'écran, qui entend le son de l'app
+/// avant la coupure du tap, n'en reçoit qu'un murmure sous la version traitée.
+pub const SOURCE_GAIN: f32 = 0.01;
+/// Au-delà, le son capté n'est pas atténué : le compenser le rendrait assourdissant.
+#[cfg(target_os = "macos")]
+const SOURCE_TRIP_PEAK: f32 = 1.5;
+/// Avance que garde la file du karaoké avant de jouer : le modèle rend son travail par paquets d'une demi-seconde.
+const KARAOKE_PRIME_SECONDS: f32 = 1.0;
+const KARAOKE_PRIME_MAX_SECONDS: f32 = 4.0;
+const KARAOKE_FADE_SECONDS: f32 = 0.06;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KaraokeStatus {
+    Off,
+    Loading,
+    Ready,
+    Failed,
+}
 
 pub(crate) struct Shared {
     settings: Mutex<Settings>,
@@ -41,6 +61,14 @@ pub(crate) struct Shared {
     tempo_confidence: AtomicU32,
     tempo_tracking: AtomicBool,
     pub(crate) failure: Mutex<Option<EngineError>>,
+    source_compensation: AtomicU32,
+    source_tripped: AtomicBool,
+    spin: Mutex<Option<(Spin, f32)>>,
+    spin_requests: AtomicU64,
+    karaoke: Mutex<Option<(Ports, Arc<Control>)>>,
+    karaoke_requests: AtomicU64,
+    /// Retard réel du son séparé, en trames : ce qui a été déposé et n'est pas encore ressorti.
+    karaoke_latency: AtomicU64,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -50,6 +78,8 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct Engine {
     shared: Arc<Shared>,
+    /// Séparateur du karaoké et nombre de reconstructions de la chaîne quand il a été branché.
+    separator: Mutex<Option<(Separator, u32)>>,
     /// Chaîne de capture et de sortie du système ; l'abandonner rend à l'app son son normal.
     _backend: Backend,
 }
@@ -74,9 +104,16 @@ impl Engine {
             tempo_confidence: AtomicU32::new(0),
             tempo_tracking: AtomicBool::new(true),
             failure: Mutex::new(None),
+            source_compensation: AtomicU32::new(1.0f32.to_bits()),
+            source_tripped: AtomicBool::new(false),
+            spin: Mutex::new(None),
+            spin_requests: AtomicU64::new(0),
+            karaoke: Mutex::new(None),
+            karaoke_requests: AtomicU64::new(0),
+            karaoke_latency: AtomicU64::new(0),
         });
         let backend = Backend::start(pids, &shared)?;
-        Ok(Engine { shared, _backend: backend })
+        Ok(Engine { shared, separator: Mutex::new(None), _backend: backend })
     }
 
     /// Applique de nouveaux réglages ; le rappel audio les rejoint progressivement, sans clic.
@@ -96,6 +133,70 @@ impl Engine {
     pub fn start_transition(&self, transition: Transition) {
         *lock(&self.shared.transition) = Some(transition);
         self.shared.transition_requests.fetch_add(1, Ordering::Release);
+    }
+
+    /// L'app joue désormais à `gain` (1 = volume normal) : le moteur remonte le son capté d'autant.
+    pub fn set_source_gain(&self, gain: f32) {
+        let compensation = if gain.is_finite() && gain > 0.0 { (1.0 / gain).clamp(1.0, 1.0 / SOURCE_GAIN) } else { 1.0 };
+        self.shared.source_tripped.store(false, Ordering::Relaxed);
+        self.shared.source_compensation.store(compensation.to_bits(), Ordering::Release);
+    }
+
+    /// Fait ralentir le son jusqu'à l'arrêt, ou le fait repartir de l'arrêt, en `seconds` secondes.
+    pub fn spin(&self, spin: Spin, seconds: f32) {
+        *lock(&self.shared.spin) = Some((spin, seconds));
+        self.shared.spin_requests.fetch_add(1, Ordering::Release);
+    }
+
+    /// Branche le modèle du karaoké, ou le retire avec `None`. Sans effet tant que la sortie n'a pas démarré.
+    pub fn set_karaoke_model(&self, model: Option<&std::path::Path>) {
+        let mut slot = lock(&self.separator);
+        let rebuilds = self.shared.rebuilds.load(Ordering::Relaxed);
+        let Some(model) = model else {
+            *slot = None;
+            return;
+        };
+        // Une chaîne reconstruite (changement de sortie) a perdu ses files : il faut un séparateur neuf.
+        if slot.as_ref().is_some_and(|(separator, built)| *built == rebuilds && !separator.control.has_failed()) {
+            return;
+        }
+        let sample_rate = f32::from_bits(self.shared.sample_rate.load(Ordering::Relaxed));
+        if sample_rate <= 0.0 {
+            return;
+        }
+        *slot = None;
+        let (separator, ports) = Separator::start(model, sample_rate);
+        *lock(&self.shared.karaoke) = Some((ports, Arc::clone(&separator.control)));
+        self.shared.karaoke_requests.fetch_add(1, Ordering::Release);
+        *slot = Some((separator, rebuilds));
+    }
+
+    pub fn karaoke_status(&self) -> KaraokeStatus {
+        match lock(&self.separator).as_ref() {
+            None => KaraokeStatus::Off,
+            Some((separator, _)) if separator.control.has_failed() => KaraokeStatus::Failed,
+            Some((separator, _)) if separator.control.is_ready() => KaraokeStatus::Ready,
+            Some(_) => KaraokeStatus::Loading,
+        }
+    }
+
+    /// Retard du son pendant que le karaoké joue, en millisecondes.
+    pub fn karaoke_latency_ms(&self) -> u32 {
+        let sample_rate = f32::from_bits(self.shared.sample_rate.load(Ordering::Relaxed));
+        if sample_rate <= 0.0 {
+            return 0;
+        }
+        (self.shared.karaoke_latency.load(Ordering::Relaxed) as f32 / sample_rate * 1_000.0) as u32
+    }
+
+    /// Durée du dernier passage du modèle, en millisecondes.
+    pub fn karaoke_run_millis(&self) -> Option<f32> {
+        lock(&self.separator).as_ref().map(|(separator, _)| separator.control.run_millis())
+    }
+
+    /// Vrai une fois si la compensation a été coupée parce que le son capté n'était pas atténué.
+    pub fn take_source_trip(&self) -> bool {
+        self.shared.source_tripped.swap(false, Ordering::Relaxed)
     }
 
     /// Tempo du son capté sur les dernières secondes, s'il a une pulsation mesurable.
@@ -183,6 +284,17 @@ pub(crate) struct Chain {
     shared: Arc<Shared>,
     processor: Processor,
     deck: Deck,
+    turntable: Turntable,
+    seen_spins: u64,
+    karaoke: Option<(Ports, Arc<Control>)>,
+    seen_karaoke: u64,
+    karaoke_amount: f32,
+    karaoke_on: bool,
+    karaoke_mix: f32,
+    karaoke_primed: bool,
+    karaoke_prime: usize,
+    karaoke_pushed: u64,
+    karaoke_popped: u64,
     seen_generation: u64,
     seen_transitions: u64,
     sample_rate: f32,
@@ -198,12 +310,25 @@ impl Chain {
         // La génération est lue avant les réglages : un changement survenu entre les deux sera simplement relu.
         let seen_generation = shared.generation.load(Ordering::Acquire);
         let mut processor = Processor::new(sample_rate);
-        processor.set_settings(*lock(&shared.settings));
+        let settings = *lock(&shared.settings);
+        processor.set_settings(settings);
         shared.sample_rate.store(sample_rate.to_bits(), Ordering::Relaxed);
         Self {
             shared: Arc::clone(shared),
             processor,
             deck: Deck::new(sample_rate),
+            turntable: Turntable::new(sample_rate),
+            seen_spins: shared.spin_requests.load(Ordering::Acquire),
+            karaoke: None,
+            seen_karaoke: 0,
+            // Réglage de départ : sans lui, un karaoké demandé avant le démarrage du moteur attendrait le prochain changement.
+            karaoke_amount: settings.karaoke,
+            karaoke_on: false,
+            karaoke_mix: 0.0,
+            karaoke_primed: false,
+            karaoke_prime: (KARAOKE_PRIME_SECONDS * sample_rate) as usize,
+            karaoke_pushed: 0,
+            karaoke_popped: 0,
             seen_generation,
             seen_transitions: shared.transition_requests.load(Ordering::Acquire),
             sample_rate,
@@ -220,6 +345,8 @@ impl Chain {
         let started = Instant::now();
         self.adopt_new_settings();
         self.adopt_transition();
+        self.adopt_spin();
+        self.adopt_karaoke();
         self.deck.set_tracking(self.shared.tempo_tracking.load(Ordering::Relaxed));
         started
     }
@@ -229,6 +356,19 @@ impl Chain {
         self.deck.is_live() && self.silent_frames as f32 > IDLE_AFTER_SECONDS * self.sample_rate
     }
 
+    #[cfg(target_os = "macos")]
+    /// Gain à appliquer au son capté pour défaire l'atténuation de l'app. Un bloc trop fort pour avoir été atténué
+    /// coupe la compensation jusqu'à la prochaine demande, plutôt que de le jouer cent fois plus fort.
+    pub(crate) fn source_compensation(&self, input_peak: f32) -> f32 {
+        let compensation = f32::from_bits(self.shared.source_compensation.load(Ordering::Acquire));
+        if compensation > 1.0 && input_peak * compensation > SOURCE_TRIP_PEAK {
+            self.shared.source_compensation.store(1.0f32.to_bits(), Ordering::Release);
+            self.shared.source_tripped.store(true, Ordering::Relaxed);
+            return 1.0;
+        }
+        compensation
+    }
+
     /// Note la crête d'entrée du bloc et dit s'il faut le traiter.
     pub(crate) fn hears(&mut self, frames: usize, input_peak: f32) -> bool {
         self.silent_frames = if input_peak == 0.0 { self.silent_frames.saturating_add(frames as u64) } else { 0 };
@@ -236,7 +376,8 @@ impl Chain {
     }
 
     pub(crate) fn frame(&mut self, dry: [f32; 2]) -> [f32; 2] {
-        let [mixed_left, mixed_right] = self.deck.process(dry);
+        let dry = self.karaoke(dry);
+        let [mixed_left, mixed_right] = self.deck.process(self.turntable.process(dry));
         let (left, right) = self.processor.process(mixed_left, mixed_right);
         self.block_output_peak = self.block_output_peak.max(left.abs()).max(right.abs());
         self.meter.feed((left + right) * 0.5);
@@ -263,6 +404,7 @@ impl Chain {
             Err(TryLockError::WouldBlock) => return,
         };
         self.processor.set_settings(settings);
+        self.karaoke_amount = settings.karaoke;
         self.seen_generation = generation;
     }
 
@@ -280,6 +422,98 @@ impl Chain {
             self.deck.start(transition);
         }
         self.seen_transitions = requests;
+    }
+
+    fn adopt_karaoke(&mut self) {
+        let requests = self.shared.karaoke_requests.load(Ordering::Acquire);
+        if requests == self.seen_karaoke {
+            return;
+        }
+        let link = match self.shared.karaoke.try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if link.is_some() {
+            // L'ancien lien est rendu au fil de contrôle par le même emplacement, pour ne rien libérer ici.
+            let old = self.karaoke.take();
+            self.karaoke = link;
+            self.karaoke_on = false;
+            self.karaoke_mix = 0.0;
+            if let (Some(old), Ok(mut slot)) = (old, self.shared.karaoke.try_lock()) {
+                *slot = Some(old);
+            }
+        }
+        self.seen_karaoke = requests;
+    }
+
+    /// Remplace le son capté par sa version sans voix, rendue en retard par le modèle. Les bascules se font en fondu.
+    fn karaoke(&mut self, dry: [f32; 2]) -> [f32; 2] {
+        let Some((ports, control)) = &mut self.karaoke else { return dry };
+        let wanted = self.karaoke_amount > 0.0 && control.is_ready();
+        if wanted && !self.karaoke_on {
+            self.karaoke_on = true;
+            self.karaoke_primed = false;
+            control.request_reset();
+            while ports.separated.pop().is_ok() {}
+            self.karaoke_pushed = 0;
+            self.karaoke_popped = 0;
+            self.shared.karaoke_latency.store(0, Ordering::Relaxed);
+        }
+        if !self.karaoke_on {
+            return dry;
+        }
+        if wanted && ports.captured.push(dry).is_ok() {
+            self.karaoke_pushed += 1;
+        }
+        let fade = 1.0 / (KARAOKE_FADE_SECONDS * self.sample_rate);
+        if !self.karaoke_primed {
+            if wanted && ports.separated.slots() >= self.karaoke_prime {
+                self.karaoke_primed = true;
+            } else {
+                self.karaoke_mix = (self.karaoke_mix - fade).max(0.0);
+                if !wanted {
+                    self.karaoke_on = false;
+                }
+                return dry;
+            }
+        }
+        let target = if wanted { 1.0 } else { 0.0 };
+        self.karaoke_mix = if target > self.karaoke_mix { (self.karaoke_mix + fade).min(1.0) } else { (self.karaoke_mix - fade).max(0.0) };
+        let delayed = match ports.separated.pop() {
+            Ok([instrumental_left, instrumental_right, original_left, original_right]) => {
+                self.karaoke_popped += 1;
+                self.shared.karaoke_latency.store(self.karaoke_pushed.saturating_sub(self.karaoke_popped), Ordering::Relaxed);
+                let amount = self.karaoke_amount.clamp(0.0, 1.0);
+                [original_left + (instrumental_left - original_left) * amount, original_right + (instrumental_right - original_right) * amount]
+            }
+            Err(_) => {
+                // File vide : le modèle n'a pas suivi. On garde plus d'avance pour la suite.
+                self.karaoke_primed = false;
+                self.karaoke_prime = (self.karaoke_prime * 2).min((KARAOKE_PRIME_MAX_SECONDS * self.sample_rate) as usize);
+                return dry;
+            }
+        };
+        if !wanted && self.karaoke_mix == 0.0 {
+            self.karaoke_on = false;
+        }
+        [0, 1].map(|channel| dry[channel] + (delayed[channel] - dry[channel]) * self.karaoke_mix)
+    }
+
+    fn adopt_spin(&mut self) {
+        let requests = self.shared.spin_requests.load(Ordering::Acquire);
+        if requests == self.seen_spins {
+            return;
+        }
+        let spin = match self.shared.spin.try_lock() {
+            Ok(mut slot) => slot.take(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some((spin, seconds)) = spin {
+            self.turntable.spin(spin, seconds);
+        }
+        self.seen_spins = requests;
     }
 
     fn publish(&mut self, frames: usize, input_peak: f32, output_peak: f32, started: Instant) {

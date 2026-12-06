@@ -32,7 +32,12 @@ fn folder_size(path: &Path, depth: usize) -> u64 {
 pub fn disk_report() -> Value {
     let size = |folder: Option<std::path::PathBuf>| folder.map_or(0, |path| folder_size(&path, 0));
     // WebView2 range son cache avec ses données : les deux sont comptés ensemble.
-    json!({ "cache": 0, "web": size(crate::paths::web_data_dir()), "settings": size(crate::paths::data_dir()) })
+    let data = crate::paths::data_dir();
+    let model = crate::karaoke_model::disk_size();
+    let responses = size(data.as_ref().map(|data| data.join("api-cache")))
+        + data.as_ref().and_then(|data| std::fs::metadata(data.join("liked-index.json")).ok()).map_or(0, |meta| meta.len());
+    let settings = size(data).saturating_sub(model + responses);
+    json!({ "cache": 0, "web": size(crate::paths::web_data_dir()), "responses": responses, "model": model, "settings": settings })
 }
 
 /// Identifiants de l'app et de tous les processus qui en descendent.

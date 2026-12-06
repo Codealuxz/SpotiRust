@@ -32,6 +32,35 @@ const STEREO_SPREAD: usize = 23;
 const COMB_DAMPING: f32 = 0.25;
 const ALLPASS_FEEDBACK: f32 = 0.5;
 
+// Punch : les graves sont suivis par deux enveloppes, une vive et une lente. Leur écart marque l'attaque d'un kick,
+// remontée d'autant ; entre deux coups, le grave est légèrement tassé, comme un compresseur à attaque lente.
+const PUNCH_CROSSOVER_HZ: f32 = 140.0;
+const PUNCH_FAST_ATTACK_SECONDS: f32 = 0.001;
+const PUNCH_FAST_RELEASE_SECONDS: f32 = 0.05;
+const PUNCH_SLOW_SECONDS: f32 = 0.12;
+const PUNCH_BOOST: f32 = 2.2;
+const PUNCH_SQUEEZE: f32 = 0.3;
+const PUNCH_GAIN_SECONDS: f32 = 0.002;
+const PUNCH_FLOOR: f32 = 1e-4;
+
+// Lo-fi : à fond, 4 bits et un échantillon tenu sur 12.
+const LOFI_BITS_CLEAN: f32 = 16.0;
+const LOFI_BITS_CRUSHED: f32 = 4.0;
+const LOFI_HOLD_MAX: f32 = 12.0;
+
+
+// Vinyle : craquements, souffle et un pleurage lent, dosés ensemble par un seul réglage.
+const VINYL_CLICKS_PER_SECOND: f32 = 18.0;
+const VINYL_CLICK_SECONDS: f32 = 0.0006;
+const VINYL_CLICK_LEVEL: f32 = 0.22;
+const VINYL_POP_CHANCE: f32 = 0.08;
+const VINYL_HISS_LEVEL: f32 = 0.006;
+const VINYL_HISS_HZ: f32 = 5_500.0;
+const VINYL_WARMTH_HZ: f32 = 9_000.0;
+// Pas de craquement sur un silence : la pause doit rester muette.
+const VINYL_GATE_LEVEL: f32 = 0.004;
+const VINYL_GATE_SECONDS: f32 = 0.08;
+
 const LIMITER_LOOKAHEAD_SECONDS: f32 = 0.002;
 const LIMITER_RELEASE_SECONDS: f32 = 0.25;
 
@@ -413,6 +442,156 @@ impl Limiter {
     }
 }
 
+struct Punch {
+    low: [f32; 2],
+    low_coefficient: f32,
+    fast: f32,
+    fast_attack: f32,
+    fast_release: f32,
+    slow: f32,
+    slow_coefficient: f32,
+    gain: f32,
+    gain_coefficient: f32,
+}
+
+impl Punch {
+    fn new(sample_rate: f32) -> Self {
+        let one_pole = |seconds: f32| 1.0 - (-1.0 / (seconds * sample_rate)).exp();
+        Self {
+            low: [0.0; 2],
+            low_coefficient: 1.0 - (-std::f32::consts::TAU * PUNCH_CROSSOVER_HZ / sample_rate).exp(),
+            fast: 0.0,
+            fast_attack: one_pole(PUNCH_FAST_ATTACK_SECONDS),
+            fast_release: one_pole(PUNCH_FAST_RELEASE_SECONDS),
+            slow: 0.0,
+            slow_coefficient: one_pole(PUNCH_SLOW_SECONDS),
+            gain: 1.0,
+            gain_coefficient: one_pole(PUNCH_GAIN_SECONDS),
+        }
+    }
+
+    fn process(&mut self, input: [f32; 2], amount: f32) -> [f32; 2] {
+        for channel in 0..2 {
+            self.low[channel] += (input[channel] - self.low[channel]) * self.low_coefficient;
+        }
+        let level = (self.low[0].abs() + self.low[1].abs()) * 0.5;
+        let fast_rate = if level > self.fast { self.fast_attack } else { self.fast_release };
+        self.fast += (level - self.fast) * fast_rate;
+        self.slow += (level - self.slow) * self.slow_coefficient;
+        let attack = ((self.fast - self.slow) / (self.slow + PUNCH_FLOOR)).clamp(0.0, 1.0);
+        let wanted = 1.0 + amount * (PUNCH_BOOST * attack - PUNCH_SQUEEZE * (1.0 - attack));
+        self.gain += (wanted - self.gain) * self.gain_coefficient;
+        let extra = self.gain - 1.0;
+        [0, 1].map(|channel| input[channel] + self.low[channel] * extra)
+    }
+
+    fn clear(&mut self) {
+        self.low = [0.0; 2];
+        self.fast = 0.0;
+        self.slow = 0.0;
+        self.gain = 1.0;
+    }
+}
+
+struct Lofi {
+    held: [f32; 2],
+    phase: f32,
+}
+
+impl Lofi {
+    fn new() -> Self {
+        Self { held: [0.0; 2], phase: 0.0 }
+    }
+
+    fn process(&mut self, input: [f32; 2], amount: f32) -> [f32; 2] {
+        let hold = 1.0 + (LOFI_HOLD_MAX - 1.0) * amount;
+        self.phase += 1.0;
+        if self.phase >= hold {
+            self.phase -= hold;
+            let bits = LOFI_BITS_CLEAN + (LOFI_BITS_CRUSHED - LOFI_BITS_CLEAN) * amount;
+            let steps = 2f32.powf(bits - 1.0);
+            self.held = input.map(|sample| (sample * steps).round() / steps);
+        }
+        self.held
+    }
+
+    fn clear(&mut self) {
+        self.held = [0.0; 2];
+        self.phase = 0.0;
+    }
+}
+
+struct Vinyl {
+    seed: u32,
+    click: [f32; 2],
+    click_decay: f32,
+    click_chance: f32,
+    hiss: [f32; 2],
+    hiss_coefficient: f32,
+    warmth: [f32; 2],
+    warmth_coefficient: f32,
+    gate: f32,
+    gate_coefficient: f32,
+}
+
+impl Vinyl {
+    fn new(sample_rate: f32) -> Self {
+        let one_pole = |hz: f32| 1.0 - (-std::f32::consts::TAU * hz / sample_rate).exp();
+        Self {
+            seed: 0x9E37_79B9,
+            click: [0.0; 2],
+            click_decay: (-1.0 / (VINYL_CLICK_SECONDS * sample_rate)).exp(),
+            click_chance: VINYL_CLICKS_PER_SECOND / sample_rate,
+            hiss: [0.0; 2],
+            hiss_coefficient: one_pole(VINYL_HISS_HZ),
+            warmth: [0.0; 2],
+            warmth_coefficient: one_pole(VINYL_WARMTH_HZ),
+            gate: 0.0,
+            gate_coefficient: one_pole(1.0 / VINYL_GATE_SECONDS),
+        }
+    }
+
+    fn random(&mut self) -> f32 {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 17;
+        self.seed ^= self.seed << 5;
+        self.seed as f32 / u32::MAX as f32
+    }
+
+    fn noise(&mut self) -> f32 {
+        self.random() * 2.0 - 1.0
+    }
+
+    fn process(&mut self, input: [f32; 2], amount: f32, speed: f32, volume: f32) -> [f32; 2] {
+        let level = input[0].abs().max(input[1].abs());
+        self.gate += (((level / VINYL_GATE_LEVEL).min(1.0)) - self.gate) * self.gate_coefficient;
+        if self.random() < self.click_chance * amount * speed {
+            let pop = if self.random() < VINYL_POP_CHANCE { 2.5 } else { 1.0 };
+            let strength = VINYL_CLICK_LEVEL * pop * (0.3 + 0.7 * self.random());
+            let side = self.random();
+            self.click = [strength * (0.6 + 0.4 * side), strength * (1.0 - 0.4 * side)];
+        }
+        let mut out = [0.0; 2];
+        for channel in 0..2 {
+            let crackle = self.click[channel] * self.noise();
+            self.click[channel] *= self.click_decay;
+            let white = self.noise();
+            self.hiss[channel] += (white - self.hiss[channel]) * self.hiss_coefficient;
+            self.warmth[channel] += (input[channel] - self.warmth[channel]) * self.warmth_coefficient;
+            let toned = input[channel] + (self.warmth[channel] - input[channel]) * amount;
+            out[channel] = toned + (crackle * amount + self.hiss[channel] * VINYL_HISS_LEVEL * amount) * self.gate * volume;
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.click = [0.0; 2];
+        self.hiss = [0.0; 2];
+        self.warmth = [0.0; 2];
+        self.gate = 0.0;
+    }
+}
+
 pub struct Processor {
     sample_rate: f32,
     target: Settings,
@@ -433,6 +612,13 @@ pub struct Processor {
     echo_mix: Smoothed,
     echo_delay_frames: Smoothed,
     echo: Echo,
+    punch_amount: Smoothed,
+    punch: Punch,
+    lofi_amount: Smoothed,
+    lofi: Lofi,
+    width: Smoothed,
+    vinyl_amount: Smoothed,
+    vinyl: Vinyl,
     limiter: Limiter,
     // Un effet dosé à zéro n'est pas calculé ; ses lignes à retard sont vidées une fois en s'arrêtant.
     reverb_live: bool,
@@ -465,6 +651,13 @@ impl Processor {
             echo_mix: per_frame(0.0),
             echo_delay_frames: Smoothed::new(neutral.echo_time * sample_rate, DELAY_SMOOTHING_SECONDS, sample_rate),
             echo: Echo::new(sample_rate),
+            punch_amount: per_block(0.0),
+            punch: Punch::new(sample_rate),
+            lofi_amount: per_block(0.0),
+            lofi: Lofi::new(),
+            width: per_block(0.0),
+            vinyl_amount: per_block(0.0),
+            vinyl: Vinyl::new(sample_rate),
             limiter: Limiter::new(sample_rate),
             reverb_live: false,
             echo_live: false,
@@ -479,6 +672,10 @@ impl Processor {
         self.target = settings;
         self.bass_db.target = settings.bass_db;
         self.lowpass_amount.target = settings.lowpass;
+        self.vinyl_amount.target = settings.vinyl;
+        self.punch_amount.target = settings.punch;
+        self.lofi_amount.target = settings.lofi;
+        self.width.target = settings.width;
         self.pan_depth.target = settings.pan8d;
         self.reverb_size.target = settings.reverb_size;
         self.reverb_mix.target = settings.reverb;
@@ -499,7 +696,15 @@ impl Processor {
             frame = band.process(frame);
         }
         frame = self.lowpass.process(self.bass.process(frame));
-        let (left, right) = self.panner.process(frame[0] as f32, frame[1] as f32);
+        let mut shaped = [frame[0] as f32, frame[1] as f32];
+        if self.punch_amount.value != 0.0 {
+            shaped = self.punch.process(shaped, self.punch_amount.value);
+        }
+        if self.lofi_amount.value != 0.0 {
+            shaped = self.lofi.process(shaped, self.lofi_amount.value);
+        }
+        let [left, right] = shaped;
+        let (left, right) = self.panner.process(left, right);
 
         self.reverb_mix.advance();
         self.echo_mix.advance();
@@ -529,6 +734,14 @@ impl Processor {
             [left, right][channel] * dry_gain + reverb[channel] * self.reverb_mix.value + echo[channel] * self.echo_mix.value
         });
 
+        let mixed: [f32; 2] = if self.width.value == 0.0 {
+            mixed
+        } else {
+            let mid = (mixed[0] + mixed[1]) * 0.5;
+            let side = (mixed[0] - mixed[1]) * 0.5 * (1.0 + self.width.value);
+            [mid + side, mid - side]
+        };
+        let mixed = if self.vinyl_amount.value == 0.0 { mixed } else { self.vinyl.process(mixed, self.vinyl_amount.value, self.target.vinyl_speed, self.target.vinyl_volume) };
         let [left, right] = self.limiter.process(mixed);
         if left.is_finite() && right.is_finite() {
             (left, right)
@@ -557,6 +770,16 @@ impl Processor {
         }
         if self.reverb_size.advance() {
             self.reverb.set_decay(self.reverb_size.value);
+        }
+        if self.lofi_amount.advance() && self.lofi_amount.value == 0.0 {
+            self.lofi.clear();
+        }
+        self.width.advance();
+        if self.punch_amount.advance() && self.punch_amount.value == 0.0 {
+            self.punch.clear();
+        }
+        if self.vinyl_amount.advance() && self.vinyl_amount.value == 0.0 {
+            self.vinyl.clear();
         }
         self.pan_depth.advance();
         self.panner.retarget(self.pan_depth.value, self.target.pan8d_period, BLOCK_FRAMES as f32 / self.sample_rate);
@@ -678,6 +901,60 @@ mod tests {
     }
 
     #[test]
+    fn lofi_crushes_to_few_levels() {
+        let mut crushed = processor(&Params { lofi: 1.0, ..Params::default() });
+        let ramp = |index: usize| (index % 4_800) as f32 / 4_800.0 * 0.5;
+        let mut levels: Vec<i32> = (0..48_000).map(|index| (crushed.process(ramp(index), ramp(index)).0 * 10_000.0).round() as i32).skip(24_000).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        assert!(levels.len() < 40, "{} niveaux", levels.len());
+    }
+
+    #[test]
+    fn width_goes_from_mono_to_wide() {
+        let tone = |index: usize| 0.2 * (index as f32 * std::f32::consts::TAU * 500.0 / 48_000.0).sin();
+        let side_level = |width: f32| {
+            let mut processor = processor(&Params { width, ..Params::default() });
+            (0..48_000).map(|index| {
+                let (left, right) = processor.process(tone(index), 0.0);
+                (left - right).abs()
+            }).skip(24_000).fold(0.0, f32::max)
+        };
+        assert!(side_level(-1.0) < 1e-3);
+        assert!(side_level(1.0) > side_level(0.0) * 1.8);
+    }
+
+    #[test]
+    fn punch_lifts_the_kick_attack() {
+        // Un kick : un 55 Hz qui s'éteint vite, tous les 0,5 s.
+        let kick = |index: usize| {
+            let time = (index % 24_000) as f32 / 48_000.0;
+            0.3 * (std::f32::consts::TAU * 55.0 * time).sin() * (-time * 18.0).exp()
+        };
+        let peak_of_attacks = |processor: &mut Processor| {
+            let output: Vec<f32> = (0..96_000).map(|index| processor.process(kick(index), kick(index)).0).collect();
+            (48_000..48_000 + 2_400).map(|index| output[index].abs()).fold(0.0, f32::max)
+        };
+        let plain = peak_of_attacks(&mut processor(&Params::default()));
+        let punchy = peak_of_attacks(&mut processor(&Params { punch: 1.0, ..Params::default() }));
+        assert!(punchy > plain * 1.2, "attaque : {plain} → {punchy}");
+    }
+
+    #[test]
+    fn vinyl_stays_quiet_on_silence_and_crackles_on_music() {
+        let params = Params { vinyl: 1.0, ..Params::default() };
+        let mut silent = processor(&params);
+        let quiet = (0..48_000).map(|_| silent.process(0.0, 0.0).0.abs()).fold(0.0, f32::max);
+        assert_eq!(quiet, 0.0);
+
+        let mut playing = processor(&params);
+        let mut plain = processor(&Params::default());
+        let tone = |index: usize| 0.2 * (index as f32 * 0.05).sin();
+        let difference = (0..48_000).map(|index| (playing.process(tone(index), tone(index)).0 - plain.process(tone(index), tone(index)).0).abs()).fold(0.0, f32::max);
+        assert!(difference > 0.01, "écart maximal : {difference}");
+    }
+
+    #[test]
     fn neutral_settings_only_delay_the_signal() {
         let mut processor = processor(&Params::default());
         let latency = processor.latency_frames();
@@ -701,6 +978,13 @@ mod tests {
             pan8d: 1.0,
             pan8d_period: 3.0,
             lowpass: 0.3,
+            punch: 1.0,
+            karaoke: 1.0,
+            lofi: 1.0,
+            width: 1.0,
+            vinyl: 1.0,
+            vinyl_speed: 4.0,
+            vinyl_volume: 1.0,
             bands,
         };
         let mut processor = processor(&params);

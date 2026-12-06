@@ -13,13 +13,18 @@ const FULL_LOAD: f64 = 100.0;
 const IOREG_PATH: &str = "/usr/sbin/ioreg";
 const GPU_KEY: &str = "\"Device Utilization %\"=";
 const SYSCTL_PATH: &str = "/usr/sbin/sysctl";
-const KINDS: [&str; 5] = ["app", "web", "gpu", "network", "other"];
+const KINDS: [&str; 6] = ["app", "audio", "web", "gpu", "network", "other"];
+/// Fils du moteur audio dans le processus de l'app : le pilote, la capture, la séparation du karaoké et les fils de Core Audio.
+const AUDIO_ROW_MIN_BYTES: u64 = 5 * 1024 * 1024;
+const AUDIO_THREADS: [&str; 3] = ["audiofx", "karaoke", "com.apple.audio"];
 const MAX_DEPTH: usize = 12;
 
 unsafe extern "C" {
     // Le processus dont dépend un autre : c'est ce lien qui rattache les processus WebKit à l'app, comme dans le Moniteur d'activité.
     fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32;
     fn mach_timebase_info(info: *mut ClockRatio) -> i32;
+    static mach_task_self_: libc::mach_port_t;
+    fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
 }
 
 #[repr(C)]
@@ -48,10 +53,18 @@ pub fn disk_report() -> Value {
     let Some(library) = env::var_os("HOME").map(|home| PathBuf::from(home).join("Library")) else {
         return json!({});
     };
+    let data = library.join("Application Support").join(APP_NAME);
+    let model = crate::karaoke_model::disk_size();
+    let responses = folder_size(&data.join("api-cache"), 0) + fs::metadata(data.join("liked-index.json")).map_or(0, |meta| meta.len());
+    // Le modèle range sa version compilée dans les caches : elle est comptée avec lui, pas avec les pochettes.
+    let cache = folder_size(&library.join("Caches").join(BUNDLE_ID), 0).saturating_sub(crate::karaoke_model::compiled_size());
+    let settings = folder_size(&data, 0).saturating_sub(model.saturating_sub(crate::karaoke_model::compiled_size()) + responses);
     json!({
-        "cache": folder_size(&library.join("Caches").join(BUNDLE_ID), 0),
+        "cache": cache,
         "web": folder_size(&library.join("WebKit").join(BUNDLE_ID), 0),
-        "settings": folder_size(&library.join("Application Support").join(APP_NAME), 0),
+        "responses": responses,
+        "model": model,
+        "settings": settings,
     })
 }
 
@@ -74,6 +87,41 @@ fn kind_of(pid: i32, own: i32, name: &str) -> &'static str {
 struct CpuSample {
     at: Instant,
     spent: HashMap<i32, u64>,
+    audio: u64,
+}
+
+/// Temps processeur cumulé (nanosecondes) des fils du moteur audio, lus un par un dans l'app.
+fn audio_threads_spent() -> u64 {
+    let mut threads: libc::thread_act_array_t = ptr::null_mut();
+    let mut count: libc::mach_msg_type_number_t = 0;
+    // SAFETY: port de l'app elle-même, posé par le système au lancement et jamais modifié.
+    let task = unsafe { mach_task_self_ };
+    // SAFETY: pointeurs valides vers des variables locales ; le noyau remplit la liste et son nombre.
+    if unsafe { libc::task_threads(task, &mut threads, &mut count) } != libc::KERN_SUCCESS || threads.is_null() {
+        return 0;
+    }
+    let mut spent = 0u64;
+    for index in 0..count as usize {
+        // SAFETY: le noyau a rendu `count` fils dans la liste.
+        let thread = unsafe { *threads.add(index) };
+        // SAFETY: structure de données brutes, valide remplie de zéros.
+        let mut info: libc::thread_extended_info = unsafe { std::mem::zeroed() };
+        let mut size = libc::THREAD_EXTENDED_INFO_COUNT;
+        // SAFETY: `info` a la taille annoncée par `size` pour cette variante.
+        let status = unsafe { libc::thread_info(thread, libc::THREAD_EXTENDED_INFO as u32, (&raw mut info).cast(), &mut size) };
+        if status == libc::KERN_SUCCESS {
+            let name: Vec<u8> = info.pth_name.iter().take_while(|byte| **byte != 0).map(|byte| *byte as u8).collect();
+            let name = String::from_utf8_lossy(&name);
+            if AUDIO_THREADS.iter().any(|prefix| name.starts_with(prefix)) {
+                spent += info.pth_user_time + info.pth_system_time;
+            }
+        }
+        // SAFETY: chaque fil rendu tient un droit sur son port, à rendre.
+        unsafe { mach_port_deallocate(task, thread) };
+    }
+    // SAFETY: la liste a été allouée par le noyau dans l'espace de l'app, de cette taille.
+    unsafe { libc::vm_deallocate(task, threads as libc::vm_address_t, count as usize * size_of::<libc::thread_act_t>()) };
+    spent
 }
 
 static LAST_SAMPLE: Mutex<Option<CpuSample>> = Mutex::new(None);
@@ -121,7 +169,8 @@ fn process_usage(pid: i32) -> Option<(u64, u64)> {
     }
     let (numer, denom) = clock_ratio();
     let spent = (u128::from(info.ri_user_time + info.ri_system_time) * u128::from(numer) / u128::from(denom)) as u64;
-    Some((info.ri_resident_size, spent))
+    // L'empreinte est la mémoire que montre le Moniteur d'activité, carte graphique comprise.
+    Some((info.ri_phys_footprint, spent))
 }
 
 fn processes() -> Value {
@@ -149,7 +198,27 @@ fn processes() -> Value {
             entry.3 += 1;
         }
     }
-    *previous = Some(CpuSample { at: now, spent: spent_now });
+    // Le moteur audio vit dans le processus de l'app : sa part est retirée de celle de l'app.
+    let audio_spent = audio_threads_spent();
+    let audio_load = match (elapsed, previous.as_ref()) {
+        (Some(elapsed), Some(sample)) => audio_spent.saturating_sub(sample.audio) as f64 / elapsed * FULL_LOAD,
+        _ => 0.0,
+    };
+    let audio_memory = audiofx::karaoke_memory();
+    // Le moteur seul pèse peu : il n'a sa ligne que quand le karaoké le rend visible.
+    if audio_memory > AUDIO_ROW_MIN_BYTES
+        && let Some(app) = kinds.iter().position(|entry| entry.0 == "app")
+        && kinds[app].3 > 0
+    {
+        let audio_memory = audio_memory.min(kinds[app].1);
+        let audio_load = audio_load.min(kinds[app].2);
+        kinds[app].1 -= audio_memory;
+        kinds[app].2 -= audio_load;
+        if let Some(audio) = kinds.iter_mut().find(|entry| entry.0 == "audio") {
+            *audio = ("audio", audio_memory, audio_load, 1);
+        }
+    }
+    *previous = Some(CpuSample { at: now, spent: spent_now, audio: audio_spent });
     drop(previous);
     let list: Vec<Value> = kinds
         .iter()
