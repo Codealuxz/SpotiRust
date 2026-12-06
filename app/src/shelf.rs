@@ -172,8 +172,10 @@ pub fn set_until(key: &str, until: u64) {
 pub fn expire(touched: impl Fn(&str) -> bool) {
     let mut changed = false;
     for (key, entry) in index().entries.iter_mut() {
-        if entry.until > 0 && touched(key) {
+        // L'étiquette part aussi : Spotify répond parfois 304 sur une liste qui vient de changer, la copie périmée reviendrait.
+        if (entry.until > 0 || entry.etag.is_some()) && touched(key) {
             entry.until = 0;
+            entry.etag = None;
             changed = true;
         }
     }

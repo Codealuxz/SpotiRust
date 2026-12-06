@@ -1,11 +1,11 @@
 import { get, put } from './api.js';
-import { log, send } from './bridge.js';
-import { el, cover, fuse, pickImage, formatDuration, artistNames } from './dom.js';
+import { log, send, request } from './bridge.js';
+import { el, cover, fuse, pickImage, blurredCover, formatDuration, artistNames, artistLinks } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { onQueueChange, isLiked, showSaved, onLikedChange } from './actions.js';
 import { createLyricsPane, lyricsAvailable } from './lyrics.js';
-import { isOverlayOpen } from './menu.js';
+import { isOverlayOpen, openMenu, closeMenus, isMenuAnchoredTo, notify } from './menu.js';
 import { watchPulse } from './fx.js';
 import { readStagePrefs, textScaleOf, BACKDROP_COVER } from './stage-prefs.js';
 
@@ -24,6 +24,12 @@ const QUEUE_MIN_INTERVAL_MS = 2000;
 const QUEUE_SETTLE_MS = 600;
 const QUEUE_SLIDE_MS = 360;
 const QUEUE_SLIDE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+// Spotify ne sait ni retirer ni déplacer un titre de sa file : l'ordre voulu est rejoué comme une liste, une fois les gestes terminés.
+const QUEUE_APPLY_DELAY_MS = 900;
+const QUEUE_HOLD_AFTER_MS = 2500;
+const QUEUE_DRAG_START_PX = 6;
+const QUEUE_REMOVE_LABEL = 'Retirer de la file';
+const QUEUE_EDIT_ERROR = 'La file n’a pas pu être modifiée.';
 const DEVICES_POLL_MS = 15000;
 const REMOTE_POLL_MS = 15000;
 const LYRICS_TICK_MS = 250;
@@ -68,6 +74,18 @@ const QUEUE_EMPTY_TEXT = 'Lance un album ou une playlist : les prochains titres 
 const QUEUE_NOTHING_NEXT = 'Rien après ce titre.';
 const QUEUE_ERROR = 'File d’attente indisponible pour le moment.';
 const DEVICES_SEARCHING = 'Recherche';
+const OUTPUT_HEADING = 'Sortie audio du Mac';
+const OUTPUT_ERROR = 'Impossible de passer sur cette sortie.';
+// Une sortie dont on ne devine pas le type garde le câble : c'est le cas le plus fréquent (prise jack, USB).
+const OUTPUT_KINDS = {
+  computer: { icon: 'computer', label: 'Haut-parleurs intégrés' },
+  headphones: { icon: 'headphones', label: 'Casque' },
+  earbuds: { icon: 'earbuds', label: 'Écouteurs' },
+  speaker: { icon: 'speaker', label: 'Enceinte' },
+  display: { icon: 'tv', label: 'Écran' },
+  wired: { icon: 'cable', label: 'Sortie filaire' },
+};
+const outputKind = (kind) => OUTPUT_KINDS[kind] ?? OUTPUT_KINDS.wired;
 const DEVICES_ERROR = 'Liste des appareils indisponible pour le moment.';
 const DEVICES_EMPTY_TITLE = 'Aucun appareil';
 const DEVICES_EMPTY_TEXT = 'Ouvre Spotify sur l’appareil voulu (téléphone, enceinte, téléviseur) : il apparaîtra ici.';
@@ -152,17 +170,6 @@ function toggleButton(iconName, label, onClick) {
   }, [icon(iconName, ICON_CONTROL)]);
 }
 
-function artistLinks(artists, router) {
-  const nodes = [];
-  for (const artist of artists ?? []) {
-    if (nodes.length) nodes.push(document.createTextNode(', '));
-    const id = idFromUri(artist.uri);
-    nodes.push(id
-      ? el('button', { class: 'link', text: artist.name, on: { click: () => router.navigate({ name: 'artist', id }) } })
-      : el('span', { text: artist.name }));
-  }
-  return nodes;
-}
 
 function largeCover(images) {
   const frame = cover(images, COVER_NOW, 'cover side-now-cover');
@@ -198,7 +205,7 @@ function trackCard(track, router) {
     el('div', { class: 'side-now-head' }, [
       el('div', { class: 'side-now-text' }, [
         el('h2', { class: 'side-now-title', text: track.name }),
-        el('div', { class: 'side-now-artists' }, artistLinks(track.artists, router)),
+        el('div', { class: 'side-now-artists' }, artistLinks(track.artists, (id) => router.navigate({ name: 'artist', id }))),
         album ? el('div', { class: 'side-now-album' }, [album]) : null,
       ]),
       save,
@@ -235,10 +242,24 @@ function artistCard(artist, router) {
   ]);
 }
 
+// Page de l'app qui correspond au contexte de lecture, ou null (radio, contexte inconnu).
+function contextRoute(uri) {
+  const [scheme, kind, id] = String(uri ?? '').split(':');
+  if (scheme !== 'spotify') return null;
+  if (uri.endsWith(':collection')) return { name: 'liked' };
+  return ['playlist', 'album', 'artist', 'show'].includes(kind) && id ? { name: kind, id } : null;
+}
+
+function contextLink(name, uri, router) {
+  const route = contextRoute(uri);
+  if (!route) return el('span', { class: 'side-meta-value', text: name });
+  return el('button', { class: 'side-meta-value link', attrs: { type: 'button', title: `Ouvrir ${name}` }, text: name, on: { click: () => router.navigate(route) } });
+}
+
 function metaLine(label, value, action = null) {
   return el('div', { class: action ? 'side-meta-line is-remote' : 'side-meta-line' }, [
     el('span', { class: 'side-meta-label', text: label }),
-    el('span', { class: 'side-meta-value', text: value }),
+    typeof value === 'string' ? el('span', { class: 'side-meta-value', text: value }) : value,
     action,
   ]);
 }
@@ -291,11 +312,11 @@ function createNowPane({ router, later, onResume, peek }) {
       cardKey = nextCardKey;
       swapCard(model.track ? trackCard(model.track, router) : idleCard(), instant);
     }
-    const nextMetaKey = [model.contextName, model.deviceName, model.resumable].join('\n');
+    const nextMetaKey = [model.contextName, model.contextUri, model.deviceName, model.resumable].join('\n');
     if (nextMetaKey === metaKey) return;
     metaKey = nextMetaKey;
     meta.replaceChildren(...[
-      model.contextName ? metaLine(CONTEXT_LABEL, model.contextName) : null,
+      model.contextName ? metaLine(CONTEXT_LABEL, contextLink(model.contextName, model.contextUri, router)) : null,
       model.deviceName ? metaLine(REMOTE_LABEL, model.deviceName, resumeButton(model.resumable)) : null,
     ].filter(Boolean));
   }
@@ -303,15 +324,31 @@ function createNowPane({ router, later, onResume, peek }) {
   return { node: el('div', { class: 'side-now' }, [stage, peek, about, meta]), show };
 }
 
-function queueRow(track, index, menus, onPlay) {
-  const row = el(onPlay ? 'button' : 'div', { class: onPlay ? 'side-row' : 'side-row is-current', on: onPlay ? { click: onPlay } : {} }, [
+function queueRow(track, index, { menus, toArtist }, onPlay, onRemove) {
+  const remove = onPlay
+    ? el('button', { class: 'side-row-remove', attrs: { type: 'button', title: QUEUE_REMOVE_LABEL, 'aria-label': `${QUEUE_REMOVE_LABEL} : ${track.name}` }, on: { click: (event) => { event.stopPropagation(); onRemove(); } } }, [icon('close', 14)])
+    : null;
+  const row = el('div', { class: onPlay ? 'side-row is-queued' : 'side-row is-current', attrs: onPlay ? { role: 'button', tabindex: '0' } : {} }, [
     cover(track.album?.images, COVER_ROW),
     el('span', { class: 'side-row-text' }, [
       el('span', { class: 'side-row-name', text: track.name }),
-      el('span', { class: 'side-row-sub', text: artistNames(track.artists) }),
+      el('span', { class: 'side-row-sub' }, artistLinks(track.artists, toArtist)),
     ]),
-    onPlay ? el('span', { class: 'side-row-time', text: formatDuration(track.duration_ms) }) : bars(),
+    onPlay ? el('span', { class: 'side-row-end' }, [el('span', { class: 'side-row-time', text: formatDuration(track.duration_ms) }), remove]) : bars(),
   ]);
+  if (onPlay) {
+    row.addEventListener('click', onPlay);
+    row.addEventListener('keydown', (event) => {
+      if (event.target !== row) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        onPlay();
+      } else if (event.key === 'Backspace' || event.key === 'Delete') {
+        event.preventDefault();
+        onRemove();
+      }
+    });
+  }
   row.style.setProperty('--i', index);
   menus.track(row, track);
   return row;
@@ -333,7 +370,7 @@ async function playQueued(tracks, index) {
   }
 }
 
-function createQueuePane({ toast, later, isVisible, menus }) {
+function createQueuePane({ toast, later, isVisible, menus, toArtist }) {
   const node = el('div', { class: 'side-queue' });
   let token = 0;
   let lastCall = Number.NEGATIVE_INFINITY;
@@ -341,6 +378,10 @@ function createQueuePane({ toast, later, isVisible, menus }) {
   let signature = null;
   let upcoming = [];
   let starting = false;
+  let playing = null;
+  let held = false;
+  let applyTimer = null;
+  let dragged = false;
 
   async function start(index) {
     if (starting) return;
@@ -399,7 +440,11 @@ function createQueuePane({ toast, later, isVisible, menus }) {
         kept.set(key, known);
         return;
       }
-      const row = queueRow(next[index], settled ? fresh : index + 1, menus, () => start(keys.indexOf(key)));
+      const row = queueRow(next[index], settled ? fresh : index + 1, { menus, toArtist }, () => {
+        if (dragged) return;
+        start(keys.indexOf(key));
+      }, () => edit(upcoming.filter((_, position) => position !== keys.indexOf(key))));
+      row.addEventListener('pointerdown', (event) => grab(event, row));
       if (settled) row.classList.add('is-new');
       fresh += 1;
       kept.set(key, row);
@@ -411,6 +456,82 @@ function createQueuePane({ toast, later, isVisible, menus }) {
     if (settled) slide(before);
   }
 
+  async function apply() {
+    applyTimer = null;
+    if (!playing) {
+      held = false;
+      return;
+    }
+    const wasPaused = player.getState().paused;
+    try {
+      await player.play({ uris: [playing.uri, ...upcoming.map((track) => track.uri)], positionMs: Math.round(player.currentPosition()) });
+      if (wasPaused) await player.toggle();
+    } catch (error) {
+      log(`file d’attente : modification refusée (${statusOf(error)})`);
+      toast(QUEUE_EDIT_ERROR);
+      signature = null;
+    }
+    later(() => {
+      if (applyTimer !== null) return;
+      held = false;
+      request();
+    }, QUEUE_HOLD_AFTER_MS);
+  }
+
+  // L'ordre choisi s'affiche tout de suite ; tant qu'il n'est pas chez Spotify, sa réponse ne l'écrase pas.
+  function edit(next) {
+    held = true;
+    render({ currently_playing: playing, queue: next });
+    clearTimeout(applyTimer);
+    applyTimer = setTimeout(apply, QUEUE_APPLY_DELAY_MS);
+  }
+
+  function grab(down, row) {
+    if (down.button !== 0 || down.target.closest('.side-row-remove')) return;
+    dragged = false;
+    let active = false;
+
+    function move(event) {
+      if (event.pointerId !== down.pointerId) return;
+      if (!active) {
+        if (Math.abs(event.clientY - down.clientY) < QUEUE_DRAG_START_PX) return;
+        active = true;
+        dragged = true;
+        row.classList.add('is-dragging');
+        nextList.classList.add('is-sorting');
+      }
+      const others = [...nextList.children].filter((other) => other !== row);
+      const before = others.find((other) => {
+        const box = other.getBoundingClientRect();
+        return event.clientY < box.top + box.height / 2;
+      }) ?? null;
+      if (before === row.nextElementSibling) return;
+      const tops = new Map([...rows].map(([key, other]) => [key, other.getBoundingClientRect().top]));
+      nextList.insertBefore(row, before);
+      slide(tops);
+    }
+
+    function drop(event) {
+      if (event.pointerId !== down.pointerId) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', drop);
+      window.removeEventListener('pointercancel', drop);
+      if (!active) return;
+      row.classList.remove('is-dragging');
+      nextList.classList.remove('is-sorting');
+      const byRow = new Map([...rows].map(([key, other]) => [other, upcoming[keys.indexOf(key)]]));
+      const order = [...nextList.children].map((other) => byRow.get(other));
+      if (order.some((track, index) => track !== upcoming[index])) edit(order);
+      // Le clic qui suit le relâchement ne doit pas lancer le titre déplacé.
+      setTimeout(() => { dragged = false; }, 0);
+    }
+
+    // Écoute sur la fenêtre : replacer la ligne dans la liste lui ferait perdre la capture du pointeur.
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', drop);
+    window.addEventListener('pointercancel', drop);
+  }
+
   function render(data) {
     const current = isTrack(data?.currently_playing) ? data.currently_playing : null;
     const next = (Array.isArray(data?.queue) ? data.queue : []).filter(isTrack);
@@ -418,6 +539,7 @@ function createQueuePane({ toast, later, isVisible, menus }) {
     if (nextSignature === signature) return;
     signature = nextSignature;
     upcoming = next;
+    playing = current;
     log(`file d’attente : ${next.length} titres à suivre`);
     if (!current && next.length === 0) {
       rows = new Map();
@@ -429,7 +551,7 @@ function createQueuePane({ toast, later, isVisible, menus }) {
     if ((current?.uri ?? null) !== currentUri || !currentList.isConnected) {
       currentUri = current?.uri ?? null;
       currentList.classList.toggle('is-settled', false);
-      currentList.replaceChildren(...(current ? [queueRow(current, 0, menus, null)] : []));
+      currentList.replaceChildren(...(current ? [queueRow(current, 0, { menus, toArtist }, null)] : []));
     }
     showNext(next);
     const parts = [current && currentLabel, current && currentList, nextLabel, next.length ? nextList : nothingNext].filter(Boolean);
@@ -439,7 +561,13 @@ function createQueuePane({ toast, later, isVisible, menus }) {
   // Le lecteur vient de passer à un titre déjà listé : la file avance tout de suite, Spotify confirmera ensuite.
   function advance(uri) {
     const index = signature === null ? -1 : upcoming.findIndex((track) => track.uri === uri);
-    if (index >= 0) render({ currently_playing: upcoming[index], queue: upcoming.slice(index + 1) });
+    if (index < 0) return;
+    const pending = applyTimer !== null;
+    render({ currently_playing: upcoming[index], queue: upcoming.slice(index + 1) });
+    if (!pending) return;
+    // Le lecteur a avancé avant l'envoi : l'ordre voulu repart du nouveau titre.
+    clearTimeout(applyTimer);
+    applyTimer = setTimeout(apply, 0);
   }
 
   async function load() {
@@ -448,7 +576,7 @@ function createQueuePane({ toast, later, isVisible, menus }) {
     if (signature === null) node.replaceChildren(skeleton());
     try {
       const data = await get(PATH_QUEUE);
-      if (current === token) render(data);
+      if (current === token && !held) render(data);
     } catch (error) {
       if (current !== token) return;
       log(`file d’attente en erreur : ${statusOf(error)}`);
@@ -504,10 +632,67 @@ function countLabel(devices) {
   return `${devices.length} appareil${devices.length > 1 ? 's' : ''}`;
 }
 
+// Sortie du Mac (AirPods, casque, câble…) : le son de l'app et du moteur d'effets suit la sortie par défaut du système.
+function createOutputBlock() {
+  const button = el('button', { class: 'side-row side-device side-output', attrs: { type: 'button', 'aria-haspopup': 'menu' }, on: { click: () => togglePicker() } });
+  const node = el('div', { class: 'side-output-block' }, [el('div', { class: 'side-label', text: OUTPUT_HEADING }), button]);
+  node.hidden = true;
+  let outputs = [];
+  let signature = null;
+
+  function paint() {
+    const current = outputs.find((output) => output.current);
+    node.hidden = !current;
+    const next = JSON.stringify(outputs);
+    if (!current || next === signature) return;
+    signature = next;
+    const kind = outputKind(current.kind);
+    button.title = `${current.name} : changer de sortie`;
+    button.replaceChildren(
+      el('span', { class: 'side-device-icon' }, [icon(kind.icon, ICON_DEVICE)]),
+      el('span', { class: 'side-row-text' }, [
+        el('span', { class: 'side-row-name', text: current.name }),
+        el('span', { class: 'side-row-sub', text: kind.label }),
+      ]),
+      el('span', { class: 'side-output-chevron' }, [icon('chevron', ICON_SMALL)]),
+    );
+  }
+
+  async function refresh() {
+    const found = await request('audio_outputs');
+    outputs = Array.isArray(found) ? found.filter((output) => output?.uid && output.name) : [];
+    paint();
+  }
+
+  async function choose(output) {
+    if (output.current) return;
+    if (!(await request('audio_output_set', { uid: output.uid }))) notify(OUTPUT_ERROR);
+    await refresh();
+  }
+
+  function togglePicker() {
+    if (isMenuAnchoredTo(button)) {
+      closeMenus();
+      return;
+    }
+    button.classList.add('is-open');
+    openMenu([
+      { heading: OUTPUT_HEADING },
+      ...outputs.map((output) => ({ label: output.name, icon: outputKind(output.kind).icon, checked: output.current, onSelect: () => choose(output) })),
+    ], { label: OUTPUT_HEADING, anchor: button, below: true });
+    // Le menu se ferme sans prévenir : la flèche se replie dès qu'il n'est plus ancré au bouton.
+    const settle = () => (isMenuAnchoredTo(button) ? requestAnimationFrame(settle) : button.classList.remove('is-open'));
+    requestAnimationFrame(settle);
+  }
+
+  return { node, refresh };
+}
+
 function createDevicesPane({ getPendingId, onPick }) {
   const count = el('div', { class: 'side-label' });
   const refreshButton = el('button', { class: 'side-button side-refresh', on: { click: () => refresh() } }, [icon('refresh', ICON_SMALL), el('span', { text: REFRESH_LABEL })]);
   const content = el('div', { class: 'side-devices-content' });
+  const output = createOutputBlock();
   let devices = null;
   let failed = false;
   let token = 0;
@@ -543,6 +728,7 @@ function createDevicesPane({ getPendingId, onPick }) {
   async function refresh() {
     const current = ++token;
     refreshButton.classList.add('is-loading');
+    output.refresh();
     try {
       const data = await get(PATH_DEVICES);
       if (current !== token) return;
@@ -558,7 +744,7 @@ function createDevicesPane({ getPendingId, onPick }) {
     render();
   }
 
-  return { node: el('div', { class: 'side-devices' }, [el('div', { class: 'side-toolbar' }, [count, refreshButton]), content]), refresh, render };
+  return { node: el('div', { class: 'side-devices' }, [output.node, el('div', { class: 'side-toolbar' }, [count, refreshButton]), content]), refresh, render };
 }
 
 function parseRemote(data, localId) {
@@ -625,9 +811,8 @@ function stageInfo(track) {
 function backdropImage(images) {
   const url = pickImage(images, BACKDROP_SIZE);
   if (!url) return [];
-  const image = el('img', { attrs: { src: url, alt: '', decoding: 'async' } });
-  image.addEventListener('load', () => image.classList.add('is-loaded'), { once: true });
-  return [image];
+  const canvas = blurredCover(url, { onReady: () => canvas.classList.add('is-loaded') });
+  return [canvas];
 }
 
 // Le plein écran vit hors du panneau : il reste ouvert même si le panneau se ferme derrière lui.
@@ -831,7 +1016,7 @@ export function createSidePanel({ router, toast }) {
 
   const panes = {
     now: createNowPane({ router, later, onResume: () => transfer(player.getState().deviceId), peek }),
-    queue: createQueuePane({ toast, later, isVisible: () => isShown('queue'), menus: router.menus }),
+    queue: createQueuePane({ toast, later, isVisible: () => isShown('queue'), menus: router.menus, toArtist: (id) => router.navigate({ name: 'artist', id }) }),
     lyrics: createLyricsPane({ getScroller: () => body, isLive: () => isShown('lyrics') }),
     devices: createDevicesPane({ getPendingId: () => transferring, onPick: transfer }),
   };
@@ -863,8 +1048,8 @@ export function createSidePanel({ router, toast }) {
   }
 
   function nowModel(state) {
-    if (state.track) return { track: state.track, contextName: state.context?.name ?? null, deviceName: null, resumable: false };
-    return { track: remote?.track ?? null, contextName: null, deviceName: remote?.deviceName ?? null, resumable: Boolean(state.deviceId) };
+    if (state.track) return { track: state.track, contextName: state.context?.name ?? null, contextUri: state.context?.uri ?? null, deviceName: null, resumable: false };
+    return { track: remote?.track ?? null, contextName: null, contextUri: null, deviceName: remote?.deviceName ?? null, resumable: Boolean(state.deviceId) };
   }
 
   function setPoll(name, wanted, interval, task) {
@@ -913,10 +1098,20 @@ export function createSidePanel({ router, toast }) {
     preview.show(track, duration);
   }
 
-  function setTitle(text) {
+  function setTitle(text, parts = [text]) {
     if (title.textContent === text) return;
-    title.textContent = text;
+    title.replaceChildren(...parts);
+    title.title = text;
     if (!reducedMotion.matches) title.animate([{ opacity: 0, transform: 'translateY(4px)' }, { opacity: 1, transform: 'none' }], { duration: TITLE_SWAP_MS, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+  }
+
+  function syncTitle() {
+    const context = tab === 'now' ? player.getState().context : null;
+    if (!context?.name) {
+      setTitle(TAB_LABELS[tab]);
+      return;
+    }
+    setTitle(`${TAB_LABELS.now} dans ${context.name}`, [`${TAB_LABELS.now} dans `, contextLink(context.name, context.uri, router)]);
   }
 
   function update(next = {}) {
@@ -926,7 +1121,7 @@ export function createSidePanel({ router, toast }) {
     node.classList.toggle('is-open', open);
     node.closest('.shell')?.classList.toggle('has-side-panel', open);
     for (const name of TABS) sections[name].hidden = name !== tab;
-    setTitle(TAB_LABELS[tab]);
+    syncTitle();
     const closeLabel = tab === HOME_TAB ? CLOSE_LABEL : BACK_LABEL;
     closeButton.title = closeLabel;
     closeButton.setAttribute('aria-label', closeLabel);
@@ -1029,6 +1224,7 @@ export function createSidePanel({ router, toast }) {
 
   function onPlayerState(state) {
     if (disposed) return;
+    syncTitle();
     const hasTrack = Boolean(state.track);
     const idle = state.ready && !hasTrack;
     if (hasTrack && remote) setRemote(null);

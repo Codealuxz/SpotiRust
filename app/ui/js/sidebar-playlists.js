@@ -2,9 +2,11 @@ import { get } from './api.js';
 import { log } from './bridge.js';
 import { el, pickImage } from './dom.js';
 import { icon } from './icons.js';
-import { loadPlaylists, readSidebarPins, isSidebarPinned, readFolders, toggleFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, LIKED_ID } from './library.js';
+import { loadPlaylists, loadFollowedArtists, readSidebarPins, isSidebarPinned, setSidebarPin, readFolders, toggleFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, readRecent, markRecent, orderRecent, contextKey, LIKED_ID, EPISODES_ID } from './library.js';
+import * as player from './player.js';
+import { onBuild, buildOf } from './building.js';
 import { playlistCover } from './thumbs.js';
-import { onSidebarPinsChange, onLikedChange } from './actions.js';
+import { onSidebarPinsChange, onLikedChange, onLikedTotal } from './actions.js';
 
 const PLAYLIST_THUMB = 34;
 const LIKED_PAGE = 50;
@@ -17,6 +19,10 @@ const REORDER_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const PINNED_SUFFIX = 'épinglée';
 const LIKED_NAME = 'Titres likés';
 const LIKED_KIND = 'Playlist';
+const EPISODES_NAME = 'Vos épisodes';
+const EPISODES_KIND = 'Podcasts';
+const ARTIST_KIND = 'Artiste';
+const ARTIST_PREFIX = 'artist:';
 const ORDER_STORAGE_KEY = 'spotirust.sidebarOrder';
 const ORDER_LIMIT = 2000;
 const FOLDER_TOKEN = 'folder:';
@@ -49,13 +55,15 @@ function playlistItem(playlist, router) {
 
 // Playlist générée par Spotify, épinglée par lien ou repérée dans l'historique : vignette dessinée, remplacée par la vraie image si l'API l'accorde.
 function spotifyItem(pin, router) {
+  const label = el('span', { text: pin.name });
   const item = el('button', { class: 'nav-item has-thumb', on: { click: () => router.navigate({ name: 'playlist', id: pin.id }) } }, [
     playlistCover(pin, PLAYLIST_THUMB, 'cover nav-thumb'),
-    el('span', { text: pin.name }),
+    label,
+    pinMark(),
   ]);
   router.menus.pinned(item, pin);
   loadPinnedDetails(pin.id).then((details) => {
-    if (details?.name) item.lastChild.textContent = details.name;
+    if (details?.name) label.textContent = details.name;
     if (pickImage(details?.images, PLAYLIST_THUMB)) item.firstChild.replaceWith(playlistCover({ ...pin, images: details.images }, PLAYLIST_THUMB, 'cover nav-thumb'));
   }, (error) => log(`vignette d’épingle indisponible : ${error.status ?? error.name}`));
   return item;
@@ -93,7 +101,33 @@ function likedItem(router) {
     count(liked) {
       if (total !== null) showTotal(total + (liked ? 1 : -1));
     },
+    setTotal(value) {
+      if (Number.isFinite(value)) showTotal(value);
+    },
   };
+}
+
+function namedItem({ cover, name, kind, onClick }) {
+  return el('button', { class: 'nav-item has-thumb', on: { click: onClick } }, [
+    cover,
+    el('span', { class: 'nav-text' }, [el('div', { class: 'nav-name', text: name }), el('div', { class: 'nav-sub', text: kind })]),
+    pinMark(),
+  ]);
+}
+
+function artistItem(artist, router) {
+  const cover = playlistCover({ id: artist.id, name: artist.name, images: artist.images }, PLAYLIST_THUMB, 'cover nav-thumb is-round');
+  const node = namedItem({ cover, name: artist.name, kind: ARTIST_KIND, onClick: () => router.navigate({ name: 'artist', id: artist.id }) });
+  router.menus.artist(node, artist);
+  return node;
+}
+
+// Épisodes enregistrés : la « playlist » des podcasts, comme dans Spotify.
+function episodesItem(router) {
+  const cover = playlistCover({ id: EPISODES_ID, name: EPISODES_NAME }, PLAYLIST_THUMB, 'cover nav-thumb');
+  const node = namedItem({ cover, name: EPISODES_NAME, kind: EPISODES_KIND, onClick: () => router.navigate({ name: EPISODES_ID }) });
+  router.menus.episodes(node);
+  return node;
 }
 
 // L'en-tête d'un dossier est mis à jour sur place quand il se plie : le reconstruire lui ferait perdre le focus.
@@ -140,21 +174,38 @@ function animateChanges(nodes, previousTops) {
 export async function fillPlaylists(container, router, navItems) {
   const playlists = await loadPlaylists();
   if (!container.isConnected) return;
+  // Les artistes suivis arrivent après les playlists : la liste s'affiche sans les attendre.
+  let artists = [];
+  loadFollowedArtists().then((found) => {
+    artists = found;
+    watch(refresh);
+  }, (error) => log(`artistes suivis indisponibles : ${error.status ?? error.name}`));
   const liked = likedItem(router);
   navItems.set(LIKED_ID, liked.node);
+  const episodes = episodesItem(router);
+  navItems.set(EPISODES_ID, episodes);
   const built = new Map();
   const folderNodes = new Map();
 
   // Un élément n'est reconstruit que si son nom ou son image a changé ; il garde alors son état actif.
+  function cachedNode(key, routeKey, signature, build) {
+    const known = built.get(key);
+    if (known?.signature === signature) return known.node;
+    const node = build();
+    for (const mark of ['is-active', 'is-playing']) node.classList.toggle(mark, Boolean(known?.node.classList.contains(mark)));
+    built.set(key, { node, signature });
+    navItems.set(routeKey, node);
+    return node;
+  }
+
   function playlistNode(playlist, build = playlistItem) {
     const signature = `${build.name} ${playlist.name} ${playlist.images?.[0]?.url ?? ''} ${JSON.stringify(readThumbStyle(playlist.id))}`;
-    const known = built.get(playlist.id);
-    if (known?.signature === signature) return known.node;
-    const node = build(playlist, router);
-    for (const mark of ['is-active', 'is-playing']) node.classList.toggle(mark, Boolean(known?.node.classList.contains(mark)));
-    built.set(playlist.id, { node, signature });
-    navItems.set(`playlist:${playlist.id}`, node);
-    return node;
+    return cachedNode(playlist.id, `playlist:${playlist.id}`, signature, () => build(playlist, router));
+  }
+
+  function artistNode(artist) {
+    const key = `${ARTIST_PREFIX}${artist.id}`;
+    return cachedNode(key, key, `${artist.name} ${artist.images?.[0]?.url ?? ''}`, () => artistItem(artist, router));
   }
 
   function folderNode(folder, count) {
@@ -168,10 +219,10 @@ export async function fillPlaylists(container, router, navItems) {
   }
 
   function forgetMissing(folders, spotifyPins) {
-    const ids = new Set([...playlists, ...spotifyPins].map((playlist) => playlist.id));
-    for (const id of [...built.keys()].filter((key) => !ids.has(key))) {
-      built.delete(id);
-      navItems.delete(`playlist:${id}`);
+    const keys = new Set([...playlists, ...spotifyPins].map((playlist) => playlist.id).concat(artists.map((artist) => `${ARTIST_PREFIX}${artist.id}`)));
+    for (const key of [...built.keys()].filter((entry) => !keys.has(entry))) {
+      built.delete(key);
+      navItems.delete(key.startsWith(ARTIST_PREFIX) ? key : `playlist:${key}`);
     }
     const folderIds = new Set(folders.map((folder) => folder.id));
     for (const id of [...folderNodes.keys()].filter((key) => !folderIds.has(key))) folderNodes.delete(id);
@@ -179,6 +230,7 @@ export async function fillPlaylists(container, router, navItems) {
 
   const heads = new Map();
   const draggable = new WeakSet();
+  let topTokens = new Set();
   let suppressClick = false;
 
   function dropTarget(clientY, dragged) {
@@ -189,14 +241,40 @@ export async function fillPlaylists(container, router, navItems) {
     }) ?? null;
   }
 
+  const recentKeyOf = (key) => (key === LIKED_ID || key === EPISODES_ID || key.startsWith(ARTIST_PREFIX) ? key : `playlist:${key}`);
+
+  // Haut de la liste : épinglés et dossiers, dans l'ordre choisi. Dessous : le reste, la dernière écoute en tête, déplaçable aussi.
+  // Déposé au-dessus d'un épinglé, un élément s'épingle ; un épinglé déposé plus bas se désépingle.
+  // C'est l'élément juste au-dessus du point de dépôt qui décide : sous un épinglé (ou tout en haut), il reste ou devient épinglé ;
+  // sous un non-épinglé, il est désépinglé.
   function commitOrder(dragged, before) {
-    const tokens = [...container.children].filter((node) => heads.has(node)).map((node) => heads.get(node).token);
     const moved = heads.get(dragged).token;
-    const rest = tokens.filter((token) => token !== moved);
-    const index = before ? rest.indexOf(heads.get(before).token) : rest.length;
+    const shownNodes = [...container.children].filter((node) => heads.has(node) && node !== dragged);
+    const beforeIndex = before ? shownNodes.indexOf(before) : shownNodes.length;
+    const above = beforeIndex > 0 ? heads.get(shownNodes[beforeIndex - 1]).token : null;
+    const inTop = !above || topTokens.has(above);
+    const isFolder = moved.startsWith(FOLDER_TOKEN);
+    try {
+      if (!isFolder) setSidebarPin(moved, inTop);
+    } catch (error) {
+      router.toast?.(error.message);
+      log(`glisser : ${error.message}`);
+      refresh();
+      return;
+    }
+    const shown = [...container.children].filter((node) => heads.has(node)).map((node) => heads.get(node).token).filter((token) => token !== moved);
+    const top = shown.filter((token) => topTokens.has(token));
+    const rest = shown.filter((token) => !topTokens.has(token));
+    if (inTop || isFolder) {
+      const index = inTop ? (above ? top.indexOf(above) + 1 : 0) : top.length;
+      top.splice(index, 0, moved);
+      localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify([...top, ...readOrder().filter((token) => !top.includes(token))].slice(0, ORDER_LIMIT)));
+      refresh();
+      return;
+    }
+    const index = rest.indexOf(above) + 1;
     rest.splice(index, 0, moved);
-    localStorage.setItem(ORDER_STORAGE_KEY, JSON.stringify(rest));
-    refresh();
+    orderRecent(rest.map(recentKeyOf));
   }
 
   // Glisser une playlist ou un dossier pour le replacer ; un dossier emporte son contenu.
@@ -258,7 +336,7 @@ export async function fillPlaylists(container, router, navItems) {
     });
   }
 
-  // Ordre : Titres likés s'il est épinglé, playlists Spotify, autres épinglées, dossiers et leur contenu, puis le reste dans l'ordre de la bibliothèque.
+  // Ordre : épinglés et dossiers dans l'ordre choisi, puis le reste du plus récemment écouté (ou replacé) au plus ancien.
   function layout() {
     const pins = readSidebarPins();
     const folders = readFolders();
@@ -266,41 +344,50 @@ export async function fillPlaylists(container, router, navItems) {
     const spotifyPins = readPinned().filter((pin) => !libraryIds.has(pin.id));
     forgetMissing(folders, spotifyPins);
     liked.restyle();
-    const names = new Map([[LIKED_ID, LIKED_NAME], ...playlists.map((playlist) => [playlist.id, playlist.name])]);
-    const nodeOf = (id) => (id === LIKED_ID ? liked.node : playlistNode(playlists.find((playlist) => playlist.id === id)));
-    const rankOf = (id) => {
-      if (id === LIKED_ID) return isSidebarPinned(LIKED_ID) ? -1 : pins.length;
-      return pins.includes(id) ? pins.indexOf(id) : pins.length + 1;
+    const artistsByKey = new Map(artists.map((artist) => [`${ARTIST_PREFIX}${artist.id}`, artist]));
+    const spotifyByKey = new Map(spotifyPins.map((pin) => [pin.id, pin]));
+    const names = new Map([
+      [LIKED_ID, LIKED_NAME],
+      [EPISODES_ID, EPISODES_NAME],
+      ...spotifyPins.map((pin) => [pin.id, pin.name]),
+      ...playlists.map((playlist) => [playlist.id, playlist.name]),
+      ...artists.map((artist) => [`${ARTIST_PREFIX}${artist.id}`, artist.name]),
+    ]);
+    const nodeOf = (key) => {
+      if (key === LIKED_ID) return liked.node;
+      if (key === EPISODES_ID) return episodes;
+      if (artistsByKey.has(key)) return artistNode(artistsByKey.get(key));
+      if (spotifyByKey.has(key)) return playlistNode(spotifyByKey.get(key), spotifyItem);
+      return playlistNode(playlists.find((playlist) => playlist.id === key));
     };
-    const isPinned = (id) => rankOf(id) < pins.length;
-    const ordered = (ids) => [...ids].sort((first, second) => rankOf(first) - rankOf(second));
-    const place = (id, nested) => {
-      const node = nodeOf(id);
+    const isPinned = (key) => (key === LIKED_ID ? isSidebarPinned(LIKED_ID) : pins.includes(key));
+    const recent = readRecent();
+    const recentOf = (key) => recent[recentKeyOf(key)] ?? 0;
+    const base = [...names.keys()];
+    const byRecent = (keys) => [...keys].sort((first, second) => recentOf(second) - recentOf(first) || base.indexOf(first) - base.indexOf(second));
+    const byPin = (keys) => [...keys].sort((first, second) => (first === LIKED_ID ? -1 : pins.indexOf(first)) - (second === LIKED_ID ? -1 : pins.indexOf(second)));
+    const place = (key, nested) => {
+      const node = nodeOf(key);
       node.classList.toggle('is-nested', nested);
-      markPinned(node, names.get(id), isPinned(id));
+      markPinned(node, names.get(key), isPinned(key));
       return node;
     };
     const filed = new Set(folders.flatMap((folder) => folder.playlists));
-    const loose = ordered([...names.keys()].filter((id) => !filed.has(id)));
+    const loose = base.filter((key) => !filed.has(key));
     const block = (token, nodes) => ({ token, nodes });
-    const folderBlocks = folders.map((folder) => {
-      const content = ordered(folder.playlists.filter((id) => names.has(id)));
-      return block(`${FOLDER_TOKEN}${folder.id}`, [folderNode(folder, content.length), ...(folder.collapsed ? [] : content.map((id) => place(id, true)))]);
-    });
-    const pinned = loose.filter(isPinned);
-    const likedFirst = pinned[0] === LIKED_ID ? 1 : 0;
-    const single = (id) => block(id, [place(id, false)]);
-    const blocks = [
-      ...pinned.slice(0, likedFirst).map(single),
-      ...spotifyPins.map((pin) => block(pin.id, [playlistNode(pin, spotifyItem)])),
-      ...pinned.slice(likedFirst).map(single),
-      ...folderBlocks,
-      ...loose.filter((id) => !isPinned(id)).map(single),
+    const single = (key) => block(key, [place(key, false)]);
+    const top = [
+      ...byPin(loose.filter(isPinned)).map(single),
+      ...folders.map((folder) => {
+        const content = byRecent(folder.playlists.filter((id) => names.has(id)));
+        return block(`${FOLDER_TOKEN}${folder.id}`, [folderNode(folder, content.length), ...(folder.collapsed ? [] : content.map((id) => place(id, true)))]);
+      }),
     ];
-    // L'ordre choisi à la main passe avant l'ordre par défaut ; ce qui n'y figure pas encore reste à la suite.
     const custom = readOrder();
     const position = (token) => (custom.includes(token) ? custom.indexOf(token) : custom.length);
-    const sorted = custom.length ? blocks.map((entry, index) => ({ entry, index })).sort((first, second) => position(first.entry.token) - position(second.entry.token) || first.index - second.index).map(({ entry }) => entry) : blocks;
+    const sortedTop = top.map((entry, index) => ({ entry, index })).sort((first, second) => position(first.entry.token) - position(second.entry.token) || first.index - second.index).map(({ entry }) => entry);
+    const sorted = [...sortedTop, ...byRecent(loose.filter((key) => !isPinned(key))).map(single)];
+    topTokens = new Set(sortedTop.map((entry) => entry.token));
     heads.clear();
     for (const entry of sorted) {
       heads.set(entry.nodes[0], entry);
@@ -328,10 +415,20 @@ export async function fillPlaylists(container, router, navItems) {
     animateChanges(nodes, previousTops);
   }
 
+  // Ce qui se met à jouer remonte en tête du reste de la liste.
+  let playingKey = null;
   const subscriptions = [
+    player.subscribe((state) => {
+      const key = state.track ? contextKey(state.context?.uri) : null;
+      if (!key || key === playingKey) return;
+      playingKey = key;
+      markRecent(key);
+    }),
     onSidebarPinsChange(() => watch(refresh)),
+    onBuild((id) => watch(() => navItems.get(`playlist:${id}`)?.classList.toggle('is-building', Boolean(buildOf(id))))),
     onLibraryChange(() => watch(refresh)),
     onLikedChange(({ liked: value }) => watch(() => liked.count(value))),
+    onLikedTotal((value) => watch(() => liked.setTotal(value))),
   ];
 
   function watch(react) {

@@ -350,9 +350,28 @@ fn expire_after_write(path: &str) {
     for (key, cached) in store().entries.iter_mut() {
         if touched_key(key) {
             cached.until = 0;
+            cached.etag = None;
         }
     }
     shelf::expire(touched_key);
+}
+
+/// Périme les réponses d'une route (« /v1/me/tracks ») : le prochain appel repart chez Spotify.
+pub fn expire_path(path: &str) {
+    let touched_key = |key: &str| key.strip_prefix(API_BASE).is_some_and(|known| known.starts_with(path));
+    for (key, cached) in store().entries.iter_mut() {
+        if touched_key(key) {
+            cached.until = 0;
+            cached.etag = None;
+        }
+    }
+    shelf::expire(touched_key);
+}
+
+/// Vide les réponses gardées sans toucher au frein des requêtes : rien ne repart plus vite qu'avant.
+pub fn clear_responses() {
+    *store() = Store::default();
+    shelf::clear();
 }
 
 // Au changement de compte, rien d'une session ne doit resservir à la suivante.

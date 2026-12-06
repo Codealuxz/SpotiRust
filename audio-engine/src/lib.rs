@@ -9,17 +9,21 @@ mod engine;
 mod hal;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+pub mod outputs;
 mod params;
 #[cfg(target_os = "macos")]
 mod process;
 mod transition;
+mod turntable;
+mod separator;
 #[cfg(windows)]
 mod win;
 
 use std::error::Error;
 use std::fmt;
 
-pub use engine::{Engine, METER_BANDS};
+pub use engine::{Engine, METER_BANDS, SOURCE_GAIN};
 pub use params::{Band, MAX_BANDS, Params, Settings};
 #[cfg(target_os = "macos")]
 pub use process::{find_audio_pids, list_audio_processes};
@@ -32,6 +36,9 @@ pub fn restore_app_volume(_app_pid: i32) -> bool {
     true
 }
 pub use transition::{Tempo, Transition, TransitionKind};
+pub use turntable::Spin;
+pub use engine::KaraokeStatus;
+pub use separator::karaoke_memory;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineError {

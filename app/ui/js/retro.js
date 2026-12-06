@@ -1,11 +1,12 @@
-import { get } from './api.js';
+import { get, peek } from './api.js';
 import { log } from './bridge.js';
 import { el, cover, artistNames, formatDuration } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { localStats, importExport, readImport, forgetImport } from './history.js';
 import { createThermal } from './thermal.js';
-import { applyGenres, fetchGenres } from './genres.js';
+import { applyGenres, fetchGenres, familiesByName, STYLES } from './genres.js';
+import { chartBars, chartRadar } from './charts.js';
 
 // Deux appels par période, gardés six heures par le cache de l'API : la page ne peut pas déclencher de limitation.
 const RANGES = [
@@ -18,9 +19,18 @@ const TOP_LIMIT = 50;
 const SHOWN = 10;
 const GENRES_SHOWN = 8;
 const HERO_COVER = 320;
+const ALBUM_COVER = 160;
 const ROW_COVER = 96;
 const LOCAL_DAYS = 14;
 const LOCAL_TOP = 5;
+const STATS_DAYS = 30;
+const STATS_WEEK = 7;
+const STATS_RADAR_MAX = 8;
+const STATS_RADAR_MIN = 3;
+const SCRAMBLE_GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#%&/+';
+const SCRAMBLE_MS = 620;
+const SCRAMBLE_FRAME_MS = 45;
+const SCRAMBLE_STAGGER_MS = 90;
 const IMPORT_TOP = 10;
 const MS_PER_MINUTE = 60000;
 const MINUTES_PER_HOUR = 60;
@@ -79,6 +89,18 @@ function tile(label, value, note = null, { animate = false } = {}) {
   const figure = el('span', { class: 'retro-tile-value', text: animate ? '0' : String(value) });
   if (animate) queueMicrotask(() => countUp(figure, value));
   return el('div', { class: 'retro-tile' }, [el('span', { class: 'retro-tile-label', text: label }), figure, note ? el('span', { class: 'retro-tile-note', text: note }) : null]);
+}
+
+// Pleine largeur : un titre d'album long casserait la grille des petites tuiles.
+function albumTile(album, onClick) {
+  return el('button', { class: 'retro-tile retro-tile-album', attrs: { type: 'button' }, on: { click: onClick } }, [
+    cover(album.images, ALBUM_COVER, 'cover retro-tile-cover'),
+    el('span', { class: 'retro-tile-album-text' }, [
+      el('span', { class: 'retro-tile-label', text: 'Album le plus présent' }),
+      el('span', { class: 'retro-tile-album-name', text: album.name }),
+      el('span', { class: 'retro-tile-note', text: `${album.count} titres, ${percent(album.share)} de ton top` }),
+    ]),
+  ]);
 }
 
 function bars(items, { tall = false } = {}) {
@@ -253,9 +275,9 @@ function rankings(artists, tracks, ranges, { navigate, report }) {
     facts.meanLength !== null ? tile('Durée moyenne', formatDuration(facts.meanLength), 'par titre') : null,
     facts.explicit !== null ? tile('Titres explicites', percent(facts.explicit)) : null,
     facts.oldest !== null ? tile('Titre le plus ancien', facts.oldest) : null,
-    album && album.count > 1 ? tile('Album le plus présent', album.name, `${album.count} titres, ${percent(album.share)} de ton top`) : null,
     flavour ? tile('Popularité moyenne', Math.round(flavour.mean), `sur 100 : ${flavour.label}`, { animate: true }) : null,
   ].filter(Boolean);
+  if (album && album.count > 1) tiles.push(albumTile(album, () => navigate({ name: 'album', id: album.key })));
   if (tiles.length) nodes.push(el('div', { class: 'retro-tiles' }, tiles));
   nodes.push(el('div', { class: 'retro-columns' }, [
     expandable('Artistes', artists.map((artist, index) => {
@@ -677,6 +699,171 @@ function openStory(data) {
 }
 
 let bannerField = null;
+
+// Le texte se « décode » de gauche à droite : chaque lettre tourne sur des signes au hasard avant de se poser.
+function scramble(node, delay = 0) {
+  const final = node.textContent;
+  if (reducedMotion() || !final) return node;
+  const start = performance.now() + delay;
+  let lastDraw = 0;
+  node.textContent = '';
+  node.setAttribute('aria-label', final);
+  const step = (now) => {
+    if (!node.isConnected && now - start > SCRAMBLE_MS) return;
+    const settled = Math.floor(Math.max(0, (now - start) / SCRAMBLE_MS) * final.length);
+    if (settled >= final.length) {
+      node.textContent = final;
+      return;
+    }
+    if (now >= start && now - lastDraw >= SCRAMBLE_FRAME_MS) {
+      lastDraw = now;
+      node.textContent = final.slice(0, settled) + [...final.slice(settled, settled + 6)].map((letter) => (letter === ' ' ? ' ' : SCRAMBLE_GLYPHS[Math.floor(Math.random() * SCRAMBLE_GLYPHS.length)])).join('');
+    }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+  return node;
+}
+
+// Statistiques d'écoute : uniquement ce que l'app a compté elle-même, donc affichées sans aucun appel à Spotify.
+export function renderStats(view, { head, navigate, isStale, token, onLeave }) {
+  // Comme la rétrospective, la page prend toute la largeur : le panneau latéral est replié tant qu'on y est.
+  document.body.classList.add('is-retro');
+  onLeave(() => document.body.classList.remove('is-retro'));
+  const stats = localStats(STATS_DAYS * 2);
+  const since = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }).format(stats.since);
+  head(view, { kind: 'Profil', title: 'Statistiques d’écoute', meta: `Comptées par SpotiRust depuis le ${since}.` });
+  if (stats.ms === 0) {
+    view.append(el('p', { class: 'empty', text: 'Rien de compté pour l’instant : lance un titre, les chiffres arrivent dès les premières minutes.' }));
+    return;
+  }
+  const sum = (days) => days.reduce((total, day) => total + day.ms, 0);
+  const minutes = (ms) => `${number(ms / MS_PER_MINUTE)} min`;
+  const days = stats.days.slice(-STATS_DAYS);
+  const total = duration(stats.ms);
+  const month = sum(days);
+  const active = days.filter((day) => day.ms > 0).length;
+  const mean = month / Math.max(active, 1);
+
+  const counted = (value) => {
+    const figure = el('b', { text: '0' });
+    queueMicrotask(() => countUp(figure, value));
+    return figure;
+  };
+
+  // Chaque période est comparée à celle, de même longueur, qui la précède.
+  function period(label, length) {
+    const now = sum(stats.days.slice(-length));
+    const before = sum(stats.days.slice(-length * 2, -length));
+    const change = before > 0 ? (now - before) / before : null;
+    const trend = change === null ? null : el('span', { class: `stats-trend ${change >= 0 ? 'is-up' : 'is-down'}`, text: `${change >= 0 ? '+' : '−'}${Math.round(Math.abs(change) * 100)} %` });
+    return el('div', { class: 'stats-period' }, [
+      el('span', { class: 'stats-period-label', text: label }),
+      el('span', { class: 'stats-period-value' }, [counted(now / MS_PER_MINUTE), el('span', { text: 'min' })]),
+      trend,
+    ]);
+  }
+
+  const big = el('span', { class: 'stats-big-value', text: '0' });
+  queueMicrotask(() => countUp(big, total.value));
+  const fact = (value, label) => el('span', { class: 'stats-fact' }, [counted(value), el('span', { text: label })]);
+  const hero = el('section', { class: 'stats-hero' }, [
+    el('div', { class: 'stats-big' }, [
+      big,
+      el('span', { class: 'stats-big-unit', text: `${total.unit} d’écoute` }),
+      el('div', { class: 'stats-facts' }, [
+        fact(stats.plays, stats.plays > 1 ? 'écoutes' : 'écoute'),
+        fact(stats.distinct, stats.distinct > 1 ? 'titres différents' : 'titre'),
+        fact(stats.streak, stats.streak > 1 ? 'jours d’affilée' : 'jour d’affilée'),
+      ]),
+    ]),
+    el('div', { class: 'stats-periods' }, [period('Aujourd’hui', 1), period('7 jours', STATS_WEEK), period('30 jours', STATS_DAYS)]),
+  ]);
+
+  const dayNumber = new Intl.DateTimeFormat('fr-FR', { day: 'numeric' });
+  const dayTitle = new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+  const bars = chartBars(days.map((day, index) => ({
+    value: day.ms,
+    title: `${dayTitle.format(day.date)} · ${minutes(day.ms)}`,
+    label: index % 5 === 4 || index === 0 ? dayNumber.format(day.date) : '',
+    strong: index === days.length - 1,
+  })));
+  onLeave(bars.stop);
+  const chart = el('section', { class: 'stats-panel' }, [
+    el('div', { class: 'stats-panel-head' }, [
+      el('h2', { class: 'section-title', text: '30 derniers jours' }),
+      el('span', { class: 'stats-panel-note', text: `${minutes(mean)} par jour d’écoute` }),
+    ]),
+    bars.node,
+  ]);
+
+  // Styles écoutés : le temps passé sur chaque artiste est versé dans ses familles de styles.
+  const radar = chartRadar();
+  onLeave(radar.stop);
+  const radarNote = el('p', { class: 'stats-panel-note', text: 'Selon ton temps d’écoute' });
+  const styles = el('section', { class: 'stats-panel stats-styles' }, [
+    el('div', { class: 'stats-panel-head' }, [el('h2', { class: 'section-title', text: 'Tes styles' }), radarNote]),
+    radar.node,
+  ]);
+  const weights = new Map();
+  function showStyles(left) {
+    const kept = new Set([...weights].sort((first, second) => second[1] - first[1]).slice(0, STATS_RADAR_MAX).map(([id]) => id));
+    const axes = STYLES.filter((style) => kept.has(style.id));
+    const peak = Math.max(...axes.map((style) => weights.get(style.id)), 1);
+    radarNote.textContent = left === 0 && axes.length < STATS_RADAR_MIN ? 'Pas encore assez de styles pour tracer le radar.' : 'Selon ton temps d’écoute';
+    radar.node.hidden = axes.length < STATS_RADAR_MIN;
+    if (axes.length >= STATS_RADAR_MIN) radar.set(axes.map((style) => ({ label: style.short ?? style.label, value: weights.get(style.id) / peak })));
+  }
+  (async () => {
+    let left = stats.artists.length;
+    for (const artist of stats.artists) {
+      const found = await familiesByName(artist.name);
+      if (isStale(token)) return;
+      left -= 1;
+      for (const id of found ?? []) weights.set(id, (weights.get(id) ?? 0) + artist.ms);
+      if (found?.length || left === 0) showStyles(left);
+    }
+  })().catch((error) => log(`statistiques : styles illisibles (${error.name})`));
+
+  function ranking(title, entries, { round = false, onPlay = null } = {}) {
+    const first = Math.max(entries[0]?.ms ?? 0, 1);
+    const rows = entries.slice(0, SHOWN).map((entry, index) => {
+      const row = el(onPlay ? 'button' : 'div', { class: 'stats-row', attrs: onPlay ? { type: 'button' } : {}, on: onPlay ? { click: () => onPlay(entry) } : {} }, [
+        el('span', { class: 'stats-row-rank', text: String(index + 1) }),
+        el('span', { class: `cover stats-row-cover${round ? ' is-round' : ''}` }, entry.image ? [el('img', { attrs: { src: entry.image, alt: '', loading: 'lazy' } })] : [icon(round ? 'user' : 'disc', 18)]),
+        el('span', { class: 'stats-row-text' }, [el('span', { class: 'stats-row-name', text: entry.name }), entry.artist ? el('span', { class: 'stats-row-sub', text: entry.artist }) : null]),
+        el('span', { class: 'stats-row-value' }, [el('b', { text: minutes(entry.ms) }), el('span', { text: `${entry.n} écoute${entry.n > 1 ? 's' : ''}` })]),
+      ]);
+      row.style.setProperty('--share', (entry.ms / first).toFixed(3));
+      row.style.setProperty('--order', String(index));
+      return row;
+    });
+    return { rows, node: el('section', { class: 'stats-panel' }, [el('h2', { class: 'section-title', text: title }), el('div', { class: 'stats-rows' }, rows)]) };
+  }
+
+  // Un titre connu seulement par ListenBrainz n'a pas d'URI Spotify : il est cherché.
+  const topTracks = ranking('Titres les plus écoutés', stats.tracks, { onPlay: (track) => (track.uri ? player.play({ uris: [track.uri] }) : navigate({ name: 'search', query: `${track.artist.split(', ')[0]} ${track.name}` })) });
+  const topArtists = ranking('Artistes les plus écoutés', stats.artists, { round: true });
+  // Vraies photos d'artistes, prises dans ce que la rétrospective a déjà en mémoire : aucun appel à Spotify pour ça.
+  Promise.all(RANGES.map((range) => peek('/v1/me/top/artists', { limit: TOP_LIMIT, time_range: range.id }))).then((pages) => {
+    if (isStale(token)) return;
+    const photos = new Map(pages.flatMap((page) => page?.items ?? []).map((artist) => [artist.name?.toLowerCase(), artist.images?.at(-1)?.url]).filter(([name, url]) => name && typeof url === 'string'));
+    topArtists.rows.forEach((row, index) => {
+      const url = photos.get(stats.artists[index].name.toLowerCase());
+      if (url) row.querySelector('.stats-row-cover').replaceChildren(el('img', { attrs: { src: url, alt: '', loading: 'lazy' } }));
+    });
+  });
+
+  view.append(
+    el('div', { class: 'stats' }, [
+      hero,
+      el('div', { class: 'stats-charts' }, [chart, styles]),
+      el('div', { class: 'stats-columns' }, [topTracks.node, topArtists.node]),
+      el('button', { class: 'retro-more', attrs: { type: 'button' }, on: { click: () => navigate({ name: 'retro' }) } }, [el('span', { text: 'Voir la rétrospective (classements Spotify)' }), icon('chevron', 14)]),
+    ]),
+  );
+  view.querySelectorAll('.stats .section-title, .stats-period-label, .stats-big-unit, .stats-fact span, .stats-row-name').forEach((node, index) => scramble(node, Math.min(index, 12) * SCRAMBLE_STAGGER_MS));
+}
 
 export function renderRetro(view, { head, isStale, token, navigate, report, onLeave }) {
   const banner = el('canvas', { class: 'retro-field', attrs: { 'aria-hidden': 'true' } });

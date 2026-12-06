@@ -27,12 +27,12 @@ use objc2_foundation::{NSArray, NSNumber, NSString};
 
 use crate::EngineError;
 
-const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
+pub(crate) const SYSTEM_OBJECT: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 const TAP_NAME: &str = "SpotiRust FX";
-const AGGREGATE_UID_PREFIX: &str = "fr.codealuxz.audiofx.";
+pub(crate) const AGGREGATE_UID_PREFIX: &str = "fr.codealuxz.audiofx.";
 const TAP_STREAM_COUNT: usize = 1;
 
-type Status = i32;
+pub(crate) type Status = i32;
 type CreateProcessTap = unsafe extern "C-unwind" fn(Option<&CATapDescription>, *mut AudioObjectID) -> Status;
 type DestroyProcessTap = unsafe extern "C-unwind" fn(AudioObjectID) -> Status;
 type Callback = Box<dyn Fn() + Send + Sync>;
@@ -48,15 +48,15 @@ unsafe impl PlainData for f64 {}
 unsafe impl PlainData for usize {}
 unsafe impl PlainData for AudioStreamBasicDescription {}
 
-fn check(call: &'static str, status: Status) -> Result<(), EngineError> {
+pub(crate) fn check(call: &'static str, status: Status) -> Result<(), EngineError> {
     if status == 0 { Ok(()) } else { Err(EngineError::CoreAudio { call, status }) }
 }
 
-fn address(selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> AudioObjectPropertyAddress {
+pub(crate) fn address(selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain }
 }
 
-fn read<T: PlainData>(
+pub(crate) fn read<T: PlainData>(
     object: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
@@ -65,7 +65,7 @@ fn read<T: PlainData>(
     read_qualified::<T, u32>(object, selector, scope, None, call)
 }
 
-fn read_qualified<T: PlainData, Q: PlainData>(
+pub(crate) fn read_qualified<T: PlainData, Q: PlainData>(
     object: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
@@ -95,7 +95,7 @@ fn read_qualified<T: PlainData, Q: PlainData>(
     Ok(unsafe { value.assume_init() })
 }
 
-fn read_list<T: PlainData>(
+pub(crate) fn read_list<T: PlainData>(
     object: AudioObjectID,
     selector: AudioObjectPropertySelector,
     scope: AudioObjectPropertyScope,
@@ -121,7 +121,7 @@ fn read_list<T: PlainData>(
     Ok(items)
 }
 
-fn read_string(object: AudioObjectID, selector: AudioObjectPropertySelector, call: &'static str) -> Result<CFRetained<CFString>, EngineError> {
+pub(crate) fn read_string(object: AudioObjectID, selector: AudioObjectPropertySelector, call: &'static str) -> Result<CFRetained<CFString>, EngineError> {
     let pointer = read::<usize>(object, selector, kAudioObjectPropertyScopeGlobal, call)? as *mut CFString;
     let string = NonNull::new(pointer).ok_or_else(|| EngineError::Unsupported(format!("{call} : chaîne absente")))?;
     // SAFETY: ces propriétés renvoient une CFString dont l'appelant devient propriétaire (cf. AudioHardware.h).

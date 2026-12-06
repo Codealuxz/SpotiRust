@@ -243,11 +243,13 @@ impl RenderState {
             let read = |channel: Option<Channel>| channel.map_or(0.0, |channel| unsafe { channel.sample(frame).read() });
             input_peak = input_peak.max(read(input_left).abs()).max(read(input_right).abs());
         }
+        let compensation = self.chain.source_compensation(input_peak);
+        let input_peak = input_peak * compensation;
         // En pause, l'entrée est un silence exact : la sortie, déjà remise à zéro, part telle quelle.
         let active = self.chain.hears(frames, input_peak);
         for frame in 0..if active { frames } else { 0 } {
             // SAFETY: `frame < frames`, plus petite longueur des canaux utilisés, tous valides pendant ce rappel.
-            let read = |channel: Option<Channel>| channel.map_or(0.0, |channel| unsafe { channel.sample(frame).read() });
+            let read = |channel: Option<Channel>| channel.map_or(0.0, |channel| unsafe { channel.sample(frame).read() } * compensation);
             let [left, right] = self.chain.frame([read(input_left), read(input_right)]);
             // SAFETY: mêmes garanties que pour la lecture ; les tampons de sortie sont inscriptibles.
             unsafe {

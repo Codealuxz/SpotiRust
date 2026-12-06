@@ -1,7 +1,7 @@
 import { log } from './bridge.js';
 import { el, cover, pickImage } from './dom.js';
 import { icon } from './icons.js';
-import { readThumbStyle, knownImages, LIKED_ID } from './library.js';
+import { readThumbStyle, readThumbImage, knownImages, LIKED_ID, EPISODES_ID } from './library.js';
 import { renderThumb, meshThumb, radarThumb, hashText, MESH_PALETTES, THUMB_SOURCE_SIZE } from './thumb-fx.js';
 
 // Vignettes fabriquées pour les playlists que Spotify génère : l'API refuse leur détail, donc aussi leur image.
@@ -56,8 +56,13 @@ function likedCover(size, className) {
   return el('div', { class: `${className} is-liked` }, [icon('heartFilled', Math.round(size * LIKED_ICON_RATIO))]);
 }
 
+function episodesCover(size, className) {
+  return el('div', { class: `${className} is-episodes` }, [icon('podcast', Math.round(size * LIKED_ICON_RATIO))]);
+}
+
 function originalCover({ id, name, images }, size, className) {
   if (id === LIKED_ID) return likedCover(size, className);
+  if (id === EPISODES_ID) return episodesCover(size, className);
   const usable = pickImage(images, size) ? images : knownImages(id);
   return usable ? cover(usable, size, className) : generatedCover(id ?? '', name, className);
 }
@@ -75,7 +80,7 @@ const visibility = new IntersectionObserver((entries) => {
 function effectCover(playlist, pref, className) {
   const smooth = SMOOTH_STYLES.includes(pref.style) ? ' is-smooth' : '';
   const frame = el('div', { class: `${className} is-processed${smooth}` });
-  const source = sourceOf(playlist);
+  const source = sourceOf(playlist, pref);
   pendingEffects.set(frame, () => renderThumb(source, pref).then((address) => {
     frame.replaceChildren(el('img', { class: 'is-loaded', attrs: { src: address, alt: '' } }));
   }, (error) => log(`miniature : effet indisponible (${error.name})`)));
@@ -83,7 +88,17 @@ function effectCover(playlist, pref, className) {
   return frame;
 }
 
-const sourceOf = (playlist) => ({ url: pickImage(playlist.images, THUMB_SOURCE_SIZE) ?? pickImage(knownImages(playlist.id), THUMB_SOURCE_SIZE), id: playlist.id ?? '' });
+// `image` : l'image choisie dans le sélecteur, pas encore enregistrée ; sinon celle gardée pour la playlist.
+const customImage = (playlist, pref) => (pref?.base === 'image' ? pref.image ?? readThumbImage(playlist.id) : null);
+
+const sourceOf = (playlist, pref = null) => ({
+  url: customImage(playlist, pref) ?? pickImage(playlist.images, THUMB_SOURCE_SIZE) ?? pickImage(knownImages(playlist.id), THUMB_SOURCE_SIZE),
+  id: playlist.id ?? '',
+});
+
+function imageCover(url, className) {
+  return el('div', { class: `${className} is-processed is-smooth` }, [el('img', { class: 'is-loaded', attrs: { src: url, alt: '' } })]);
+}
 
 function loadImage(address) {
   return new Promise((resolve, reject) => {
@@ -96,7 +111,8 @@ function loadImage(address) {
 
 // La miniature telle qu'affichée, agrandie en JPEG base64 pour devenir la pochette de la playlist sur Spotify.
 export async function coverUpload(playlist, pref) {
-  const image = await loadImage(await renderThumb(sourceOf(playlist), pref));
+  const custom = pref.style === 'original' ? customImage(playlist, pref) : null;
+  const image = await loadImage(custom ?? await renderThumb(sourceOf(playlist, pref), pref));
   const canvas = document.createElement('canvas');
   canvas.width = UPLOAD_SIZE;
   canvas.height = UPLOAD_SIZE;
@@ -112,7 +128,9 @@ export async function coverUpload(playlist, pref) {
 
 // Vignette d'une playlist selon un réglage donné ({ style, size, tint }, ou null pour l'originale).
 export function styledCover(playlist, pref, size, className = 'cover') {
-  if (!pref || (pref.style === 'original' && pref.base !== 'noise')) return originalCover(playlist, size, className);
+  const custom = customImage(playlist, pref);
+  if (custom && pref.style === 'original') return imageCover(custom, className);
+  if (!pref || (pref.style === 'original' && pref.base === 'cover') || (pref.base === 'image' && !custom)) return originalCover(playlist, size, className);
   return effectCover(playlist, pref, className);
 }
 

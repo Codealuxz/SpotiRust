@@ -13,7 +13,7 @@ pub const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
 pub const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 pub const API_BASE: &str = "https://api.spotify.com";
 
-pub const SCOPES: [&str; 15] = [
+pub const SCOPES: [&str; 17] = [
     "streaming",
     "user-read-email",
     "user-read-private",
@@ -23,6 +23,9 @@ pub const SCOPES: [&str; 15] = [
     "user-read-recently-played",
     "user-top-read",
     "user-library-read",
+    // Artistes suivis (liste latérale) et position de reprise des épisodes.
+    "user-follow-read",
+    "user-read-playback-position",
     "user-library-modify",
     "playlist-read-private",
     "playlist-read-collaborative",

@@ -6,6 +6,9 @@ const BASS_DB: Range = Range::new(0.0, 15.0, 0.0);
 const MIX: Range = Range::new(0.0, 1.0, 0.0);
 const REVERB_SIZE: Range = Range::new(0.5, 6.0, 2.5);
 const ECHO_TIME: Range = Range::new(0.08, 0.8, 0.3);
+const WIDTH: Range = Range::new(-1.0, 1.0, 0.0);
+const VINYL_SPEED: Range = Range::new(0.25, 4.0, 1.0);
+const VINYL_VOLUME: Range = Range::new(0.0, 1.0, 1.0);
 const PAN8D_PERIOD: Range = Range::new(3.0, 20.0, 9.0);
 const BAND_FREQUENCY: Range = Range::new(20.0, 20_000.0, 1_000.0);
 const BAND_GAIN_DB: Range = Range::new(-12.0, 12.0, 0.0);
@@ -26,6 +29,19 @@ pub struct Params {
     pub pan8d: f32,
     pub pan8d_period: f32,
     pub lowpass: f32,
+    /// Compresseur à attaque lente : laisse passer l'impact des kicks puis tasse le reste, d'où le punch.
+    pub punch: f32,
+    /// Retire ce qui est au centre du mixage, la voix en général, en gardant les graves.
+    pub karaoke: f32,
+    /// Moins de bits et moins d'échantillons : le son granuleux d'une vieille console.
+    pub lofi: f32,
+    /// Écart entre gauche et droite : −1 ramène au mono, +1 double la largeur.
+    pub width: f32,
+    pub vinyl: f32,
+    /// Vitesse de lecture : le disque tourne plus vite, les craquements se rapprochent.
+    pub vinyl_speed: f32,
+    /// Volume choisi par l'auditeur : les craquements, ajoutés après lui, doivent le suivre.
+    pub vinyl_volume: f32,
     pub bands: Vec<Band>,
 }
 
@@ -40,6 +56,13 @@ impl Default for Params {
             pan8d: MIX.fallback,
             pan8d_period: PAN8D_PERIOD.fallback,
             lowpass: MIX.fallback,
+            punch: MIX.fallback,
+            karaoke: MIX.fallback,
+            lofi: MIX.fallback,
+            width: WIDTH.fallback,
+            vinyl: MIX.fallback,
+            vinyl_speed: VINYL_SPEED.fallback,
+            vinyl_volume: VINYL_VOLUME.fallback,
             bands: Vec::new(),
         }
     }
@@ -55,6 +78,13 @@ pub struct Settings {
     pub(crate) pan8d: f32,
     pub(crate) pan8d_period: f32,
     pub(crate) lowpass: f32,
+    pub(crate) punch: f32,
+    pub(crate) karaoke: f32,
+    pub(crate) lofi: f32,
+    pub(crate) width: f32,
+    pub(crate) vinyl: f32,
+    pub(crate) vinyl_speed: f32,
+    pub(crate) vinyl_volume: f32,
     pub(crate) bands: [Band; MAX_BANDS],
     pub(crate) band_count: usize,
 }
@@ -78,6 +108,13 @@ impl From<&Params> for Settings {
             pan8d: MIX.bound(params.pan8d),
             pan8d_period: PAN8D_PERIOD.bound(params.pan8d_period),
             lowpass: MIX.bound(params.lowpass),
+            punch: MIX.bound(params.punch),
+            karaoke: MIX.bound(params.karaoke),
+            lofi: MIX.bound(params.lofi),
+            width: WIDTH.bound(params.width),
+            vinyl: MIX.bound(params.vinyl),
+            vinyl_speed: VINYL_SPEED.bound(params.vinyl_speed),
+            vinyl_volume: VINYL_VOLUME.bound(params.vinyl_volume),
             bands,
             band_count,
         }
@@ -115,6 +152,13 @@ mod tests {
             pan8d: -3.0,
             pan8d_period: f32::NEG_INFINITY,
             lowpass: 2.0,
+            punch: 3.0,
+            karaoke: -1.0,
+            lofi: f32::INFINITY,
+            width: f32::NAN,
+            vinyl: f32::NAN,
+            vinyl_speed: 1e9,
+            vinyl_volume: -1.0,
             bands: vec![Band { frequency: f32::NAN, gain_db: 1e9 }; 500],
         };
         let settings = Settings::from(&params);
@@ -127,6 +171,11 @@ mod tests {
         assert_eq!(settings.pan8d, 0.0);
         assert_eq!(settings.pan8d_period, 9.0);
         assert_eq!(settings.lowpass, 1.0);
+        assert_eq!(settings.punch, 1.0);
+        assert_eq!([settings.karaoke, settings.lofi, settings.width], [0.0; 3]);
+        assert_eq!(settings.vinyl, 0.0);
+        assert_eq!(settings.vinyl_speed, 4.0);
+        assert_eq!(settings.vinyl_volume, 0.0);
         assert_eq!(settings.band_count, MAX_BANDS);
         assert!(settings.bands.iter().all(|band| band.frequency == 1_000.0 && band.gain_db == 12.0));
     }
@@ -136,6 +185,6 @@ mod tests {
         let settings = Settings::from(&Params::default());
 
         assert_eq!(settings.band_count, 0);
-        assert_eq!([settings.bass_db, settings.reverb, settings.echo, settings.pan8d, settings.lowpass], [0.0; 5]);
+        assert_eq!([settings.bass_db, settings.reverb, settings.echo, settings.pan8d, settings.lowpass, settings.punch, settings.vinyl], [0.0; 7]);
     }
 }

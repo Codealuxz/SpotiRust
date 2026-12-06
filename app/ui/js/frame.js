@@ -6,6 +6,8 @@
   const APP_ORIGIN = '__APP_ORIGIN__';
   const COMMAND = 'spotirust:fx';
   const STATUS = 'spotirust:fx-status';
+  const REMOTE = 'spotirust:remote';
+  const REMOTE_ACTIONS = ['play', 'pause'];
   const MEDIA_EVENTS = ['ratechange', 'loadedmetadata', 'playing'];
   const NEUTRAL_RATE = 1;
   const RATE_LIMITS = [0.5, 2];
@@ -21,7 +23,36 @@
 
   function parse(data) {
     const rate = Number.isFinite(data.rate) ? Math.min(RATE_LIMITS[1], Math.max(RATE_LIMITS[0], data.rate)) : NEUTRAL_RATE;
-    return { rate, preservePitch: data.preservePitch !== false };
+    return { rate, preservePitch: data.preservePitch !== false, remote: data.remote === true };
+  }
+
+  // Touches média, AirPods, centre de contrôle : sans relais, ils mettent le lecteur en pause directement,
+  // sans passer par l'app. Le relais leur fait suivre le même chemin que le bouton (freinage du vinyle compris).
+  const session = navigator.mediaSession;
+  const nativeSetHandler = session?.setActionHandler?.bind(session);
+  const ownHandlers = new Map();
+  let relaying = false;
+
+  function relay(remote) {
+    if (!nativeSetHandler || remote === relaying) return;
+    relaying = remote;
+    for (const action of REMOTE_ACTIONS) {
+      try {
+        nativeSetHandler(action, remote ? () => window.top.postMessage({ type: REMOTE, action }, APP_ORIGIN) : ownHandlers.get(action) ?? null);
+      } catch {
+        // Action inconnue de ce WebKit : il garde son comportement par défaut.
+      }
+    }
+  }
+
+  if (nativeSetHandler) {
+    session.setActionHandler = (action, handler) => {
+      if (REMOTE_ACTIONS.includes(action)) {
+        ownHandlers.set(action, handler);
+        if (relaying) return;
+      }
+      nativeSetHandler(action, handler);
+    };
   }
 
   function report() {
@@ -100,6 +131,7 @@
     if (window.parent === window.top && event.origin !== APP_ORIGIN) return;
     for (let index = 0; index < window.frames.length; index += 1) window.frames[index].postMessage(event.data, '*');
     settings = parse(event.data);
+    relay(settings.remote);
     for (const element of document.querySelectorAll('audio, video')) adopt(element);
     scheduleRates();
   });

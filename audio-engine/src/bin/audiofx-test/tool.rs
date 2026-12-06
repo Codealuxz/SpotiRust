@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use audiofx::{Engine, Params, find_audio_pids, list_audio_processes};
 
 const USAGE: &str = "usage : audiofx-test [--list] [--app-pid <pid> | --pid <pid>...] [--bass <dB>] [--reverb <0..1>] \
-[--echo <0..1>] [--pan8d <0..1>] [--lowpass <0..1>] [--seconds <durée>]";
+[--echo <0..1>] [--pan8d <0..1>] [--lowpass <0..1>] [--vinyl <0..1>] [--punch <0..1>] [--karaoke <0..1>] [--lofi <0..1>] [--width <-1..1>] [--seconds <durée>]";
 const DEFAULT_SECONDS: u64 = 30;
 const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 const INTERRUPT_POLL: Duration = Duration::from_millis(50);
@@ -46,6 +46,11 @@ fn parse(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
             "--echo" => options.params.echo = value.parse().map_err(|_| invalid())?,
             "--pan8d" => options.params.pan8d = value.parse().map_err(|_| invalid())?,
             "--lowpass" => options.params.lowpass = value.parse().map_err(|_| invalid())?,
+            "--karaoke" => options.params.karaoke = value.parse().map_err(|_| invalid())?,
+            "--lofi" => options.params.lofi = value.parse().map_err(|_| invalid())?,
+            "--width" => options.params.width = value.parse().map_err(|_| invalid())?,
+            "--punch" => options.params.punch = value.parse().map_err(|_| invalid())?,
+            "--vinyl" => options.params.vinyl = value.parse().map_err(|_| invalid())?,
             _ => return Err(format!("option inconnue : {flag}")),
         }
     }

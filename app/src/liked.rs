@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use oauth2::reqwest;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::api::{self, ApiRequest};
@@ -23,10 +24,44 @@ const ARTIST_ID_MAX: usize = 64;
 const INDEX_FILE: &str = "liked-index.json";
 // Le premier parcours passe après le reste de l'app : il laisse de la place dans le budget de requêtes.
 const SCAN_PAUSE: Duration = Duration::from_millis(700);
-// Listes de pays, très lourdes et jamais affichées.
-const HEAVY_FIELD: &str = "available_markets";
+// Listes de pays et liens externes, lourds et jamais lus par l'interface.
+const UNUSED_FIELDS: [&str; 4] = ["available_markets", "external_ids", "external_urls", "preview_url"];
 const TRACK_URI_PREFIX: &str = "spotify:track:";
 const STATUS_RATE_LIMITED: u16 = 429;
+
+const LIKED_PATH: &str = "/v1/me/tracks";
+
+/// Un like gardé en texte JSON : un arbre `Value` pèserait plusieurs fois plus lourd en mémoire,
+/// pour une bibliothèque qu'on ne fait que renvoyer telle quelle à l'interface.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+struct Track(Box<RawValue>);
+
+#[derive(Deserialize)]
+struct TrackKeys {
+    id: Option<String>,
+    #[serde(default)]
+    artists: Vec<ArtistKey>,
+}
+
+#[derive(Deserialize)]
+struct ArtistKey {
+    id: Option<String>,
+}
+
+impl Track {
+    fn from_value(value: &Value) -> Option<Self> {
+        serde_json::value::to_raw_value(value).ok().map(Self)
+    }
+
+    fn keys(&self) -> Option<TrackKeys> {
+        serde_json::from_str(self.0.get()).ok()
+    }
+
+    fn id(&self) -> Option<String> {
+        self.keys()?.id
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
@@ -34,15 +69,19 @@ struct Index {
     total: u64,
     /// Nombre de likes parcourus, les plus récents d'abord.
     covered: u64,
-    tracks: Vec<Value>,
+    tracks: Vec<Track>,
 }
 
 impl Index {
     fn head_matches(&self, head: &[Option<Value>]) -> bool {
-        let known = self.tracks.iter().map(|track| &track["id"]);
-        head.iter().flatten().map(|track| &track["id"]).zip(known).all(|(fresh, known)| fresh == known)
+        let known = self.tracks.iter().map(Track::id);
+        head.iter().flatten().map(|track| track["id"].as_str().map(str::to_string)).zip(known).all(|(fresh, known)| fresh == known)
             && head.iter().flatten().count() <= self.tracks.len()
     }
+}
+
+fn to_tracks<'a>(values: impl IntoIterator<Item = &'a Value>) -> Vec<Track> {
+    values.into_iter().filter_map(Track::from_value).collect()
 }
 
 static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
@@ -92,7 +131,7 @@ fn page(auth: &Auth, http: &reqwest::blocking::Client, offset: u64) -> Result<Pa
     let mut query = Map::new();
     query.insert("limit".to_string(), json!(PAGE_SIZE));
     query.insert("offset".to_string(), json!(offset));
-    let request = ApiRequest { id: 0, method: "GET".to_string(), path: "/v1/me/tracks".to_string(), query, body: None, cached_only: false };
+    let request = ApiRequest { id: 0, method: "GET".to_string(), path: LIKED_PATH.to_string(), query, body: None, cached_only: false };
     let response = api::call(auth, http, &request);
     if response.status != 200 {
         return Err(response.status);
@@ -109,9 +148,20 @@ fn page(auth: &Auth, http: &reqwest::blocking::Client, offset: u64) -> Result<Pa
                     if !track["id"].is_string() {
                         return None;
                     }
-                    let lighten = |holder: &mut Value| holder.as_object_mut().and_then(|fields| fields.remove(HEAVY_FIELD));
+                    // Gardée pour que la liste complète, servie depuis l'index, sache encore trier par date d'ajout.
+                    track["added_at"] = entry["added_at"].take();
+                    let lighten = |holder: &mut Value| {
+                        if let Some(fields) = holder.as_object_mut() {
+                            for field in UNUSED_FIELDS {
+                                fields.remove(field);
+                            }
+                        }
+                    };
                     lighten(&mut track);
                     lighten(&mut track["album"]);
+                    if let Some(artists) = track["artists"].as_array_mut() {
+                        artists.iter_mut().for_each(lighten);
+                    }
                     Some(track)
                 })
                 .collect()
@@ -123,7 +173,7 @@ fn page(auth: &Auth, http: &reqwest::blocking::Client, offset: u64) -> Result<Pa
 fn full_scan(auth: &Auth, http: &reqwest::blocking::Client, first: Page) -> Result<Index, u16> {
     let total = first.total;
     let mut covered = first.entries.len() as u64;
-    let mut tracks: Vec<Value> = first.entries.into_iter().flatten().collect();
+    let mut tracks = to_tracks(first.entries.iter().flatten());
     while covered < total.min(SCAN_MAX) {
         thread::sleep(SCAN_PAUSE);
         let next = page(auth, http, covered)?;
@@ -131,7 +181,7 @@ fn full_scan(auth: &Auth, http: &reqwest::blocking::Client, first: Page) -> Resu
             break;
         }
         covered += next.entries.len() as u64;
-        tracks.extend(next.entries.into_iter().flatten());
+        tracks.extend(to_tracks(next.entries.iter().flatten()));
     }
     println!("[likes] index construit : {covered} likes parcourus sur {total}");
     Ok(Index { total, covered, tracks })
@@ -150,7 +200,7 @@ fn refresh(auth: &Auth, http: &reqwest::blocking::Client) -> Result<(), u16> {
         }
         // Quelques likes de plus, tous sur la première page, suivis des titres déjà connus : on les ajoute en tête.
         if built && added > 0 && added <= first.entries.len() && index.head_matches(&first.entries[added..]) {
-            let fresh: Vec<Value> = first.entries[..added].iter().flatten().cloned().collect();
+            let fresh = to_tracks(first.entries[..added].iter().flatten());
             index.tracks.splice(0..0, fresh);
             index.total = first.total;
             index.covered = (index.covered + added as u64).min(first.total);
@@ -162,6 +212,33 @@ fn refresh(auth: &Auth, http: &reqwest::blocking::Client) -> Result<(), u16> {
     save(&rebuilt);
     *index() = rebuilt;
     Ok(())
+}
+
+/// Ne relit que la première page : les likes faits ailleurs (téléphone) qui manquent en tête de l'index y sont ajoutés.
+/// Un seul appel, même pour une grosse bibliothèque ; un retrait fait ailleurs attend le prochain parcours complet.
+pub fn refresh_recent(auth: &Auth, http: &reqwest::blocking::Client) -> Value {
+    api::expire_path(LIKED_PATH);
+    if index().covered == 0 {
+        return match refresh(auth, http) {
+            Ok(()) => json!({ "added": 0, "total": index().total }),
+            Err(status) => json!({ "error": format!("Erreur {status}"), "status": status }),
+        };
+    }
+    let first = match page(auth, http, 0) {
+        Ok(first) => first,
+        Err(status) => return json!({ "error": format!("Erreur {status}"), "status": status }),
+    };
+    let mut index = index();
+    let known: std::collections::HashSet<String> = index.tracks.iter().filter_map(Track::id).collect();
+    let fresh = to_tracks(first.entries.iter().flatten().filter(|track| track["id"].as_str().is_some_and(|id| !known.contains(id))));
+    let added = fresh.len();
+    if added > 0 {
+        index.tracks.splice(0..0, fresh);
+        index.covered += added as u64;
+    }
+    index.total = first.total;
+    save(&index);
+    json!({ "added": added, "total": index.total })
 }
 
 /// Un like retiré depuis l'app sort aussitôt de l'index, sans reparcourir la bibliothèque.
@@ -184,7 +261,7 @@ pub fn note_removed(request: &ApiRequest) {
     }
     let mut index = index();
     let before = index.tracks.len();
-    index.tracks.retain(|track| !track["id"].as_str().is_some_and(|id| ids.contains(&id)));
+    index.tracks.retain(|track| !track.id().is_some_and(|id| ids.contains(&id.as_str())));
     let removed = (before - index.tracks.len()) as u64;
     if removed > 0 {
         index.total = index.total.saturating_sub(removed);
@@ -193,10 +270,32 @@ pub fn note_removed(request: &ApiRequest) {
     }
 }
 
+/// Toute la bibliothèque, lue dans l'index : aucun appel à Spotify une fois l'index construit.
+pub fn all(auth: &Auth, http: &reqwest::blocking::Client) -> String {
+    if index().covered == 0 && api::blocked_seconds().is_none() {
+        if let Err(status) = refresh(auth, http) {
+            return json!({ "error": format!("Erreur {status}"), "status": status }).to_string();
+        }
+    }
+    let index = index();
+    reply_with(&index, index.tracks.iter().collect())
+}
+
+/// Réponse montée directement en texte : la bibliothèque n'est jamais redéployée en arbre `Value`.
+fn reply_with(index: &Index, tracks: Vec<&Track>) -> String {
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        tracks: Vec<&'a Track>,
+        scanned: u64,
+        total: u64,
+    }
+    serde_json::to_string(&Reply { tracks, scanned: index.covered, total: index.total }).unwrap_or_else(|_| "null".to_string())
+}
+
 /// Titres likés d'un artiste. Le tri se fait ici : la vue web ne reçoit que les titres retenus.
-pub fn by_artist(auth: &Auth, http: &reqwest::blocking::Client, artist_id: &str) -> Value {
+pub fn by_artist(auth: &Auth, http: &reqwest::blocking::Client, artist_id: &str) -> String {
     if artist_id.is_empty() || artist_id.len() > ARTIST_ID_MAX || !artist_id.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return json!({ "error": "artiste non reconnu" });
+        return json!({ "error": "artiste non reconnu" }).to_string();
     }
     // Pendant un blocage de Spotify, l'index déjà construit répond seul.
     let refreshed = if api::blocked_seconds().is_some() { Err(STATUS_RATE_LIMITED) } else { refresh(auth, http) };
@@ -204,14 +303,14 @@ pub fn by_artist(auth: &Auth, http: &reqwest::blocking::Client, artist_id: &str)
     if let Err(status) = refreshed
         && index.covered == 0
     {
-        return json!({ "error": format!("Erreur {status}"), "status": status });
+        return json!({ "error": format!("Erreur {status}"), "status": status }).to_string();
     }
-    let tracks: Vec<&Value> = index
+    let tracks: Vec<&Track> = index
         .tracks
         .iter()
-        .filter(|track| track["artists"].as_array().is_some_and(|artists| artists.iter().any(|artist| artist["id"] == artist_id)))
+        .filter(|track| track.keys().is_some_and(|keys| keys.artists.iter().any(|artist| artist.id.as_deref() == Some(artist_id))))
         .collect();
-    json!({ "tracks": tracks, "scanned": index.covered, "total": index.total })
+    reply_with(&index, tracks)
 }
 
 #[cfg(test)]
@@ -224,7 +323,7 @@ mod tests {
 
     #[test]
     fn la_tete_de_l_index_est_comparee_aux_likes_recents() {
-        let index = Index { total: 3, covered: 3, tracks: vec![track("1"), track("2"), track("3")] };
+        let index = Index { total: 3, covered: 3, tracks: to_tracks(&[track("1"), track("2"), track("3")]) };
         assert!(index.head_matches(&[Some(track("1")), None, Some(track("2"))]));
         assert!(!index.head_matches(&[Some(track("2"))]));
         assert!(!index.head_matches(&[Some(track("1")), Some(track("2")), Some(track("3")), Some(track("4"))]));

@@ -1,18 +1,21 @@
 [package]
 name = "spotirust"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 
 [dependencies]
 oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "reqwest-blocking", "native-tls"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+sha2 = "0.10"
 tao = "0.38.0"
 tiny_http = "0.12.0"
 wry = "0.58.2"
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 audiofx = { path = "../audio-engine" }
+global-hotkey = "0.11"
+tray-icon = "0.28"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = "0.22.0"
@@ -21,9 +24,11 @@ objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSColor", "NSEvent", "NSFont", "NSGraphics", "NSHapticFeedback", "NSImage", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColor"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSKeyValueCoding", "NSString", "NSValue", "NSGeometry", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDate", "NSSet", "NSData", "NSKeyValueCoding", "NSString", "NSValue", "NSGeometry", "objc2-core-foundation"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "CAAnimation", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CATextLayer", "CATransaction", "CATransform3D", "objc2-core-foundation", "objc2-core-graphics"] }
 security-framework = "3.7.0"
+block2 = "0.6.2"
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "WKWebsiteDataStore", "WKWebsiteDataRecord"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1.1.0"

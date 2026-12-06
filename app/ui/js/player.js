@@ -1,12 +1,15 @@
-import { request, log } from './bridge.js';
+import { request, log, send, on } from './bridge.js';
 import { get, put } from './api.js';
 import { recordListening } from './history.js';
-import { effectiveRate, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
+import { effectiveRate, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
 
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
 const DEVICE_NAME = 'SpotiRust';
 const INITIAL_VOLUME = 0.7;
 const VOLUME_STORAGE_KEY = 'spotirust.volume';
+const VINYL_BRAKE_SECONDS = 0.9;
+const VINYL_START_SECONDS = 0.6;
+let spinTurn = 0;
 const TICK_INTERVAL_MS = 500;
 const VOLUME_CURVE = 3;
 const REPEAT_MODES = ['off', 'context', 'track'];
@@ -16,6 +19,8 @@ const MIX_STORAGE_KEY = 'spotirust.mix';
 const MIX_ON = '1';
 const MIX_OFF = '0';
 const MIX_TICK_MS = 100;
+// Un fondu d'une seconde a besoin de pas plus fins pour rester fluide.
+const CROSSFADE_TICK_MS = 30;
 // Enchaînement façon DJ : la fin du titre est coupée, le suivant démarre après son intro,
 // et le tempo monte un peu avant la coupe puis revient à la normale après.
 const MIX_CUT_END_MS = 6000;
@@ -32,6 +37,30 @@ const MIX_GAIN_STEP = 0.004;
 const MIX_SYNC_MAX = 0.08;
 // Durée du fondu : la fin du titre sortant mise en réserve, tirée au hasard pour chaque titre.
 const MIX_RESERVE_MS = [6000, 8000, 10000];
+const MIX_FADE_KEY = 'spotirust.mix.fade';
+// Fondu enchaîné classique : rien que le volume, sur la toute fin du titre. Jamais le moteur audio, donc ni vitesse ni tonalité touchées.
+// Le Mix le remplace tant qu'il est actif.
+const CROSSFADE_KEY = 'spotirust.crossfade';
+const CROSSFADE_LENGTH_KEY = 'spotirust.crossfade.length';
+// L'ancien interrupteur « Fondu enchaîné » des réglages allumait en fait le Mix : qui l'avait activé voulait un fondu, pas le Mix.
+const CROSSFADE_MIGRATED_KEY = 'spotirust.crossfade.migrated';
+if (localStorage.getItem(CROSSFADE_MIGRATED_KEY) === null) {
+  localStorage.setItem(CROSSFADE_MIGRATED_KEY, MIX_ON);
+  if (localStorage.getItem(MIX_STORAGE_KEY) === MIX_ON) {
+    localStorage.setItem(CROSSFADE_KEY, MIX_ON);
+    localStorage.setItem(MIX_STORAGE_KEY, MIX_OFF);
+  }
+}
+export const CROSSFADE_LENGTHS = [['1', '1 s'], ['1.5', '1,5 s'], ['2', '2 s']].map(([id, label]) => ({ id, label }));
+const CROSSFADE_DEFAULT = '1.5';
+// Le volume ne descend pas à zéro : la fin reste audible, le fondu ne « mange » presque rien.
+const CROSSFADE_FLOOR = 0.15;
+const CROSSFADE_IN_MS = 500;
+const MIX_FADE_AUTO = 'auto';
+export const MIX_FADES = [
+  { id: MIX_FADE_AUTO, label: 'Auto' },
+  ...[4, 6, 8, 10, 12].map((seconds) => ({ id: String(seconds), label: `${seconds} s` })),
+];
 // Toute fin du titre sortant, sacrifiée : le lecteur change de titre pendant ce temps.
 const MIX_SEAL_MS = 800;
 const MIX_LATE_MS = 1500;
@@ -66,7 +95,6 @@ const CONTEXT_URI_PATTERN = /^spotify:(?:playlist|album|artist):[0-9A-Za-z]{22}$
 const IMAGE_URL_PATTERN = /^https:\/\/[a-z0-9.-]+\.(?:scdn\.co|spotifycdn\.com)\//;
 const CONTEXT_REFUSED = [400, 403, 404];
 const STATUS_NOT_FOUND = 404;
-const DEVICE_LOST_PATTERN = /device/i;
 const RECONNECT_TIMEOUT_MS = 8000;
 const RECONNECT_POLL_MS = 100;
 const RECONNECT_FAILED = 'Le lecteur a perdu la connexion à Spotify. Réessaie dans un instant.';
@@ -97,9 +125,16 @@ const state = {
   repeat: 'off',
   volume: readStoredVolume(),
   mix: localStorage.getItem(MIX_STORAGE_KEY) === MIX_ON,
+  crossfade: localStorage.getItem(CROSSFADE_KEY) === MIX_ON,
   error: null,
 };
 // Enchaînements du Mix : « fade » multiplie le volume réglé sans jamais y toucher, ni l'enregistrer.
+let mixFade = MIX_FADES.some((fade) => fade.id === localStorage.getItem(MIX_FADE_KEY)) ? localStorage.getItem(MIX_FADE_KEY) : MIX_FADE_AUTO;
+let crossfadeLength = CROSSFADE_LENGTHS.some((length) => length.id === localStorage.getItem(CROSSFADE_LENGTH_KEY)) ? localStorage.getItem(CROSSFADE_LENGTH_KEY) : CROSSFADE_DEFAULT;
+// « mix », « fade » (fondu classique) ou null : le Mix prend le pas sur le fondu sans toucher à son réglage.
+const transitionMode = () => (state.mix ? 'mix' : state.crossfade ? 'fade' : null);
+const crossfadeMs = () => Number(crossfadeLength) * 1000;
+const reserveFor = () => (mixFade === MIX_FADE_AUTO ? pick(MIX_RESERVE_MS, null) : Number(mixFade) * 1000);
 const mix = { timer: null, fade: 1, muted: false, sentGain: null, trackUri: null, fadeInUri: null, blockedUri: null, skipRequested: false, cutUri: null, nextUri: null, plan: null, lastKind: null, stage: null, stageUri: null, factor: 1, askedAt: 0, sealedAt: 0, aheadFrom: 0, crossAt: null, reserveMs: MIX_RESERVE_MS[1] };
 // Lecture éclair : pendant qu'elle dure, l'état affiché est gelé ; « ghostUri » écarte ensuite le titre qu'elle a laissé en pause dans le lecteur.
 const peek = { active: false, overridden: false, ghostUri: null };
@@ -195,13 +230,54 @@ function saveResume() {
 const toGain = (position) => position ** VOLUME_CURVE;
 
 // Les écarts infimes ne sont pas envoyés au lecteur, sauf aux deux bouts de la rampe, qui doivent être exacts.
+// Pendant la capture, l'app joue à −40 dB et le moteur remonte le son : le partage d'écran, qui entend l'app
+// avant la coupure du moteur, ne reçoit plus qu'une version. Baisser d'abord, compenser ensuite : jamais l'inverse.
+const SOURCE_SETTLE_MS = 300;
+const SOURCE_TRIPS_MAX = 3;
+const source = { offered: 1, gain: 1, turn: 0, trips: 0 };
+
+const sdkVolume = (gain) => {
+  setVinylVolume(gain);
+  return sdkPlayer.setVolume(gain * source.gain);
+};
+
+async function armSource() {
+  const turn = ++source.turn;
+  const target = source.trips < SOURCE_TRIPS_MAX ? source.offered : 1;
+  if (target >= 1) {
+    send('fx_source', { gain: 1 });
+    source.gain = 1;
+    if (sdkPlayer) await sdkVolume(mix.sentGain ?? toGain(state.volume)).catch((error) => log(`capture : volume refusé (${error.name})`));
+    return;
+  }
+  source.gain = target;
+  if (sdkPlayer) await sdkVolume(mix.sentGain ?? toGain(state.volume)).catch((error) => log(`capture : volume refusé (${error.name})`));
+  await sleep(SOURCE_SETTLE_MS);
+  if (turn !== source.turn) return;
+  send('fx_source', { gain: target });
+  log('capture : son de l’app atténué, le moteur compense');
+}
+
+on('fx_state', (payload) => {
+  const offered = payload?.state === 'ok' && payload.sourceGain > 0 && payload.sourceGain < 1 ? payload.sourceGain : 1;
+  if (offered === source.offered) return;
+  source.offered = offered;
+  armSource();
+});
+
+on('fx_source_trip', () => {
+  source.trips += 1;
+  log(`capture : son non atténué, compensation redemandée (${source.trips}/${SOURCE_TRIPS_MAX})`);
+  armSource();
+});
+
 function sendGain() {
   const gain = mix.muted ? 0 : toGain(state.volume) * mix.fade;
   const atEnd = mix.muted || mix.fade === 1 || mix.fade === 0;
   if (!sdkPlayer || gain === mix.sentGain) return;
   if (!atEnd && mix.sentGain !== null && Math.abs(gain - mix.sentGain) < MIX_GAIN_STEP) return;
   mix.sentGain = gain;
-  sdkPlayer.setVolume(gain).catch((error) => log(`mix : volume refusé (${error.name})`));
+  sdkVolume(gain).catch((error) => log(`mix : volume refusé (${error.name})`));
 }
 
 function setFade(value) {
@@ -217,7 +293,7 @@ const fadeCurve = (ratio) => Math.sin(Math.min(1, Math.max(0, ratio)) * (Math.PI
 // Sans état du SDK (lecture sur un autre appareil), « pending » ou l'absence de titre l'excluent aussi.
 function canFade() {
   const uri = state.track?.uri;
-  return state.mix && !state.pending && !state.paused && Boolean(uri) && uri !== mix.blockedUri && state.repeat !== 'track' && state.duration >= MIX_MIN_TRACK_MS;
+  return Boolean(transitionMode()) && !state.pending && !state.paused && Boolean(uri) && uri !== mix.blockedUri && state.repeat !== 'track' && state.duration >= MIX_MIN_TRACK_MS;
 }
 
 const ratioOf = (value) => Math.min(1, Math.max(0, value));
@@ -392,6 +468,10 @@ function mixTick() {
   }
   const uri = state.track.uri;
   const position = mediaPosition();
+  if (!state.mix) {
+    volumeCrossfade(uri, position);
+    return;
+  }
   if (nativeTick(uri, position)) return;
   const cutAt = state.duration - MIX_CUT_END_MS;
   if (position >= cutAt) {
@@ -407,6 +487,21 @@ function mixTick() {
   if (mix.fadeInUri === uri) {
     const arriving = ratioOf((position - MIX_SKIP_INTRO_MS) / MIX_IN_MS);
     setTransition(MIX_FLOOR + (1 - MIX_FLOOR) * fadeCurve(arriving), steppedRate(1 - arriving));
+    return;
+  }
+  setTransition(1, 1);
+}
+
+// Fondu classique : la fin descend, le début du titre suivant remonte vite, chaque titre va à son terme.
+function volumeCrossfade(uri, position) {
+  const length = crossfadeMs();
+  const leaving = ratioOf((position - (state.duration - length)) / length);
+  if (leaving > 0) {
+    setTransition(1 - (1 - CROSSFADE_FLOOR) * fadeCurve(leaving), 1);
+    return;
+  }
+  if (mix.fadeInUri === uri) {
+    setTransition(CROSSFADE_FLOOR + (1 - CROSSFADE_FLOOR) * fadeCurve(ratioOf(position / CROSSFADE_IN_MS)), 1);
     return;
   }
   setTransition(1, 1);
@@ -432,7 +527,7 @@ function cancelFade() {
 function followTrackChange() {
   const uri = state.track?.uri ?? null;
   if (uri === mix.trackUri) return;
-  const natural = state.mix && !mix.skipRequested;
+  const natural = Boolean(transitionMode()) && !mix.skipRequested;
   if (natural && (mix.stage === STAGE_SEALED || mix.stage === STAGE_AHEAD)) {
     mix.plan ??= planTransition(mix.trackUri);
     mix.plan.holdMs = mix.reserveMs;
@@ -447,12 +542,12 @@ function followTrackChange() {
       setTransitionRate(1);
     }
     mix.fadeInUri = natural && mix.fade < 1 ? uri : null;
-    if (mix.fadeInUri && state.position < MIX_SKIP_INTRO_MS) {
+    if (state.mix && mix.fadeInUri && state.position < MIX_SKIP_INTRO_MS) {
       sdkPlayer?.seek(MIX_SKIP_INTRO_MS).catch((error) => log(`mix : saut de l'intro refusé (${error.name})`));
     }
   }
   mix.trackUri = uri;
-  mix.reserveMs = pick(MIX_RESERVE_MS, null);
+  mix.reserveMs = reserveFor();
   mix.blockedUri = null;
   mix.cutUri = null;
   mix.skipRequested = false;
@@ -463,31 +558,64 @@ onTempo(recordTempo);
 
 // Le mix ne se calcule que pendant la lecture : en pause, un dernier passage rend le son direct puis la minuterie s'arrête.
 function syncMixTimer() {
-  const wanted = state.mix && Boolean(state.track) && !state.paused;
+  const wanted = Boolean(transitionMode()) && Boolean(state.track) && !state.paused;
+  const tickMs = state.mix ? MIX_TICK_MS : CROSSFADE_TICK_MS;
+  if (wanted && mix.timer !== null && mix.tickMs !== tickMs) {
+    clearInterval(mix.timer);
+    mix.timer = null;
+  }
   if (wanted === (mix.timer !== null)) return;
   if (wanted) {
-    mix.timer = setInterval(mixTick, MIX_TICK_MS);
+    mix.tickMs = tickMs;
+    mix.timer = setInterval(mixTick, tickMs);
     return;
   }
   clearInterval(mix.timer);
   mix.timer = null;
-  if (state.mix) mixTick();
+  if (transitionMode()) mixTick();
 }
 
 function watchMix() {
   syncMixTimer();
   setMixEngine(state.mix);
-  if (!state.mix) {
+  if (!transitionMode()) {
     endStage();
     setTransition(1, 1);
   }
 }
 
+export const getMixFade = () => mixFade;
+
+export function setMixFade(id) {
+  if (!MIX_FADES.some((fade) => fade.id === id)) return;
+  mixFade = id;
+  localStorage.setItem(MIX_FADE_KEY, id);
+  if (!mix.stage) mix.reserveMs = reserveFor();
+}
+
 export function setMix(enabled) {
   state.mix = Boolean(enabled);
   localStorage.setItem(MIX_STORAGE_KEY, state.mix ? MIX_ON : MIX_OFF);
+  if (!mix.stage) mix.reserveMs = reserveFor();
   watchMix();
   notify();
+}
+
+export function setCrossfade(enabled) {
+  state.crossfade = Boolean(enabled);
+  localStorage.setItem(CROSSFADE_KEY, state.crossfade ? MIX_ON : MIX_OFF);
+  if (!mix.stage) mix.reserveMs = reserveFor();
+  watchMix();
+  notify();
+}
+
+export const getCrossfadeLength = () => crossfadeLength;
+
+export function setCrossfadeLength(id) {
+  if (!CROSSFADE_LENGTHS.some((length) => length.id === id)) return;
+  crossfadeLength = id;
+  localStorage.setItem(CROSSFADE_LENGTH_KEY, id);
+  if (!mix.stage) mix.reserveMs = reserveFor();
 }
 
 function notify() {
@@ -612,7 +740,7 @@ function createPlayer() {
   sdkPlayer = new window.Spotify.Player({
     name: DEVICE_NAME,
     getOAuthToken: provideToken,
-    volume: toGain(state.volume),
+    volume: toGain(state.volume) * source.gain,
     enableMediaSession: true,
   });
   for (const name of ERROR_EVENTS) {
@@ -703,7 +831,8 @@ function requireDevice() {
   return state.deviceId;
 }
 
-const isDeviceLost = (error) => error?.status === STATUS_NOT_FOUND && DEVICE_LOST_PATTERN.test(error.message ?? '');
+// Spotify oublie l'appareil sans toujours le dire : « Device not found », mais aussi un « Not found. » tout court.
+const isDeviceLost = (error) => error?.status === STATUS_NOT_FOUND;
 
 // Après une veille ou une longue pause, Spotify oublie l'appareil : on reconnecte le lecteur et on attend son nouvel identifiant.
 let reconnecting = null;
@@ -736,8 +865,16 @@ async function withDevice(run) {
 
 const sendPlay = (body) => withDevice((device) => put('/v1/me/player/play', { query: { device_id: device }, body }));
 
+const playRequests = new Set();
+// Prévenu à chaque lecture demandée par l'interface : la liste latérale y repère d'où elle part.
+export function onPlayRequest(listener) {
+  playRequests.add(listener);
+  return () => playRequests.delete(listener);
+}
+
 export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null } = {}) {
   activateIfNeeded();
+  for (const listener of playRequests) listener(contextUri);
   mix.skipRequested = true;
   // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
   peek.overridden = peek.active;
@@ -748,7 +885,15 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
   if (offsetUri) body.offset = { uri: offsetUri };
   else if (offsetIndex !== null) body.offset = { position: offsetIndex };
   if (positionMs !== null) body.position_ms = positionMs;
-  await sendPlay(body);
+  try {
+    await sendPlay(body);
+  } catch (error) {
+    log(`lecture refusée : ${error.status ?? error.name} ${error.message ?? ''}`.trim());
+    // Le lecteur reconnecté refuse encore ce titre dans sa playlist (titre retiré, contexte illisible) : il est lu seul.
+    if (error.status !== STATUS_NOT_FOUND || !contextUri || !offsetUri) throw error;
+    playedUris = cleanUris([offsetUri]);
+    await sendPlay({ uris: [offsetUri], ...(positionMs !== null ? { position_ms: positionMs } : {}) });
+  }
 }
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -870,7 +1015,7 @@ async function rampExcerpt(target, milliseconds) {
     const progress = Math.min(1, (performance.now() - started) / milliseconds);
     excerpts.level = from + (target - from) * progress;
     mix.sentGain = toGain(state.volume) * excerpts.level;
-    await sdkPlayer.setVolume(mix.sentGain);
+    await sdkVolume(mix.sentGain);
     if (progress >= 1) return;
     await sleep(EXCERPT_FADE_STEP_MS);
   }
@@ -1077,6 +1222,28 @@ async function skipPending(skip) {
   if (!state.pending) await skip();
 }
 
+// Comme une platine : à la pause le disque freine avant de s'arrêter, à la reprise il repart de l'arrêt.
+async function spinThenToggle(pausing) {
+  const turn = ++spinTurn;
+  if (!pausing) {
+    spinVinyl(true, VINYL_START_SECONDS);
+    await sdkPlayer.resume();
+    return;
+  }
+  await spinVinyl(false, VINYL_BRAKE_SECONDS);
+  // Relancé pendant le freinage : on ne coupe plus.
+  if (turn !== spinTurn) return;
+  await sdkPlayer.pause();
+}
+
+// Lecture ou pause venues du système (touches média, AirPods) et relayées par le cadre du lecteur.
+window.addEventListener('message', (event) => {
+  const action = event.data?.type === 'spotirust:remote' ? event.data.action : null;
+  if (action !== 'play' && action !== 'pause') return;
+  if ((action === 'pause') === state.paused) return;
+  toggle().catch((error) => log(`commande système refusée (${error.name})`));
+});
+
 export async function toggle() {
   // Lecture demandée pendant le préchauffage : il se termine sans remettre en pause.
   if (warm.active) {
@@ -1098,7 +1265,37 @@ export async function toggle() {
     state.paused = !state.paused;
     notify();
   }
+  if (lastSdk && vinylSpins()) {
+    await spinThenToggle(state.paused);
+    return;
+  }
   await sdkPlayer.togglePlay();
+}
+
+// Le karaoké change le retard du son : la lecture s'arrête le temps du changement, puis repart de ce qui a été entendu.
+// `change` rend le temps à rejouer, en millisecondes, que le changement a fait sauter.
+export async function holdPlayback(change) {
+  const playing = sdkPlayer && lastSdk && !state.paused && !peek.active && !warm.active && !state.pending;
+  if (!playing) {
+    await change(null);
+    return;
+  }
+  if (mix.stage) cancelFade();
+  state.position = mediaPosition();
+  lastSync = performance.now();
+  state.paused = true;
+  notify();
+  const pausedAt = performance.now();
+  await sdkPlayer.pause();
+  const rewind = await change(pausedAt);
+  if (Number.isFinite(rewind) && rewind > 0) {
+    state.position = Math.max(0, state.position - rewind);
+    await sdkPlayer.seek(Math.round(state.position));
+  }
+  lastSync = performance.now();
+  state.paused = false;
+  notify();
+  await sdkPlayer.resume();
 }
 
 let wentBackAt = -Infinity;
@@ -1142,7 +1339,7 @@ export async function setVolume(volume) {
   if (mix.fade < 1) cancelFade();
   if (mix.muted) return;
   mix.sentGain = toGain(state.volume);
-  if (sdkPlayer) await sdkPlayer.setVolume(mix.sentGain);
+  if (sdkPlayer) await sdkVolume(mix.sentGain);
 }
 
 // L'affichage bascule tout de suite ; tant que Spotify n'a pas confirmé, son ancien état ne l'écrase pas.

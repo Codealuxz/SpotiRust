@@ -43,6 +43,31 @@ export function artistNames(artists) {
   return (artists ?? []).map((artist) => artist.name).join(', ');
 }
 
+// Des span et pas des boutons : ces liens vivent souvent dans une carte qui est elle-même un bouton.
+export function artistLinks(artists, onArtist) {
+  const nodes = [];
+  for (const artist of artists ?? []) {
+    if (nodes.length) nodes.push(document.createTextNode(', '));
+    const id = artist.id ?? (typeof artist.uri === 'string' ? artist.uri.split(':')[2] : null);
+    if (!id) {
+      nodes.push(el('span', { text: artist.name ?? '' }));
+      continue;
+    }
+    const go = (event) => {
+      event.stopPropagation();
+      event.preventDefault();
+      onArtist(id);
+    };
+    nodes.push(el('span', {
+      class: 'link artist-link',
+      text: artist.name ?? '',
+      attrs: { role: 'link', tabindex: '0' },
+      on: { click: go, dblclick: (event) => event.stopPropagation(), keydown: (event) => { if (event.key === 'Enter') go(event); } },
+    }));
+  }
+  return nodes;
+}
+
 const FUSE_MS = 640;
 const FUSE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const FUSE_BLUR = 'blur(18px)';
@@ -99,4 +124,32 @@ export function cover(images, size, className = 'cover') {
     frame.append(image);
   }
   return frame;
+}
+
+// Pochette floutée à bas coût : réduite à quelques pixels puis agrandie par le navigateur. Un filtre CSS blur()
+// sur un fond de la taille de la fenêtre alloue plusieurs textures de cette taille et les recalcule à chaque image.
+const BLUR_SMALL = 12;
+const BLUR_CANVAS = 40;
+
+export function blurredCover(url, { onReady = null, onError = null } = {}) {
+  const canvas = document.createElement('canvas');
+  canvas.width = BLUR_CANVAS;
+  canvas.height = BLUR_CANVAS;
+  const image = new Image();
+  image.decoding = 'async';
+  image.addEventListener('load', () => {
+    const small = document.createElement('canvas');
+    small.width = BLUR_SMALL;
+    small.height = BLUR_SMALL;
+    const shrink = small.getContext('2d');
+    shrink.imageSmoothingQuality = 'high';
+    shrink.drawImage(image, 0, 0, BLUR_SMALL, BLUR_SMALL);
+    const grow = canvas.getContext('2d');
+    grow.imageSmoothingQuality = 'high';
+    grow.drawImage(small, 0, 0, BLUR_CANVAS, BLUR_CANVAS);
+    onReady?.();
+  }, { once: true });
+  image.addEventListener('error', () => onError?.(), { once: true });
+  image.src = url;
+  return canvas;
 }

@@ -6,22 +6,33 @@ mod apps;
 mod audio;
 mod auth;
 mod config;
+#[cfg(any(target_os = "macos", windows))]
+mod desk;
 mod genres;
 mod haptic;
+mod karaoke_model;
+mod listenbrainz;
 mod liked;
 mod lyrics;
+#[cfg(any(target_os = "macos", windows))]
+mod mini;
+mod mixes;
 mod probe;
 mod radio_view;
 mod paths;
 mod secrets;
 mod shelf;
+mod store;
 #[cfg(target_os = "macos")]
 mod usage;
+#[cfg(target_os = "macos")]
+mod webcache;
 #[cfg(windows)]
 #[path = "usage_win.rs"]
 mod usage;
 mod server;
 mod toast;
+mod update;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,7 +56,7 @@ use wry::{NewWindowResponse, WebViewBuilder};
 
 use crate::api::ApiRequest;
 use crate::apps::AppStore;
-use crate::audio::{AudioFx, FxEvent, FxRequest, FxTransition};
+use crate::audio::{AudioFx, FxEvent, FxRequest, FxTransition, KaraokeState, OFFERED_SOURCE_GAIN};
 use crate::auth::{Auth, AuthError};
 use crate::genres::GenresRequest;
 use crate::lyrics::LyricsRequest;
@@ -63,6 +74,7 @@ const WINDOW_MIN_SIZE: (f64, f64) = (900.0, 560.0);
 const TRAFFIC_LIGHT_INSET: (f64, f64) = (24.0, 34.0);
 const BACKGROUND_COLOR: (u8, u8, u8, u8) = (13, 15, 17, 255);
 const PROBE_FLAG: &str = "--probe-api";
+const SPIN_WAIT_MAX_SECONDS: f32 = 2.0;
 const UI_LOG_LIMIT: usize = 500;
 const FRAME_SCRIPT_FILE: &str = "js/frame.js";
 const FRAME_SCRIPT: &str = include_str!("../ui/js/frame.js");
@@ -82,6 +94,15 @@ enum AppEvent {
     Fx(FxEvent),
     Toast(ToastEvent),
     Haptic(haptic::Haptic),
+    #[cfg(any(target_os = "macos", windows))]
+    DeskConfig(desk::DeskConfig),
+    #[cfg(any(target_os = "macos", windows))]
+    TrayState(desk::TrayState),
+    /// Une action venue de la barre des menus ou d'un raccourci global.
+    DeskAction(String),
+    /// Clic sur l'icône de la barre des menus.
+    #[cfg(any(target_os = "macos", windows))]
+    DeskPopup(desk::IconRect),
 }
 
 #[derive(Deserialize)]
@@ -101,11 +122,22 @@ enum IpcMessage {
     UsageDisk { id: u64 },
     UsageLive { id: u64 },
     LikedByArtist { id: u64, artist_id: String },
+    LikedAll { id: u64 },
+    LikedRefresh { id: u64 },
     Log { message: String },
     Fx(FxRequest),
     FxTransition(FxTransition),
+    FxSource { gain: f32 },
+    FxSpin { id: Option<u64>, up: bool, seconds: f32 },
+    KaraokeModel { id: u64 },
+    AudioOutputs { id: u64 },
+    AudioOutputSet { id: u64, uid: String },
+    KaraokeDownload,
+    StorageClear { id: u64, what: String },
     Lyrics(LyricsRequest),
     Genres(GenresRequest),
+    Releases { id: u64, artists: Vec<String>, days: u32 },
+    Discover { id: u64, seeds: Vec<String>, known: Vec<String> },
     Apps { id: u64 },
     AppAdd { id: u64, client_id: String, name: String },
     AppUse { id: u64, client_id: String },
@@ -114,6 +146,27 @@ enum IpcMessage {
     ToastShow { title: String, artist: String, image: Option<String>, #[serde(default)] force: bool },
     ToastClear,
     Haptic { kind: haptic::Haptic },
+    UpdateCheck { id: u64 },
+    UpdateOpen,
+    StoreGet { id: u64, key: String },
+    StorePut { key: String, value: Value },
+    Export { id: u64, name: String, extension: String, content: String },
+    #[cfg(any(target_os = "macos", windows))]
+    Desk(desk::DeskConfig),
+    #[cfg(any(target_os = "macos", windows))]
+    Tray(desk::TrayState),
+    ListenbrainzState { id: u64 },
+    ListenbrainzLink { id: u64, token: String },
+    ListenbrainzLogout,
+    ListenbrainzSettingsPage,
+    ListenbrainzEmailPage,
+    ListenbrainzRecommendations { id: u64 },
+    ListenbrainzOpenPlaylist { playlist: String },
+    ListenbrainzLove { id: u64, tracks: Vec<listenbrainz::Loved>, loved: bool },
+    ListenbrainzFeedback { id: u64, tracks: Vec<listenbrainz::Loved>, score: i32 },
+    ListenbrainzNowPlaying(listenbrainz::Scrobble),
+    ListenbrainzScrobble(listenbrainz::Scrobble),
+    ListenbrainzRecent { id: u64, before: u64 },
 }
 
 #[derive(Clone)]
@@ -133,9 +186,14 @@ impl Bridge {
     }
 
     fn reply(&self, id: u64, value: Value) {
+        self.reply_text(id, value.to_string());
+    }
+
+    /// Réponse déjà écrite en JSON : les grosses listes n'ont pas à passer par un arbre `Value`.
+    fn reply_text(&self, id: u64, payload: String) {
         self.send(AppEvent::Reply {
             id,
-            payload: value.to_string(),
+            payload,
         });
     }
 
@@ -206,11 +264,81 @@ impl Bridge {
                     bridge.reply(request.id, value);
                 });
             }
+            IpcMessage::Releases { id, artists, days } => {
+                thread::spawn(move || bridge.reply(id, mixes::releases(&bridge.http, &artists, days)));
+            }
+            IpcMessage::Discover { id, seeds, known } => {
+                thread::spawn(move || bridge.reply(id, mixes::discover(&bridge.http, &seeds, &known)));
+            }
             IpcMessage::Genres(request) => {
                 thread::spawn(move || {
                     let value = genres::lookup(&bridge.http, &request);
                     bridge.reply(request.id, value);
                 });
+            }
+            IpcMessage::UpdateCheck { id } => {
+                thread::spawn(move || {
+                    let value = update::check(&bridge.http);
+                    bridge.reply(id, value);
+                });
+            }
+            IpcMessage::UpdateOpen => {
+                thread::spawn(update::open_page);
+            }
+            IpcMessage::StoreGet { id, key } => {
+                thread::spawn(move || bridge.reply(id, store::get(&key)));
+            }
+            IpcMessage::StorePut { key, value } => {
+                thread::spawn(move || store::put(&key, &value));
+            }
+            IpcMessage::Export { id, name, extension, content } => {
+                thread::spawn(move || {
+                    let value = match store::export(&name, &extension, &content) {
+                        Ok(file) => json!({ "file": file }),
+                        Err(error) => json!({ "error": error }),
+                    };
+                    bridge.reply(id, value);
+                });
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            IpcMessage::Desk(config) => self.send(AppEvent::DeskConfig(config)),
+            #[cfg(any(target_os = "macos", windows))]
+            IpcMessage::Tray(state) => self.send(AppEvent::TrayState(state)),
+            IpcMessage::ListenbrainzState { id } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::state()));
+            }
+            IpcMessage::ListenbrainzLink { id, token } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::link(&bridge.http, &token)));
+            }
+            IpcMessage::ListenbrainzLogout => {
+                thread::spawn(listenbrainz::logout);
+            }
+            IpcMessage::ListenbrainzSettingsPage => {
+                thread::spawn(listenbrainz::open_settings_page);
+            }
+            IpcMessage::ListenbrainzEmailPage => {
+                thread::spawn(listenbrainz::open_email_page);
+            }
+            IpcMessage::ListenbrainzRecommendations { id } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::recommendations(&bridge.http)));
+            }
+            IpcMessage::ListenbrainzOpenPlaylist { playlist } => {
+                thread::spawn(move || listenbrainz::open_playlist(&playlist));
+            }
+            IpcMessage::ListenbrainzLove { id, tracks, loved } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::love(&bridge.http, tracks, loved)));
+            }
+            IpcMessage::ListenbrainzFeedback { id, tracks, score } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::feedback(&bridge.http, tracks, score)));
+            }
+            IpcMessage::ListenbrainzNowPlaying(track) => {
+                thread::spawn(move || listenbrainz::now_playing(&bridge.http, &track));
+            }
+            IpcMessage::ListenbrainzScrobble(track) => {
+                thread::spawn(move || listenbrainz::scrobble(&bridge.http, track));
+            }
+            IpcMessage::ListenbrainzRecent { id, before } => {
+                thread::spawn(move || bridge.reply(id, listenbrainz::recent(&bridge.http, before)));
             }
             IpcMessage::Apps { id } => self.reply_apps(id, Ok(())),
             // Le trousseau peut faire attendre : rien de tout ça sur le fil de l'interface.
@@ -246,8 +374,14 @@ impl Bridge {
             IpcMessage::UsageLive { id } => {
                 thread::spawn(move || bridge.reply(id, usage::live_report()));
             }
+            IpcMessage::LikedAll { id } => {
+                thread::spawn(move || bridge.reply_text(id, liked::all(&bridge.auth, &bridge.http)));
+            }
+            IpcMessage::LikedRefresh { id } => {
+                thread::spawn(move || bridge.reply(id, liked::refresh_recent(&bridge.auth, &bridge.http)));
+            }
             IpcMessage::LikedByArtist { id, artist_id } => {
-                thread::spawn(move || bridge.reply(id, liked::by_artist(&bridge.auth, &bridge.http, &artist_id)));
+                thread::spawn(move || bridge.reply_text(id, liked::by_artist(&bridge.auth, &bridge.http, &artist_id)));
             }
             IpcMessage::ToastConfig(config) => self.send(AppEvent::Toast(ToastEvent::Config(config))),
             IpcMessage::ToastClear => self.send(AppEvent::Toast(ToastEvent::Clear)),
@@ -261,12 +395,80 @@ impl Bridge {
             }
             IpcMessage::Fx(request) => self.fx.configure(request),
             IpcMessage::FxTransition(request) => self.fx.transition(request),
+            IpcMessage::FxSource { gain } => self.fx.source_gain(gain),
+            IpcMessage::FxSpin { id, up, seconds } => {
+                self.fx.spin(up, seconds);
+                // La page en arrière-plan voit ses minuteries ralenties : c'est d'ici qu'on lui dit quand le freinage est fini.
+                if let Some(id) = id {
+                    let wait = std::time::Duration::from_secs_f32(if seconds.is_finite() { seconds.clamp(0.0, SPIN_WAIT_MAX_SECONDS) } else { 0.0 });
+                    thread::spawn(move || {
+                        thread::sleep(wait);
+                        bridge.reply(id, json!(true));
+                    });
+                }
+            }
+            IpcMessage::KaraokeModel { id } => bridge.reply(id, karaoke_json(self.fx.karaoke_state())),
+            IpcMessage::AudioOutputs { id } => bridge.reply(id, audio_outputs()),
+            IpcMessage::AudioOutputSet { id, uid } => bridge.reply(id, json!(set_audio_output(&uid))),
+            IpcMessage::KaraokeDownload => self.fx.download_karaoke(),
+            IpcMessage::StorageClear { id, what } => match what.as_str() {
+                "responses" => {
+                    api::clear_responses();
+                    liked::forget();
+                    bridge.reply(id, json!(true));
+                }
+                "model" => {
+                    self.fx.delete_karaoke();
+                    bridge.reply(id, json!(true));
+                }
+                #[cfg(target_os = "macos")]
+                "cache" => {
+                    let done = bridge.clone();
+                    if !webcache::clear(move || done.reply(id, json!(true))) {
+                        bridge.reply(id, json!(false));
+                    }
+                }
+                _ => bridge.reply(id, json!(false)),
+            },
             IpcMessage::Log { message } => {
                 let text: String = message.chars().take(UI_LOG_LIMIT).collect();
                 println!("[ui] {text}");
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn audio_outputs() -> Value {
+    match audiofx::outputs::output_devices() {
+        Ok(devices) => Value::Array(
+            devices.into_iter().map(|device| json!({ "uid": device.uid, "name": device.name, "kind": device.kind.name(), "current": device.current })).collect(),
+        ),
+        Err(error) => {
+            eprintln!("[sorties] liste illisible : {error}");
+            Value::Array(Vec::new())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_audio_output(uid: &str) -> bool {
+    audiofx::outputs::set_default_output(uid).map_err(|error| eprintln!("[sorties] changement refusé : {error}")).is_ok()
+}
+
+// Sur Windows, la sortie se choisit encore dans le système : la liste vide masque le bloc.
+#[cfg(not(target_os = "macos"))]
+fn audio_outputs() -> Value {
+    Value::Array(Vec::new())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_audio_output(_uid: &str) -> bool {
+    false
+}
+
+fn karaoke_json(state: KaraokeState) -> Value {
+    json!({ "state": state.name(), "progress": state.progress(), "latency": state.latency_ms() })
 }
 
 #[cfg(target_os = "macos")]
@@ -428,13 +630,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut radio: Option<wry::WebView> = None;
     let mut radio_pending: Option<u64> = None;
     let mut radio_login = false;
+    #[cfg(any(target_os = "macos", windows))]
+    let mut desk = desk::Desk::new();
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let desk_proxy = std::sync::Mutex::new(bridge.proxy.clone());
+        desk::listen(std::sync::Arc::new(move |signal: desk::DeskSignal| {
+            let proxy = desk_proxy.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let event = match signal {
+                desk::DeskSignal::Action(action) => AppEvent::DeskAction(action),
+                desk::DeskSignal::Popup(rect) => AppEvent::DeskPopup(rect),
+            };
+            // La boucle d'événements arrêtée, l'app se ferme : l'action n'a plus de destinataire.
+            let _ = proxy.send_event(event);
+        }));
+    }
     let toast_proxy = bridge.proxy.clone();
     let mut toast = Toast::new(move |event| {
         // La boucle d'événements arrêtée, l'app se ferme : l'événement n'a plus de destinataire.
         let _ = toast_proxy.send_event(AppEvent::Toast(event));
     });
-    event_loop.run(move |event, _, control_flow| {
+    #[cfg(any(target_os = "macos", windows))]
+    let mut mini: Option<mini::Mini> = None;
+    #[cfg(any(target_os = "macos", windows))]
+    let mut tray_state: Option<String> = None;
+    let mini_url = format!("{ORIGIN}/mini.html");
+    let mini_proxy = bridge.proxy.clone();
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
+        #[cfg(any(target_os = "macos", windows))]
+        if let Event::WindowEvent { window_id, event: window_event, .. } = &event
+            && let Some(popup) = mini.as_mut().filter(|popup| popup.is(*window_id))
+        {
+            // Le mini-lecteur se referme dès qu'on clique ailleurs, comme un menu.
+            if matches!(window_event, WindowEvent::Focused(false)) {
+                popup.hide();
+            }
+            return;
+        }
         let script = match event {
             #[cfg(target_os = "macos")]
             Event::NewEvents(StartCause::Init) => {
@@ -458,6 +691,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(AppEvent::Fx(FxEvent::Beat(pulse))) => {
                 haptic::pulse(pulse);
                 return;
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            Event::UserEvent(AppEvent::DeskConfig(config)) => {
+                desk.configure(config);
+                return;
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            Event::UserEvent(AppEvent::TrayState(state)) => {
+                desk.update(&state);
+                tray_state = serde_json::to_string(&state).ok();
+                if let (Some(popup), Some(state)) = (&mini, &tray_state) {
+                    popup.push(state);
+                }
+                return;
+            }
+            #[cfg(any(target_os = "macos", windows))]
+            Event::UserEvent(AppEvent::DeskPopup(rect)) => {
+                if mini.is_none() {
+                    match mini::Mini::new(target, &mini_url, mini_proxy.clone(), AppEvent::DeskAction) {
+                        Ok(popup) => mini = Some(popup),
+                        Err(error) => eprintln!("[mini] fenêtre impossible : {error}"),
+                    }
+                }
+                if let Some(popup) = mini.as_mut() {
+                    popup.toggle(rect, tray_state.as_deref());
+                }
+                return;
+            }
+            Event::UserEvent(AppEvent::DeskAction(action)) => {
+                #[cfg(any(target_os = "macos", windows))]
+                {
+                    if action == "mini-ready" {
+                        if let (Some(popup), Some(state)) = (&mini, &tray_state) {
+                            popup.push(state);
+                        }
+                        return;
+                    }
+                    if action == "mini-close" || action == desk::SHOW {
+                        if let Some(popup) = mini.as_mut() {
+                            popup.hide();
+                        }
+                    }
+                    if action == "mini-close" {
+                        return;
+                    }
+                    if action == desk::SHOW {
+                        window.set_visible(true);
+                        window.set_minimized(false);
+                        window.set_focus();
+                        return;
+                    }
+                    if action == desk::QUIT {
+                        api::flush();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                }
+                format!("window.__native.emit('desk',{})", json!({ "action": action }))
             }
             Event::UserEvent(AppEvent::Haptic(kind)) => {
                 haptic::play(kind);
@@ -555,13 +846,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!("window.__native.resolve({id},{payload})")
             }
             Event::UserEvent(AppEvent::Fx(FxEvent::State(state))) => {
-                format!("window.__native.emit('fx_state',{})", json!({ "state": state.name() }))
+                format!("window.__native.emit('fx_state',{})", json!({ "state": state.name(), "sourceGain": OFFERED_SOURCE_GAIN }))
             }
             Event::UserEvent(AppEvent::Fx(FxEvent::Levels(levels))) => {
                 format!("window.__native.emit('fx_levels',{})", json!(levels))
             }
             Event::UserEvent(AppEvent::Fx(FxEvent::Tempo(tempo))) => {
                 format!("window.__native.emit('fx_tempo',{})", json!({ "bpm": tempo.bpm, "confidence": tempo.confidence }))
+            }
+            Event::UserEvent(AppEvent::Fx(FxEvent::SourceTrip)) => "window.__native.emit('fx_source_trip',{})".to_string(),
+            Event::UserEvent(AppEvent::Fx(FxEvent::Karaoke(state))) => {
+                format!("window.__native.emit('fx_karaoke',{})", karaoke_json(state))
             }
             Event::UserEvent(AppEvent::AuthChanged) => {
                 window.set_focus();
