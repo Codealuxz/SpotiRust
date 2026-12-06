@@ -2,6 +2,8 @@ import { log } from './bridge.js';
 import { el, cover, pickImage } from './dom.js';
 import { icon } from './icons.js';
 import { readThumbStyle, readThumbImage, knownImages, LIKED_ID, EPISODES_ID } from './library.js';
+import { mixKindOf } from './mixes.js';
+import { hasMixArt, mixArtUrl } from './mix-art.js';
 import { renderThumb, meshThumb, radarThumb, hashText, MESH_PALETTES, THUMB_SOURCE_SIZE } from './thumb-fx.js';
 
 // Vignettes fabriquées pour les playlists que Spotify génère : l'API refuse leur détail, donc aussi leur image.
@@ -60,7 +62,24 @@ function episodesCover(size, className) {
   return el('div', { class: `${className} is-episodes` }, [icon('podcast', Math.round(size * LIKED_ICON_RATIO))]);
 }
 
+const MIX_ART_PREFIX = 'mix-';
+const MIX_ART_MAX = 640;
+
+// Playlists maison et Rewind Machine : leur pochette dessinée, même avant création ou si Spotify a refusé l'envoi.
+function mixArtKind(id) {
+  if (id === 'rewind') return 'rewind';
+  const kind = id?.startsWith(MIX_ART_PREFIX) ? id.slice(MIX_ART_PREFIX.length) : mixKindOf(id);
+  return kind && hasMixArt(kind) ? kind : null;
+}
+
+function mixCover(kind, name, size, className) {
+  const image = el('img', { class: 'is-loaded', attrs: { src: mixArtUrl(kind, name, Math.min(size * 2, MIX_ART_MAX)), alt: '' } });
+  return el('div', { class: `${className} is-generated` }, [image]);
+}
+
 function originalCover({ id, name, images }, size, className) {
+  const mixKind = mixArtKind(id);
+  if (mixKind) return mixCover(mixKind, name, size, className);
   if (id === LIKED_ID) return likedCover(size, className);
   if (id === EPISODES_ID) return episodesCover(size, className);
   const usable = pickImage(images, size) ? images : knownImages(id);

@@ -2,11 +2,13 @@ const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 
 // Tracés du pack MingCute (https://github.com/Richard9394/MingCute, licence Apache-2.0), formes pleines sur une grille de 24.
 // Tracés maison à trous, dessinés pour la règle evenodd.
-const EVENODD = new Set(['lock', 'globe', 'podcast']);
+const EVENODD = new Set(['clock', 'lock', 'globe', 'podcast']);
 // Tracés au trait (2 px, bouts ronds) plutôt qu'en aplat.
 const STROKED = new Set(['eyeOff', 'headphones', 'earbuds', 'cable']);
 
 const PATHS = {
+  clock: ['M12 2a10 10 0 1 1 0 20a10 10 0 0 1 0-20Zm0 1.6a8.4 8.4 0 1 0 0 16.8a8.4 8.4 0 0 0 0-16.8Z', 'M12 6.2a.8.8 0 0 1 .8.8v4.67l3.1 1.8a.8.8 0 1 1-.8 1.38l-3.5-2.03a.8.8 0 0 1-.4-.69V7a.8.8 0 0 1 .8-.8Z'],
+  moon: ['M20.4 14.6A8.6 8.6 0 0 1 9.4 3.6a.7.7 0 0 0-.9-.9A9.6 9.6 0 1 0 21.3 15.5a.7.7 0 0 0-.9-.9Z'],
   eyeOff: ['M3 3l18 18', 'M10.6 5.1A10 10 0 0 1 12 5c5.5 0 9 5.5 9.5 7a13 13 0 0 1-2.6 3.6', 'M6.6 6.6C4.1 8.2 2.8 10.9 2.5 12c.5 1.5 4 7 9.5 7c1.8 0 3.4-.6 4.7-1.4', 'M9.9 9.9a3 3 0 0 0 4.2 4.2'],
   sparkle: ['M11 3C11.6 9 15 12.4 21 13C15 13.6 11.6 17 11 23C10.4 17 7 13.6 1 13C7 12.4 10.4 9 11 3Z', 'M19 1c.2 1.9 1.1 2.8 3 3c-1.9.2-2.8 1.1-3 3c-.2-1.9-1.1-2.8-3-3c1.9-.2 2.8-1.1 3-3Z'],
   // Tracé maison, dans le même esprit que le pack.

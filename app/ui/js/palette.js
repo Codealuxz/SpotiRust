@@ -2,6 +2,7 @@
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
+import { cycleShuffle } from './smart-shuffle.js';
 import { loadPlaylists } from './library.js';
 import { closeMenus } from './menu.js';
 import { log } from './bridge.js';
@@ -17,7 +18,7 @@ function commands(router) {
     { label: 'Lecture ou pause', hint: 'Lecture', icon: 'play', run: () => player.toggle() },
     { label: 'Titre suivant', hint: 'Lecture', icon: 'next', run: () => player.next() },
     { label: 'Titre précédent', hint: 'Lecture', icon: 'previous', run: () => player.previous() },
-    { label: 'Aléatoire', hint: 'Lecture', icon: 'shuffle', run: () => player.setShuffle(!player.getState().shuffle) },
+    { label: 'Aléatoire', hint: 'Lecture', icon: 'shuffle', run: cycleShuffle },
     { label: 'Aimer le titre en cours', hint: 'Lecture', icon: 'heartFilled', run: () => router.menus.toggleLiked(player.getState().track) },
     { label: 'Accueil', hint: 'Aller à', icon: 'home', run: go({ name: 'home' }) },
     { label: 'Titres likés', hint: 'Aller à', icon: 'heartFilled', run: go({ name: 'liked' }) },

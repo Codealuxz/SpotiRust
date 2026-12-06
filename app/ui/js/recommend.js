@@ -12,6 +12,9 @@ const DRAWN_ARTISTS = 3;
 const ALBUMS_PER_ARTIST = 2;
 const ALBUM_PAGE = 10;
 const TRACK_PAGE = 50;
+// Intros, interludes et versions dépouillées détonnent au milieu d'une playlist : ils ne sont pas proposés.
+const FILLER_NAME = /\b(?:intro|outro|interlude|skit|instrumental|a ?cappella|acapella)\b/i;
+const MIN_SONG_MS = 90_000;
 const TRACK_URI_PATTERN = /^spotify:track:[0-9A-Za-z]{22}$/;
 const ID_PATTERN = /^[0-9A-Za-z]{22}$/;
 // « Titre - Remastered 2011 » et « Titre (Live) » comptent pour le même morceau que « Titre ».
@@ -24,6 +27,8 @@ const shown = new Map();
 const statusOf = (error) => error.status ?? error.name;
 const keyOf = (track) => `${(track.name ?? '').toLowerCase().replace(VERSION_SUFFIX, '')} ${track.artists?.[0]?.id ?? track.artists?.[0]?.name ?? ''}`;
 const isUsable = (track) => TRACK_URI_PATTERN.test(track?.uri ?? '') && track.is_playable !== false;
+
+const isSong = (track) => !FILLER_NAME.test(track.name ?? '') && !(track.duration_ms < MIN_SONG_MS);
 
 function shuffled(items) {
   const result = [...items];
@@ -73,7 +78,7 @@ async function homemade(tracks) {
     const page = await get(`/v1/artists/${artistId}/albums`, { include_groups: 'album,single', limit: ALBUM_PAGE });
     for (const album of shuffled((page?.items ?? []).filter((item) => ID_PATTERN.test(item?.id ?? ''))).slice(0, ALBUMS_PER_ARTIST)) {
       const content = await get(`/v1/albums/${album.id}/tracks`, { limit: TRACK_PAGE });
-      found.push(...(content?.items ?? []).filter(isUsable).map((track) => ({ ...track, album })));
+      found.push(...(content?.items ?? []).filter((track) => isUsable(track) && isSong(track)).map((track) => ({ ...track, album })));
     }
   }
   return found;
@@ -81,10 +86,10 @@ async function homemade(tracks) {
 
 // Renvoie jusqu'à « count » titres absents de la playlist (par URI, et par couple titre + artiste pour écarter les rééditions)
 // et pas encore proposés. La réserve de la playlist est gardée en mémoire : « Actualiser » ne relance des appels que quand elle est vide.
-export async function recommend(playlistId, tracks, count) {
+export async function recommend(playlistId, tracks, count, { exclude = [] } = {}) {
   const seen = shown.get(playlistId) ?? new Set();
   shown.set(playlistId, seen);
-  const taken = new Set(tracks.flatMap((track) => [track.uri, keyOf(track)]));
+  const taken = new Set([...tracks, ...exclude].flatMap((track) => [track.uri, keyOf(track)]));
   const fits = (track) => !taken.has(track.uri) && !taken.has(keyOf(track)) && !seen.has(track.uri) && !seen.has(keyOf(track));
   let pool = (pools.get(playlistId) ?? []).filter(fits);
   if (pool.length < count) {

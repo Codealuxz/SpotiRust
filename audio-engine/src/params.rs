@@ -10,6 +10,7 @@ const WIDTH: Range = Range::new(-1.0, 1.0, 0.0);
 const VINYL_SPEED: Range = Range::new(0.25, 4.0, 1.0);
 const VINYL_VOLUME: Range = Range::new(0.0, 1.0, 1.0);
 const PAN8D_PERIOD: Range = Range::new(3.0, 20.0, 9.0);
+const NORMALIZE: Range = Range::new(0.0, 1.0, 0.0);
 const BAND_FREQUENCY: Range = Range::new(20.0, 20_000.0, 1_000.0);
 const BAND_GAIN_DB: Range = Range::new(-12.0, 12.0, 0.0);
 
@@ -42,6 +43,8 @@ pub struct Params {
     pub vinyl_speed: f32,
     /// Volume choisi par l'auditeur : les craquements, ajoutés après lui, doivent le suivre.
     pub vinyl_volume: f32,
+    /// Ramène chaque titre vers un même niveau moyen : 0 coupé, 1 l'écart le plus large rattrapé.
+    pub normalize: f32,
     pub bands: Vec<Band>,
 }
 
@@ -63,6 +66,7 @@ impl Default for Params {
             vinyl: MIX.fallback,
             vinyl_speed: VINYL_SPEED.fallback,
             vinyl_volume: VINYL_VOLUME.fallback,
+            normalize: NORMALIZE.fallback,
             bands: Vec::new(),
         }
     }
@@ -85,6 +89,7 @@ pub struct Settings {
     pub(crate) vinyl: f32,
     pub(crate) vinyl_speed: f32,
     pub(crate) vinyl_volume: f32,
+    pub(crate) normalize: f32,
     pub(crate) bands: [Band; MAX_BANDS],
     pub(crate) band_count: usize,
 }
@@ -115,6 +120,7 @@ impl From<&Params> for Settings {
             vinyl: MIX.bound(params.vinyl),
             vinyl_speed: VINYL_SPEED.bound(params.vinyl_speed),
             vinyl_volume: VINYL_VOLUME.bound(params.vinyl_volume),
+            normalize: NORMALIZE.bound(params.normalize),
             bands,
             band_count,
         }
@@ -159,6 +165,7 @@ mod tests {
             vinyl: f32::NAN,
             vinyl_speed: 1e9,
             vinyl_volume: -1.0,
+            normalize: f32::NAN,
             bands: vec![Band { frequency: f32::NAN, gain_db: 1e9 }; 500],
         };
         let settings = Settings::from(&params);
@@ -176,6 +183,7 @@ mod tests {
         assert_eq!(settings.vinyl, 0.0);
         assert_eq!(settings.vinyl_speed, 4.0);
         assert_eq!(settings.vinyl_volume, 0.0);
+        assert_eq!(settings.normalize, 0.0);
         assert_eq!(settings.band_count, MAX_BANDS);
         assert!(settings.bands.iter().all(|band| band.frequency == 1_000.0 && band.gain_db == 12.0));
     }

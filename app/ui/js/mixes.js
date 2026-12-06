@@ -7,7 +7,7 @@ import { wasHeard } from './history.js';
 import { request, send, log } from './bridge.js';
 import { loadTopArtists, loadFollowedArtists, rememberPlaylist, patchPlaylist } from './library.js';
 import { startBuild } from './building.js';
-import { iconPaths } from './icons.js';
+import { mixArtCanvas } from './mix-art.js';
 import { excludedArtists, excludedUris } from './excluded.js';
 
 const STORE_KEY = 'spotirust-mixes';
@@ -29,20 +29,20 @@ const WEEKDAY_FORMAT = new Intl.DateTimeFormat('fr-FR', { weekday: 'long' });
 const COVER_SIZE = 640;
 const COVER_QUALITY = 0.9;
 // À augmenter quand le dessin change : les pochettes déjà envoyées sont alors refaites.
-const COVER_VERSION = 1;
-const COVER_COLORS = { background: '#111315', accent: '#b8f36b', text: '#f2f3f5' };
+const COVER_VERSION = 2;
 
 export const MIXES = {
   releases: {
     name: () => `Nouveautés du ${DATE_FORMAT.format(new Date())}`,
     description: `Playlist SpotiRust : les sorties des ${RELEASE_DAYS} derniers jours de tes artistes. Refaite chaque semaine.`,
     every: WEEK_MS,
+    cover: true,
   },
   discover: {
     name: () => `Découvertes du ${WEEKDAY_FORMAT.format(new Date())}`,
     description: 'Playlist SpotiRust : des artistes proches de ceux que tu écoutes, encore jamais écoutés. Refaite chaque jour.',
     every: DAY_MS,
-    cover: { icon: 'sparkle', label: 'Découvertes' },
+    cover: true,
   },
 };
 
@@ -221,32 +221,13 @@ async function ensurePlaylist(kind) {
   return playlist.id;
 }
 
-// Pochette maison (icône sur fond sombre), en JPEG base64 comme l'attend Spotify.
-function drawCover({ icon, label }) {
-  const canvas = document.createElement('canvas');
-  canvas.width = COVER_SIZE;
-  canvas.height = COVER_SIZE;
-  const context = canvas.getContext('2d');
-  context.fillStyle = COVER_COLORS.background;
-  context.fillRect(0, 0, COVER_SIZE, COVER_SIZE);
-  context.save();
-  context.translate(170, 120);
-  context.scale(13, 13);
-  context.fillStyle = COVER_COLORS.accent;
-  for (const path of iconPaths(icon)) context.fill(new Path2D(path));
-  context.restore();
-  context.fillStyle = COVER_COLORS.text;
-  context.font = '700 58px -apple-system, "Segoe UI", system-ui, sans-serif';
-  context.textAlign = 'center';
-  context.fillText(label, COVER_SIZE / 2, 548);
-  return canvas.toDataURL('image/jpeg', COVER_QUALITY).split(',')[1];
-}
+// Pochette maison, en JPEG base64 comme l'attend Spotify : elle porte le jour du nom de la playlist.
+const drawCover = (kind, name) => mixArtCanvas(kind, name, COVER_SIZE).toDataURL('image/jpeg', COVER_QUALITY).split(',')[1];
 
 // Renvoie la version de pochette envoyée, ou celle d'avant si Spotify refuse (session sans l'autorisation des images).
 async function sendCover(kind, id, previous) {
-  const cover = MIXES[kind].cover;
-  if (!cover) return previous;
-  const image = drawCover(cover);
+  if (!MIXES[kind].cover) return previous;
+  const image = drawCover(kind, MIXES[kind].name());
   try {
     await put(`/v1/playlists/${id}/images`, { body: image });
     log(`playlist ${kind} : pochette envoyée`);

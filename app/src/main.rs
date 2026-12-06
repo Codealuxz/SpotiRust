@@ -132,6 +132,8 @@ enum IpcMessage {
     KaraokeModel { id: u64 },
     AudioOutputs { id: u64 },
     AudioOutputSet { id: u64, uid: String },
+    AudioOutputVolume { id: u64 },
+    OtherAudio { id: u64 },
     KaraokeDownload,
     StorageClear { id: u64, what: String },
     Lyrics(LyricsRequest),
@@ -410,6 +412,10 @@ impl Bridge {
             IpcMessage::KaraokeModel { id } => bridge.reply(id, karaoke_json(self.fx.karaoke_state())),
             IpcMessage::AudioOutputs { id } => bridge.reply(id, audio_outputs()),
             IpcMessage::AudioOutputSet { id, uid } => bridge.reply(id, json!(set_audio_output(&uid))),
+            IpcMessage::AudioOutputVolume { id } => bridge.reply(id, json!(output_volume())),
+            IpcMessage::OtherAudio { id } => {
+                thread::spawn(move || bridge.reply(id, other_audio()));
+            }
             IpcMessage::KaraokeDownload => self.fx.download_karaoke(),
             IpcMessage::StorageClear { id, what } => match what.as_str() {
                 "responses" => {
@@ -438,7 +444,7 @@ impl Bridge {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn audio_outputs() -> Value {
     match audiofx::outputs::output_devices() {
         Ok(devices) => Value::Array(
@@ -451,20 +457,42 @@ fn audio_outputs() -> Value {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn set_audio_output(uid: &str) -> bool {
     audiofx::outputs::set_default_output(uid).map_err(|error| eprintln!("[sorties] changement refusé : {error}")).is_ok()
 }
 
-// Sur Windows, la sortie se choisit encore dans le système : la liste vide masque le bloc.
-#[cfg(not(target_os = "macos"))]
+/// Volume système de la sortie choisie, 0 si elle est coupée ; `null` si elle n'en a pas (HDMI, AirPlay…).
+#[cfg(any(target_os = "macos", windows))]
+fn output_volume() -> Option<f32> {
+    audiofx::outputs::output_volume()
+}
+
+// Ailleurs, la sortie se choisit dans le système : la liste vide masque le bloc.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn audio_outputs() -> Value {
     Value::Array(Vec::new())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn set_audio_output(_uid: &str) -> bool {
     false
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn output_volume() -> Option<f32> {
+    None
+}
+
+/// Autres apps qui jouent du son : `null` quand le système ne sait pas le dire.
+#[cfg(any(target_os = "macos", windows))]
+fn other_audio() -> Value {
+    json!(audiofx::other_audio_playing(std::process::id() as i32))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn other_audio() -> Value {
+    Value::Null
 }
 
 fn karaoke_json(state: KaraokeState) -> Value {

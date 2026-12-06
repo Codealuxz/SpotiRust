@@ -1,17 +1,19 @@
 import { get, post, put, del } from './api.js';
-import { log, request } from './bridge.js';
+import { log, request, send } from './bridge.js';
 import { forgetLikedLibrary } from './liked-library.js';
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { openMenu, closeMenus, isMenuAnchoredTo, notify, notifyUndo, openDialog } from './menu.js';
 import {
-  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, changeFollowed, EPISODES_ID, knownPlaylist, isOwnPlaylist, isEditablePlaylist,
-  rememberPlaylist, forgetPlaylist, patchPlaylist, readFolders, folderOf, createFolder, renameFolder, deleteFolder, moveToFolder, pinPlaylist, unpinPlaylist, renamePinned, writeThumbStyle, LIKED_ID,
+  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, changeFollowed, EPISODES_ID, REWIND_ID, knownPlaylist, isOwnPlaylist, isEditablePlaylist,
+  rememberPlaylist, forgetPlaylist, patchPlaylist, readFolders, folderOf, createFolder, renameFolder, deleteFolder, moveToFolder, setFolderIcon, FOLDER_ICONS, pinPlaylist, unpinPlaylist, renamePinned, writeThumbStyle, LIKED_ID,
 } from './library.js';
 import { pickThumbStyle } from './thumb-picker.js';
 import { playlistCover, coverUpload } from './thumbs.js';
 import { radioFor } from './recommend.js';
+import { isRecommended } from './smart-shuffle.js';
+import { sleepTimerItem } from './sleep-timer.js';
 import { buildMix, mixKindOf } from './mixes.js';
 import { isExcluded, setExcluded } from './excluded.js';
 import { loadSmart, smartOf, forgetSmart, fillSmart, rulesForm, forgottenRules, SMART_DESCRIPTION, FORGOTTEN_NAME } from './smart.js';
@@ -126,7 +128,7 @@ export const onLikedTotal = likedTotals.subscribe;
 // Playlists où l'on sait un titre présent, pour cette session : relire toutes les playlists à chaque ouverture du panneau coûterait trop d'appels.
 const knownPlacements = new Map();
 
-function placeTrack(uri, playlistId, inside) {
+function setPlacement(uri, playlistId, inside) {
   const ids = knownPlacements.get(uri) ?? new Set();
   if (inside) ids.add(playlistId);
   else ids.delete(playlistId);
@@ -134,7 +136,117 @@ function placeTrack(uri, playlistId, inside) {
   else knownPlacements.delete(uri);
 }
 
+function placeTrack(uri, playlistId, inside) {
+  setPlacement(uri, playlistId, inside);
+  repaintSaveButtons(uri);
+}
+
 const isPlaced = (uri, playlistId) => knownPlacements.get(uri)?.has(playlistId) === true;
+
+// Le « + » est coché pour un titre liké, mais aussi pour un titre rangé dans une de tes playlists, comme chez Spotify.
+const saveStates = new WeakMap();
+const saveButtonRefs = new Set();
+const sourceUri = (state) => describeTrack(typeof state.source === 'function' ? state.source() : state.source).uri;
+
+function repaintSaveButtons(uri = null) {
+  for (const ref of saveButtonRefs) {
+    const button = ref.deref();
+    if (!button) {
+      saveButtonRefs.delete(ref);
+      continue;
+    }
+    const state = saveStates.get(button);
+    if (!uri || sourceUri(state) === uri) showSaved(button, state.liked);
+  }
+}
+
+// Index des titres de tes playlists modifiables, avec leur date d'ajout : il coche le « + » et nourrit Rewind Machine.
+// Gardé sur le disque d'une session à l'autre, par version de playlist : seules les playlists modifiées sont relues.
+const INDEX_KEY = 'playlist-index';
+const INDEX_VERSION = 1;
+const INDEX_DELAY_MS = 4000;
+const INDEX_CONCURRENCY = 3;
+const INDEX_SCAN_MAX = 2000;
+const INDEX_TRACK = 'uri,name,duration_ms,artists(id,name),album(id,name,images(url,width))';
+const INDEX_FIELDS = `total,items(added_at,item(${INDEX_TRACK}),track(${INDEX_TRACK}))`;
+const INDEX_IMAGE_WIDTH = 300;
+let indexReady = null;
+
+// Forme compacte : [uri, date d'ajout, titre, durée, [[id, nom] des artistes], [id, nom, image] de l'album].
+function compactEntry(entry) {
+  const track = entry?.item ?? entry?.track;
+  if (!TRACK_URI_PATTERN.test(track?.uri ?? '')) return null;
+  const images = track.album?.images ?? [];
+  const image = images.find((candidate) => (candidate.width ?? 0) <= INDEX_IMAGE_WIDTH) ?? images[0];
+  return [
+    track.uri,
+    typeof entry.added_at === 'string' ? entry.added_at.slice(0, 10) : null,
+    track.name ?? '',
+    track.duration_ms ?? 0,
+    (track.artists ?? []).map((artist) => [artist.id ?? null, artist.name ?? '']),
+    [track.album?.id ?? null, track.album?.name ?? '', image?.url ?? null],
+  ];
+}
+
+async function playlistEntries(playlistId) {
+  const page = (offset) => get(`/v1/playlists/${playlistId}/items`, { limit: PLAYLIST_PAGE, offset, fields: INDEX_FIELDS });
+  const first = await page(0);
+  const total = Math.min(Number.isFinite(first?.total) ? first.total : 0, INDEX_SCAN_MAX);
+  const offsets = [];
+  for (let offset = PLAYLIST_PAGE; offset < total; offset += PLAYLIST_PAGE) offsets.push(offset);
+  const pages = [first, ...await Promise.all(offsets.map(page))];
+  return pages.flatMap((data) => (data?.items ?? []).map(compactEntry)).filter(Boolean);
+}
+
+async function buildPlacementIndex() {
+  const stored = await request('store_get', { key: INDEX_KEY });
+  const known = stored?.version === INDEX_VERSION && stored.playlists && typeof stored.playlists === 'object' ? stored.playlists : {};
+  const queue = await loadEditablePlaylists();
+  const index = {};
+  let read = 0;
+  async function worker() {
+    for (let playlist = queue.shift(); playlist; playlist = queue.shift()) {
+      const cached = known[playlist.id];
+      if (cached && playlist.snapshot_id && cached.snapshot === playlist.snapshot_id) {
+        index[playlist.id] = cached;
+        continue;
+      }
+      try {
+        index[playlist.id] = { snapshot: playlist.snapshot_id ?? null, name: playlist.name ?? '', entries: await playlistEntries(playlist.id) };
+        read += 1;
+      } catch (error) {
+        if (cached) index[playlist.id] = cached;
+        log(`index des playlists : une playlist illisible (${statusOf(error)})`);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: INDEX_CONCURRENCY }, worker));
+  for (const [playlistId, playlist] of Object.entries(index)) {
+    for (const [uri] of playlist.entries ?? []) setPlacement(uri, playlistId, true);
+  }
+  if (read) send('store_put', { key: INDEX_KEY, value: { version: INDEX_VERSION, playlists: index } });
+  repaintSaveButtons();
+  log(`index des playlists : ${Object.keys(index).length} playlists, ${read} relues, ${knownPlacements.size} titres`);
+  return index;
+}
+
+// Index des playlists, construit une fois par session. « soon » : sans attendre le délai laissé au démarrage.
+export function playlistIndex({ soon = false } = {}) {
+  if (!indexReady) {
+    indexReady = new Promise((resolve) => setTimeout(resolve, soon ? 0 : INDEX_DELAY_MS))
+      .then(buildPlacementIndex)
+      .catch((error) => {
+        log(`index des playlists indisponible : ${statusOf(error)}`);
+        indexReady = null;
+        return {};
+      });
+  }
+  return indexReady;
+}
+
+function startPlacementIndex() {
+  playlistIndex();
+}
 export const onQueueChange = queueChanges.subscribe;
 export const onSidebarPinsChange = sidebarPinChanges.subscribe;
 
@@ -200,8 +312,42 @@ export async function isLiked(uri) {
   return (await loadSaved([uri])).get(uri) === true;
 }
 
+// L'aléatoire de Spotify sur une grosse playlist ne tire que dans ses premiers titres : la liste entière est mélangée ici,
+// depuis l'index local quand il la connaît, sinon relue page par page.
+const SHUFFLE_QUEUE = 200;
+const PLAYLIST_URI = /^spotify:playlist:([0-9A-Za-z]{22})$/;
+
+function mixedUp(items) {
+  const copy = [...items];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const other = Math.floor(Math.random() * (index + 1));
+    [copy[index], copy[other]] = [copy[other], copy[index]];
+  }
+  return copy;
+}
+
+async function wholePlaylist(playlistId) {
+  const indexed = (await playlistIndex({ soon: true }))[playlistId]?.entries;
+  const entries = indexed?.length ? indexed : await playlistEntries(playlistId);
+  return [...new Set(entries.map(([uri]) => uri).filter(isTrackUri))];
+}
+
 // Départ sur un titre tiré au sort, puis mode aléatoire : sinon la lecture commence toujours par le premier.
 export async function shufflePlay(contextUri, total = null) {
+  const playlistId = PLAYLIST_URI.exec(contextUri ?? '')?.[1];
+  if (playlistId) {
+    const uris = await wholePlaylist(playlistId).catch((error) => {
+      log(`aléatoire : liste complète illisible (${statusOf(error)})`);
+      return [];
+    });
+    if (uris.length > 1) {
+      log(`aléatoire : ${uris.length} titres mélangés`);
+      if (!player.getState().shuffle) player.setShuffle(true).catch((error) => log(`aléatoire : réglage refusé (${statusOf(error)})`));
+      const name = knownPlaylist(playlistId)?.name ?? 'Playlist';
+      await player.play({ uris: mixedUp(uris).slice(0, SHUFFLE_QUEUE), source: { uri: contextUri, name } });
+      return;
+    }
+  }
   const offsetIndex = Number.isFinite(total) && total > 1 ? Math.floor(Math.random() * total) : null;
   // Le mode est réglé avant le lancement : réglé après, Spotify garde parfois la suite du contexte dans l'ordre.
   const early = await player.setShuffle(true).then(() => true, (error) => {
@@ -230,7 +376,10 @@ function paintSave(button, liked) {
 
 // Ne repeint que sur un vrai changement : l'icône rejouerait son animation à chaque synchronisation.
 export function showSaved(button, liked) {
-  if (button.classList.contains('is-on') !== liked) paintSave(button, liked);
+  const state = saveStates.get(button);
+  if (state) state.liked = liked;
+  const on = liked || Boolean(state && knownPlacements.has(sourceUri(state)));
+  if (button.classList.contains('is-on') !== on) paintSave(button, on);
 }
 
 // Spotify accepte les doublons : on relit la playlist avant d'ajouter. Au-delà de la borne, ou si la lecture échoue, l'ajout se fait sans vérification.
@@ -817,6 +966,8 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
   return actions;
 }
 
+const PLAYLIST_CONTEXT = /^spotify:playlist:([0-9A-Za-z]{22})$/;
+
 async function editableTargets(toItem, exceptId = null) {
   let playlists;
   try {
@@ -903,6 +1054,8 @@ function trackItems(track, actions, context) {
     SEPARATOR,
     excludeItem(track, uri),
     shareItem('track', id, actions),
+    SEPARATOR,
+    sleepTimerItem(),
   ];
 }
 
@@ -987,6 +1140,8 @@ function playlistItems(entity, actions) {
     SEPARATOR,
     shareItem('playlist', id, actions),
     backupItem(playlist, actions),
+    SEPARATOR,
+    sleepTimerItem(),
   ];
 }
 
@@ -1070,6 +1225,8 @@ const likedListItems = (actions) => [
   pinItem(LIKED_ID, actions),
   folderItem(LIKED_ID, actions),
   thumbItem({ id: LIKED_ID, name: LIKED_NAME, images: null }, actions),
+  SEPARATOR,
+  sleepTimerItem(),
 ];
 
 function albumItems(album, actions) {
@@ -1120,8 +1277,28 @@ function showItems(show, actions) {
   ];
 }
 
+function folderIconItem(folder) {
+  const choose = (name) => {
+    try {
+      setFolderIcon(folder.id, name);
+    } catch (error) {
+      notify(error.message);
+    }
+  };
+  return {
+    label: 'Changer l’icône',
+    icon: folder.icon ?? 'folder',
+    children: [
+      { label: 'Dossier', icon: 'folder', checked: !folder.icon, onSelect: () => choose(null) },
+      SEPARATOR,
+      ...FOLDER_ICONS.map(([name, label]) => ({ label, icon: name, checked: folder.icon === name, onSelect: () => choose(name) })),
+    ],
+  };
+}
+
 const folderItems = (folder, actions) => [
   { label: 'Renommer', icon: 'edit', onSelect: () => actions.renameFolder(folder) },
+  folderIconItem(folder),
   { label: 'Supprimer le dossier', icon: 'trash', onSelect: () => actions.removeFolder(folder) },
 ];
 
@@ -1130,6 +1307,8 @@ const createItems = (actions) => [
   { label: 'Playlist intelligente', icon: 'sparkle', onSelect: () => actions.createSmart(false) },
   { label: FORGOTTEN_NAME, icon: 'reset', onSelect: () => actions.createSmart(true) },
   { label: NEW_FOLDER, icon: 'folder', onSelect: () => actions.newFolder() },
+  { separator: true },
+  { label: 'Rewind Machine', icon: 'clock', onSelect: () => actions.navigate({ name: 'rewind' }) },
 ];
 
 function saveTarget(playlist, uri, actions) {
@@ -1139,6 +1318,7 @@ function saveTarget(playlist, uri, actions) {
     thumb: thumbOf(playlist),
     checked: added,
     keepOpen: true,
+    searchable: true,
     // Recliquer une liste cochée retire le titre, comme une case à cocher.
     async onSelect() {
       if (added) added = !(await actions.removeFromPlaylist(playlist.id, uri));
@@ -1188,7 +1368,7 @@ export function createMenus(host) {
     show: (entity) => showItems(entity, actions),
   };
 
-  async function toggleSavePanel(anchor, track) {
+  async function toggleSavePanel(anchor, track, { liked: startLiked = true } = {}) {
     if (isMenuAnchoredTo(anchor)) {
       closeMenus();
       return;
@@ -1198,23 +1378,26 @@ export function createMenus(host) {
     savePanelLoading = true;
     const targets = await editableTargets((playlist) => saveTarget(playlist, uri, actions));
     savePanelLoading = false;
-    let liked = true;
-    openMenu([
-      { heading: 'Enregistré dans' },
-      {
-        label: LIKED_NAME,
-        thumb: thumbOf({ id: LIKED_ID, name: LIKED_NAME }),
-        checked: true,
-        keepOpen: true,
-        async onSelect() {
-          if (await actions.changeLiked(uri, !liked)) liked = !liked;
-          return { checked: liked };
-        },
+    let liked = startLiked;
+    // Les titres likés sont une liste comme les autres : en haut s'il y est déjà, sinon parmi celles où l'ajouter.
+    const likedItem = {
+      label: LIKED_NAME,
+      searchable: true,
+      thumb: thumbOf({ id: LIKED_ID, name: LIKED_NAME }),
+      checked: liked,
+      keepOpen: true,
+      async onSelect() {
+        if (await actions.changeLiked(uri, !liked)) liked = !liked;
+        return { checked: liked };
       },
-      ...targets.filter((item) => item.checked),
-      SEPARATOR,
+    };
+    const saved = [...(liked ? [likedItem] : []), ...targets.filter((item) => item.checked)];
+    openMenu([
+      { search: 'Rechercher une playlist' },
+      ...(saved.length ? [{ heading: 'Enregistré dans' }, ...saved, SEPARATOR] : []),
       { heading: 'Ajouter à une playlist' },
       { label: NEW_PLAYLIST, icon: 'plus', onSelect: () => actions.createPlaylist((playlist) => actions.addToPlaylist(playlist, uri)) },
+      ...(liked ? [] : [likedItem]),
       ...targets.filter((item) => !item.checked),
     ], { label: SAVE_PANEL_LABEL, anchor });
   }
@@ -1233,17 +1416,40 @@ export function createMenus(host) {
     }
   }
 
+  // Titre glissé par l'aléatoire avec recommandations : comme chez Spotify, « + » l'ajoute à la playlist en lecture,
+  // pas aux titres likés, puis ouvre le panneau pour le mettre ailleurs. Hors d'une playlist modifiable, c'est un like.
+  async function saveRecommended(button, track, uri) {
+    const playlistId = PLAYLIST_CONTEXT.exec(player.getState().context?.uri ?? '')?.[1];
+    let playlist = null;
+    try {
+      playlist = playlistId ? (await loadEditablePlaylists()).find((entry) => entry.id === playlistId) : null;
+    } catch (error) {
+      log(`playlists modifiables indisponibles : ${statusOf(error)}`);
+    }
+    if (!playlist) {
+      await like(button, uri);
+      return;
+    }
+    await actions.addToPlaylist(playlist, uri);
+    toggleSavePanel(button, track, { liked: false });
+  }
+
   // Bouton « + » d'un titre. Premier clic : like. Une fois le titre liké, le bouton ouvre le panneau des playlists.
   // « source » est un titre, ou une fonction qui renvoie le titre du moment (barre de lecture).
   function saveButton(source, { className, size }) {
     const button = el('button', { class: `${className} save-button`, attrs: { type: 'button', 'data-size': size } });
     paintSave(button, false);
+    saveStates.set(button, { source, liked: false });
+    saveButtonRefs.add(new WeakRef(button));
+    showSaved(button, false);
+    startPlacementIndex();
     button.addEventListener('click', (event) => {
       event.stopPropagation();
       const track = typeof source === 'function' ? source() : source;
       const { uri } = describeTrack(track);
       if (!uri || button.dataset.busy) return;
-      if (button.classList.contains('is-on')) toggleSavePanel(button, track);
+      if (button.classList.contains('is-on')) toggleSavePanel(button, track, { liked: saveStates.get(button).liked });
+      else if (isRecommended(uri)) saveRecommended(button, track, uri);
       else like(button, uri);
     });
     return button;
@@ -1297,6 +1503,10 @@ export function createMenus(host) {
     episodes: (node) => attach(node, MENU_LABELS.playlist, () => [
       { label: 'Ouvrir', icon: 'podcast', onSelect: () => actions.navigate({ name: EPISODES_ID }) },
       pinItem(EPISODES_ID, actions),
+    ]),
+    rewind: (node) => attach(node, MENU_LABELS.playlist, () => [
+      { label: 'Ouvrir', icon: 'clock', onSelect: () => actions.navigate({ name: 'rewind' }) },
+      pinItem(REWIND_ID, actions),
     ]),
     pinned: (node, pin) => attach(node, MENU_LABELS.playlist, () => pinnedItems(pin, actions)),
     folder: (node, folder) => attach(node, MENU_LABELS.folder, () => folderItems(folder, actions)),

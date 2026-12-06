@@ -1,17 +1,17 @@
-//! Sorties audio du Mac (haut-parleurs, AirPods, casque, câble) et choix de la sortie par défaut.
-//! Le moteur d'effets suit déjà la sortie par défaut : la changer ici déplace aussi le son traité.
+//! Sorties audio du Mac, lues et choisies par Core Audio.
 
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
 use objc2_core_audio::{
     AudioObjectID, AudioObjectSetPropertyData, kAudioDevicePropertyDataSource, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyIsHidden, kAudioDevicePropertyStreams, kAudioDevicePropertyTransportType,
+    kAudioDevicePropertyIsHidden, kAudioDevicePropertyMute, kAudioDevicePropertyStreams, kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyTransportType,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices, kAudioHardwarePropertyTranslateUIDToDevice,
     kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectUnknown,
 };
 use objc2_core_foundation::{CFRetained, CFString};
 
+use super::{OutputDevice, OutputKind, personal_kind, sounds_like_speaker};
 use crate::EngineError;
 use crate::hal::{self, AGGREGATE_UID_PREFIX, SYSTEM_OBJECT};
 
@@ -27,59 +27,18 @@ const TRANSPORT_DISPLAY_PORT: u32 = code(b"dprt");
 const TRANSPORT_AIRPLAY: u32 = code(b"airp");
 const SOURCE_HEADPHONES: u32 = code(b"hdpn");
 
-// Indices tirés des noms que donnent les fabricants : sans eux, le type d'un appareil Bluetooth ou USB reste inconnu.
-const HEADPHONE_HINTS: [&str; 10] = ["airpods max", "headphone", "casque", "wh-", "qc", "quietcomfort", "studio", "solo", "momentum", "over-ear"];
-const EARBUD_HINTS: [&str; 9] = ["airpods", "buds", "earbud", "ear (", "ear(", "wf-", "earphone", "écouteur", "beats fit"];
-const SPEAKER_HINTS: [&str; 7] = ["speaker", "enceinte", "homepod", "soundlink", "jbl", "boom", "sonos"];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputKind {
-    Computer,
-    Headphones,
-    Earbuds,
-    Speaker,
-    Display,
-    Wired,
-}
-
-impl OutputKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Computer => "computer",
-            Self::Headphones => "headphones",
-            Self::Earbuds => "earbuds",
-            Self::Speaker => "speaker",
-            Self::Display => "display",
-            Self::Wired => "wired",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct OutputDevice {
-    pub uid: String,
-    pub name: String,
-    pub kind: OutputKind,
-    pub current: bool,
-}
-
 fn guess(name: &str, transport: u32, data_source: Option<u32>) -> OutputKind {
     let lower = name.to_lowercase();
-    let has = |hints: &[&str]| hints.iter().any(|hint| lower.contains(hint));
     if transport == TRANSPORT_BUILT_IN {
         return if data_source == Some(SOURCE_HEADPHONES) { OutputKind::Wired } else { OutputKind::Computer };
     }
     if matches!(transport, TRANSPORT_HDMI | TRANSPORT_DISPLAY_PORT) {
         return OutputKind::Display;
     }
-    // « AirPods Max » doit passer avant « AirPods ».
-    if has(&HEADPHONE_HINTS) {
-        return OutputKind::Headphones;
+    if let Some(kind) = personal_kind(&lower) {
+        return kind;
     }
-    if has(&EARBUD_HINTS) {
-        return OutputKind::Earbuds;
-    }
-    if has(&SPEAKER_HINTS) || transport == TRANSPORT_AIRPLAY {
+    if sounds_like_speaker(&lower) || transport == TRANSPORT_AIRPLAY {
         return OutputKind::Speaker;
     }
     if matches!(transport, TRANSPORT_BLUETOOTH | TRANSPORT_BLUETOOTH_LE) {
@@ -143,6 +102,23 @@ pub fn set_default_output(uid: &str) -> Result<(), EngineError> {
     hal::check("choix de la sortie par défaut", status)
 }
 
+/// Volume du canal le plus fort quand la sortie n'a pas de volume principal (cas courant des enceintes USB).
+fn channel_volume(device: AudioObjectID) -> Option<f32> {
+    [1, 2]
+        .into_iter()
+        .filter_map(|channel| hal::read_element::<f32>(device, kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeOutput, channel, "volume du canal").ok())
+        .reduce(f32::max)
+}
+
+pub fn output_volume() -> Option<f32> {
+    let device = hal::default_output_device().ok()?;
+    let output = kAudioObjectPropertyScopeOutput;
+    if hal::read::<u32>(device, kAudioDevicePropertyMute, output, "sourdine de la sortie").unwrap_or(0) != 0 {
+        return Some(0.0);
+    }
+    hal::read::<f32>(device, kAudioDevicePropertyVolumeScalar, output, "volume de la sortie").ok().or_else(|| channel_volume(device))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +140,6 @@ mod tests {
         for device in output_devices().unwrap() {
             println!("{:?} {} {}", device.kind, device.name, device.current);
         }
+        println!("volume {:?}", output_volume());
     }
 }

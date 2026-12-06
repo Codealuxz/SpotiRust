@@ -1,4 +1,6 @@
 import { get, put } from './api.js';
+import { REWIND_SOURCE_URI } from './library.js';
+import { outputChanged } from './output-eq.js';
 import { log, send, request } from './bridge.js';
 import { el, cover, fuse, pickImage, blurredCover, formatDuration, artistNames, artistLinks } from './dom.js';
 import { icon } from './icons.js';
@@ -7,12 +9,14 @@ import { onQueueChange, isLiked, showSaved, onLikedChange } from './actions.js';
 import { createLyricsPane, lyricsAvailable } from './lyrics.js';
 import { isOverlayOpen, openMenu, closeMenus, isMenuAnchoredTo, notify } from './menu.js';
 import { watchPulse } from './fx.js';
+import { isRecommended, paintRecoTitle } from './smart-shuffle.js';
 import { readStagePrefs, textScaleOf, BACKDROP_COVER } from './stage-prefs.js';
 
 const STORAGE_KEY = 'spotirust.sidepanel';
 const TABS = ['now', 'queue', 'lyrics', 'devices'];
 const HANDLE_LABEL = 'Afficher le panneau';
 const DEFAULT_TAB = 'now';
+const CARD_SPARK = 21;
 const TAB_LABELS = { now: 'En cours', queue: 'À suivre', lyrics: 'Paroles', devices: 'Appareils' };
 
 const PATH_PLAYER = '/v1/me/player';
@@ -186,6 +190,12 @@ onLikedChange(({ uri, liked }) => {
   if (cardSave && (uri === cardSave.track.uri || uri === cardSave.track.linkedUri)) showSaved(cardSave.button, liked);
 });
 
+function recoTitle(track) {
+  const title = el('h2', { class: 'side-now-title' });
+  paintRecoTitle(title, track.name, isRecommended(track.uri), CARD_SPARK);
+  return title;
+}
+
 function trackCard(track, router) {
   const albumId = idFromUri(track.album?.uri);
   const album = track.album?.name && (albumId
@@ -204,7 +214,7 @@ function trackCard(track, router) {
     ]),
     el('div', { class: 'side-now-head' }, [
       el('div', { class: 'side-now-text' }, [
-        el('h2', { class: 'side-now-title', text: track.name }),
+        recoTitle(track),
         el('div', { class: 'side-now-artists' }, artistLinks(track.artists, (id) => router.navigate({ name: 'artist', id }))),
         album ? el('div', { class: 'side-now-album' }, [album]) : null,
       ]),
@@ -244,6 +254,7 @@ function artistCard(artist, router) {
 
 // Page de l'app qui correspond au contexte de lecture, ou null (radio, contexte inconnu).
 function contextRoute(uri) {
+  if (uri === REWIND_SOURCE_URI) return { name: 'rewind' };
   const [scheme, kind, id] = String(uri ?? '').split(':');
   if (scheme !== 'spotify') return null;
   if (uri.endsWith(':collection')) return { name: 'liked' };
@@ -356,9 +367,10 @@ function queueRow(track, index, { menus, toArtist }, onPlay, onRemove) {
 
 async function playQueued(tracks, index) {
   const uris = tracks.slice(index).map((track) => track.uri);
-  const contextUri = player.getState().context?.uri ?? null;
+  const context = player.getState().context;
+  const contextUri = context?.virtual ? null : context?.uri ?? null;
   if (!contextUri) {
-    await player.play({ uris });
+    await player.play({ uris, source: context?.virtual ? { uri: context.uri, name: context.name } : null });
     return;
   }
   try {
@@ -668,6 +680,7 @@ function createOutputBlock() {
     if (output.current) return;
     if (!(await request('audio_output_set', { uid: output.uid }))) notify(OUTPUT_ERROR);
     await refresh();
+    outputChanged();
   }
 
   function togglePicker() {

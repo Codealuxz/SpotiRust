@@ -2,7 +2,7 @@ import { get } from './api.js';
 import { log } from './bridge.js';
 import { el, pickImage } from './dom.js';
 import { icon } from './icons.js';
-import { loadPlaylists, loadFollowedArtists, readSidebarPins, isSidebarPinned, setSidebarPin, readFolders, toggleFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, readRecent, markRecent, orderRecent, contextKey, LIKED_ID, EPISODES_ID } from './library.js';
+import { loadPlaylists, loadFollowedArtists, readSidebarPins, isSidebarPinned, setSidebarPin, readFolders, toggleFolder, moveToFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, readRecent, markRecent, orderRecent, contextKey, LIKED_ID, EPISODES_ID, REWIND_ID } from './library.js';
 import * as player from './player.js';
 import { onBuild, buildOf } from './building.js';
 import { playlistCover } from './thumbs.js';
@@ -21,6 +21,8 @@ const LIKED_NAME = 'Titres likés';
 const LIKED_KIND = 'Playlist';
 const EPISODES_NAME = 'Vos épisodes';
 const EPISODES_KIND = 'Podcasts';
+const REWIND_NAME = 'Rewind Machine';
+const REWIND_KIND = 'Remonter le temps';
 const ARTIST_KIND = 'Artiste';
 const ARTIST_PREFIX = 'artist:';
 const ORDER_STORAGE_KEY = 'spotirust.sidebarOrder';
@@ -29,6 +31,8 @@ const FOLDER_TOKEN = 'folder:';
 const DRAG_THRESHOLD = 6;
 const DRAG_SCROLL_EDGE = 36;
 const DRAG_SCROLL_STEP = 10;
+// Part du haut et du bas d'un dossier qui replace au lieu de ranger dedans.
+const FOLDER_DROP_EDGE = 0.22;
 
 function readOrder() {
   try {
@@ -130,6 +134,14 @@ function episodesItem(router) {
   return node;
 }
 
+// Rewind Machine : une playlist calculée, les titres likés ou rangés un mois choisi.
+function rewindItem(router) {
+  const cover = playlistCover({ id: REWIND_ID, name: REWIND_NAME }, PLAYLIST_THUMB, 'cover nav-thumb');
+  const node = namedItem({ cover, name: REWIND_NAME, kind: REWIND_KIND, onClick: () => router.navigate({ name: REWIND_ID }) });
+  router.menus.rewind(node);
+  return node;
+}
+
 // L'en-tête d'un dossier est mis à jour sur place quand il se plie : le reconstruire lui ferait perdre le focus.
 function folderItem(folder, router) {
   const glyph = el('i', { class: 'nav-glyph', attrs: { 'aria-hidden': 'true' } });
@@ -143,11 +155,11 @@ function folderItem(folder, router) {
   router.menus.folder(node, folder);
   return {
     node,
-    name: folder.name,
+    signature: `${folder.name} ${folder.icon ?? ''}`,
     update(collapsed, size) {
       node.classList.toggle('is-open', !collapsed);
       node.setAttribute('aria-expanded', String(!collapsed));
-      glyph.replaceChildren(icon(collapsed ? 'folder' : 'folderOpen', FOLDER_ICON));
+      glyph.replaceChildren(icon(folder.icon ?? (collapsed ? 'folder' : 'folderOpen'), FOLDER_ICON));
       count.textContent = String(size);
     },
   };
@@ -184,6 +196,8 @@ export async function fillPlaylists(container, router, navItems) {
   navItems.set(LIKED_ID, liked.node);
   const episodes = episodesItem(router);
   navItems.set(EPISODES_ID, episodes);
+  const rewind = rewindItem(router);
+  navItems.set(REWIND_ID, rewind);
   const built = new Map();
   const folderNodes = new Map();
 
@@ -210,7 +224,7 @@ export async function fillPlaylists(container, router, navItems) {
 
   function folderNode(folder, count) {
     let known = folderNodes.get(folder.id);
-    if (known?.name !== folder.name) {
+    if (known?.signature !== `${folder.name} ${folder.icon ?? ''}`) {
       known = folderItem(folder, router);
       folderNodes.set(folder.id, known);
     }
@@ -229,6 +243,8 @@ export async function fillPlaylists(container, router, navItems) {
   }
 
   const heads = new Map();
+  // Playlists rangées dans un dossier ouvert : elles se glissent aussi, pour sortir du dossier.
+  const nested = new Map();
   const draggable = new WeakSet();
   let topTokens = new Set();
   let suppressClick = false;
@@ -241,14 +257,35 @@ export async function fillPlaylists(container, router, navItems) {
     }) ?? null;
   }
 
-  const recentKeyOf = (key) => (key === LIKED_ID || key === EPISODES_ID || key.startsWith(ARTIST_PREFIX) ? key : `playlist:${key}`);
+  const recentKeyOf = (key) => (key === LIKED_ID || key === EPISODES_ID || key === REWIND_ID || key.startsWith(ARTIST_PREFIX) ? key : `playlist:${key}`);
+
+  // Le milieu d'un dossier fermé ou ouvert reçoit la playlist ; ses bords servent à replacer entre deux éléments.
+  function folderUnder(clientY, dragged) {
+    for (const [node, entry] of heads) {
+      if (node === dragged || !entry.token.startsWith(FOLDER_TOKEN) || !node.isConnected) continue;
+      const box = node.getBoundingClientRect();
+      const margin = box.height * FOLDER_DROP_EDGE;
+      if (clientY > box.top + margin && clientY < box.bottom - margin) return node;
+    }
+    return null;
+  }
+
+  function fileInto(key, folderId) {
+    try {
+      moveToFolder(key, folderId);
+      return true;
+    } catch (error) {
+      router.toast?.(error.message);
+      log(`glisser vers un dossier : ${error.message}`);
+      return false;
+    }
+  }
 
   // Haut de la liste : épinglés et dossiers, dans l'ordre choisi. Dessous : le reste, la dernière écoute en tête, déplaçable aussi.
   // Déposé au-dessus d'un épinglé, un élément s'épingle ; un épinglé déposé plus bas se désépingle.
   // C'est l'élément juste au-dessus du point de dépôt qui décide : sous un épinglé (ou tout en haut), il reste ou devient épinglé ;
   // sous un non-épinglé, il est désépinglé.
-  function commitOrder(dragged, before) {
-    const moved = heads.get(dragged).token;
+  function commitOrder(moved, dragged, before) {
     const shownNodes = [...container.children].filter((node) => heads.has(node) && node !== dragged);
     const beforeIndex = before ? shownNodes.indexOf(before) : shownNodes.length;
     const above = beforeIndex > 0 ? heads.get(shownNodes[beforeIndex - 1]).token : null;
@@ -288,14 +325,20 @@ export async function fillPlaylists(container, router, navItems) {
       event.preventDefault();
     }, true);
     node.addEventListener('pointerdown', (start) => {
-      if (start.button !== 0 || !heads.has(node)) return;
+      if (start.button !== 0 || !(heads.has(node) || nested.has(node))) return;
+      const token = heads.get(node)?.token ?? nested.get(node).key;
+      const isFolder = token.startsWith(FOLDER_TOKEN);
       let dragging = false;
       let target = null;
-      const mark = (next) => {
+      let into = null;
+      const mark = (next, folder) => {
         target?.classList.remove('is-drop-before');
+        into?.classList.remove('is-drop-into');
         container.classList.remove('is-drop-end');
-        target = next;
-        if (target) target.classList.add('is-drop-before');
+        target = folder ? null : next;
+        into = folder;
+        if (into) into.classList.add('is-drop-into');
+        else if (target) target.classList.add('is-drop-before');
         else container.classList.add('is-drop-end');
       };
       const onMove = (event) => {
@@ -312,7 +355,7 @@ export async function fillPlaylists(container, router, navItems) {
         const box = scroller.getBoundingClientRect();
         if (event.clientY < box.top + DRAG_SCROLL_EDGE) scroller.scrollTop -= DRAG_SCROLL_STEP;
         else if (event.clientY > box.bottom - DRAG_SCROLL_EDGE) scroller.scrollTop += DRAG_SCROLL_STEP;
-        mark(dropTarget(event.clientY, node));
+        mark(dropTarget(event.clientY, node), isFolder ? null : folderUnder(event.clientY, node));
       };
       const finish = (event) => {
         node.removeEventListener('pointermove', onMove);
@@ -320,14 +363,23 @@ export async function fillPlaylists(container, router, navItems) {
         node.removeEventListener('pointercancel', finish);
         if (!dragging) return;
         const before = target;
+        const folderNodeAt = into;
         target?.classList.remove('is-drop-before');
+        into?.classList.remove('is-drop-into');
         container.classList.remove('is-drop-end', 'is-sorting');
         node.classList.remove('is-dragging');
         node.style.transform = '';
         if (event.type === 'pointerup') {
           suppressClick = true;
           setTimeout(() => { suppressClick = false; }, 0);
-          commitOrder(node, before);
+          const from = nested.get(node)?.folderId ?? null;
+          if (folderNodeAt) {
+            const folderId = heads.get(folderNodeAt).token.slice(FOLDER_TOKEN.length);
+            if (folderId !== from) fileInto(token, folderId);
+            else refresh();
+          } else if (from === null || fileInto(token, null)) {
+            commitOrder(token, node, before);
+          }
         }
       };
       node.addEventListener('pointermove', onMove);
@@ -349,6 +401,7 @@ export async function fillPlaylists(container, router, navItems) {
     const names = new Map([
       [LIKED_ID, LIKED_NAME],
       [EPISODES_ID, EPISODES_NAME],
+      [REWIND_ID, REWIND_NAME],
       ...spotifyPins.map((pin) => [pin.id, pin.name]),
       ...playlists.map((playlist) => [playlist.id, playlist.name]),
       ...artists.map((artist) => [`${ARTIST_PREFIX}${artist.id}`, artist.name]),
@@ -356,6 +409,7 @@ export async function fillPlaylists(container, router, navItems) {
     const nodeOf = (key) => {
       if (key === LIKED_ID) return liked.node;
       if (key === EPISODES_ID) return episodes;
+      if (key === REWIND_ID) return rewind;
       if (artistsByKey.has(key)) return artistNode(artistsByKey.get(key));
       if (spotifyByKey.has(key)) return playlistNode(spotifyByKey.get(key), spotifyItem);
       return playlistNode(playlists.find((playlist) => playlist.id === key));
@@ -366,21 +420,26 @@ export async function fillPlaylists(container, router, navItems) {
     const base = [...names.keys()];
     const byRecent = (keys) => [...keys].sort((first, second) => recentOf(second) - recentOf(first) || base.indexOf(first) - base.indexOf(second));
     const byPin = (keys) => [...keys].sort((first, second) => (first === LIKED_ID ? -1 : pins.indexOf(first)) - (second === LIKED_ID ? -1 : pins.indexOf(second)));
-    const place = (key, nested) => {
+    nested.clear();
+    const place = (key, inFolder = null) => {
       const node = nodeOf(key);
-      node.classList.toggle('is-nested', nested);
+      node.classList.toggle('is-nested', Boolean(inFolder));
+      if (inFolder) {
+        nested.set(node, { key, folderId: inFolder });
+        watchDrag(node);
+      }
       markPinned(node, names.get(key), isPinned(key));
       return node;
     };
     const filed = new Set(folders.flatMap((folder) => folder.playlists));
     const loose = base.filter((key) => !filed.has(key));
     const block = (token, nodes) => ({ token, nodes });
-    const single = (key) => block(key, [place(key, false)]);
+    const single = (key) => block(key, [place(key)]);
     const top = [
       ...byPin(loose.filter(isPinned)).map(single),
       ...folders.map((folder) => {
         const content = byRecent(folder.playlists.filter((id) => names.has(id)));
-        return block(`${FOLDER_TOKEN}${folder.id}`, [folderNode(folder, content.length), ...(folder.collapsed ? [] : content.map((id) => place(id, true)))]);
+        return block(`${FOLDER_TOKEN}${folder.id}`, [folderNode(folder, content.length), ...(folder.collapsed ? [] : content.map((id) => place(id, folder.id)))]);
       }),
     ];
     const custom = readOrder();

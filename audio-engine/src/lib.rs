@@ -9,7 +9,7 @@ mod engine;
 mod hal;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod outputs;
 mod params;
 #[cfg(target_os = "macos")]
@@ -26,9 +26,9 @@ use std::fmt;
 pub use engine::{Engine, METER_BANDS, SOURCE_GAIN};
 pub use params::{Band, MAX_BANDS, Params, Settings};
 #[cfg(target_os = "macos")]
-pub use process::{find_audio_pids, list_audio_processes};
+pub use process::{find_audio_pids, list_audio_processes, other_audio_playing};
 #[cfg(windows)]
-pub use win::{find_audio_pids, restore_app_volume};
+pub use win::{find_audio_pids, other_audio_playing, restore_app_volume};
 
 /// Sur macOS, le tap disparaît avec le processus : il n'y a jamais rien à réparer après un arrêt brutal.
 #[cfg(target_os = "macos")]

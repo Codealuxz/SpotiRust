@@ -91,6 +91,7 @@ const RESUME_MAX_URIS = 200;
 const RESUME_SKIP_TIMEOUT_MS = 6000;
 const TRACK_URI_PATTERN = /^spotify:track:[0-9A-Za-z]{22}$/;
 const ARTIST_URI_PATTERN = /^spotify:artist:[0-9A-Za-z]{22}$/;
+const LIKED_NAME = 'Titres likés';
 const CONTEXT_URI_PATTERN = /^spotify:(?:playlist|album|artist):[0-9A-Za-z]{22}$/;
 const IMAGE_URL_PATTERN = /^https:\/\/[a-z0-9.-]+\.(?:scdn\.co|spotifycdn\.com)\//;
 const CONTEXT_REFUSED = [400, 403, 404];
@@ -111,6 +112,8 @@ const ERROR_EVENTS = ['initialization_error', 'authentication_error', 'account_e
 const resume = readResume();
 // Liste lancée sans playlist derrière (titres likés, radio, file maison) : gardée pour reprendre au même endroit.
 let playedUris = resume?.uris ?? null;
+// Ce que représente une liste jouée sans contexte Spotify (les titres likés lus par l'app) : affiché comme un contexte.
+let playedSource = resume?.source ?? null;
 const state = {
   // « pending » : le titre affiché vient de la session précédente et n'est pas encore chargé dans le lecteur.
   pending: Boolean(resume),
@@ -120,8 +123,9 @@ const state = {
   position: resume?.position ?? 0,
   duration: resume?.duration ?? 0,
   track: resume?.track ?? null,
-  context: resume?.context ?? null,
+  context: resume?.context ?? (resume?.source && resume.uris ? { ...resume.source, virtual: true } : null),
   shuffle: false,
+  nextTrack: null,
   repeat: 'off',
   volume: readStoredVolume(),
   mix: localStorage.getItem(MIX_STORAGE_KEY) === MIX_ON,
@@ -199,6 +203,7 @@ function readResume() {
     track: { uri: stored.uri, linkedUri: null, name: stored.name, artists: cleanArtists(stored.artists), album: { name: isText(stored.album) ? stored.album : '', images: cleanImages(stored.images) } },
     context: CONTEXT_URI_PATTERN.test(stored.contextUri ?? '') ? { uri: stored.contextUri, name: null } : null,
     uris: cleanUris(stored.uris),
+    source: isText(stored.source?.uri) && isText(stored.source?.name) ? { uri: stored.source.uri, name: stored.source.name } : null,
   };
 }
 
@@ -217,6 +222,7 @@ function saveResume() {
     position: Math.round(currentPosition()),
     contextUri: CONTEXT_URI_PATTERN.test(state.context?.uri ?? '') ? state.context.uri : null,
     uris: listHolds(state.track) ? playedUris : null,
+    source: listHolds(state.track) && playedSource ? { uri: playedSource.uri, name: playedSource.name } : null,
   };
   try {
     localStorage.setItem(RESUME_STORAGE_KEY, JSON.stringify(snapshot));
@@ -700,14 +706,20 @@ function applySdkState(sdkState) {
     artists: current.artists ?? [],
     album: current.album ?? null,
   };
-  mix.nextUri = sdkState.track_window?.next_tracks?.[0]?.uri ?? null;
+  const upcoming = sdkState.track_window?.next_tracks?.[0] ?? null;
+  mix.nextUri = upcoming?.uri ?? null;
+  state.nextTrack = upcoming && { uri: upcoming.uri, name: upcoming.name, artists: upcoming.artists ?? [] };
   if (state.mix) {
     fetchTempo(current?.uri);
     fetchTempo(mix.nextUri);
   }
   const contextUri = sdkState.context?.uri ?? null;
   const contextName = sdkState.context?.metadata?.context_description ?? sdkState.context?.metadata?.name ?? null;
-  state.context = contextUri && { uri: contextUri, name: typeof contextName === 'string' && contextName ? contextName : null };
+  const likedContext = Boolean(contextUri?.endsWith(':collection'));
+  state.context = contextUri && { uri: contextUri, name: typeof contextName === 'string' && contextName ? contextName : likedContext ? LIKED_NAME : null };
+  if (!CONTEXT_URI_PATTERN.test(contextUri ?? '') && !likedContext) {
+    state.context = playedSource && listHolds(state.track) ? { ...playedSource, virtual: true } : null;
+  }
   lastSync = performance.now();
   followTrackChange();
   if (state.paused && (mix.fade < 1 || mix.stage) && !changingTrack()) cancelFade();
@@ -872,13 +884,14 @@ export function onPlayRequest(listener) {
   return () => playRequests.delete(listener);
 }
 
-export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null } = {}) {
+export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
   activateIfNeeded();
   for (const listener of playRequests) listener(contextUri);
   mix.skipRequested = true;
   // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
   peek.overridden = peek.active;
   playedUris = contextUri ? null : cleanUris(uris);
+  playedSource = contextUri ? null : source;
   const body = {};
   if (contextUri) body.context_uri = contextUri;
   if (uris) body.uris = uris;
@@ -1210,7 +1223,7 @@ async function resumePending() {
   }
   const offsetUri = playedUris?.find((uri) => uri === track.uri || uri === track.linkedUri) ?? null;
   const uris = offsetUri ? playedUris : [track.uri];
-  await play({ uris, offsetUri: offsetUri ?? track.uri, positionMs });
+  await play({ uris, offsetUri: offsetUri ?? track.uri, positionMs, source: offsetUri ? playedSource : null });
   log(`reprise : ${offsetUri ? `dans sa liste de ${uris.length} titres` : 'titre seul, aucune liste gardée'}`);
 }
 
@@ -1313,8 +1326,22 @@ export async function next() {
   else await sdkPlayer.nextTrack();
 }
 
+let previousInterceptor = null;
+
+// Un module peut prendre la main sur « précédent » : il renvoie vrai quand il s'en est chargé.
+export function interceptPrevious(handler) {
+  previousInterceptor = handler;
+}
+
 export async function previous() {
   if (peek.active) return;
+  if (previousInterceptor && !state.pending) {
+    try {
+      if (await previousInterceptor()) return;
+    } catch (error) {
+      log(`précédent : reprise de la reco refusée (${error.status ?? error.name})`);
+    }
+  }
   wentBackAt = performance.now();
   mix.skipRequested = true;
   if (!sdkPlayer) return;

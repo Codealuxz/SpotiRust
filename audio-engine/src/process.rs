@@ -51,6 +51,26 @@ pub fn list_audio_processes() -> Result<Vec<AudioProcess>, EngineError> {
     Ok(hal::audio_processes()?.into_iter().map(describe).collect())
 }
 
+// Services du système toujours ouverts sur la sortie, sans son à eux.
+const SYSTEM_AUDIO_PREFIXES: [&str; 2] = ["com.apple.audio.", "com.apple.coreaudio"];
+
+/// Autres processus dont la sortie ou le micro tourne (PID, identifiant, sortie active, micro actif), hors l'app `app_pid`
+/// et ses services WebKit. Une sortie ouverte n'est pas forcément audible : certaines apps la gardent ouverte en silence.
+/// `None` si Core Audio ne sait pas répondre (macOS avant 14.4).
+pub fn other_audio_playing(app_pid: i32) -> Option<Vec<(i32, String, bool, bool)>> {
+    let processes = hal::audio_processes().ok()?;
+    let mut own = find_audio_pids(app_pid);
+    own.extend([app_pid, std::process::id() as i32]);
+    Some(
+        processes
+            .into_iter()
+            .filter(|process| (process.is_playing || process.is_recording) && process.pid > 1 && !own.contains(&process.pid))
+            .filter(|process| !SYSTEM_AUDIO_PREFIXES.iter().any(|prefix| process.bundle_id.starts_with(prefix)))
+            .map(|process| (process.pid, process.bundle_id, process.is_playing, process.is_recording))
+            .collect(),
+    )
+}
+
 /// PID des processus qui rendent le son de l'app `app_pid` : l'app elle-même (sauf si c'est elle qui héberge
 /// le moteur), ses enfants, et les services (WebKit) dont elle est responsable. Vide si rien n'est trouvé ou si Core Audio ne répond pas.
 pub fn find_audio_pids(app_pid: i32) -> Vec<i32> {

@@ -18,7 +18,7 @@ use objc2_core_audio::{
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyProcessObjectList,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown, kAudioProcessPropertyBundleID,
-    kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
+    kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID, kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey,
     kAudioSubTapUIDKey, kAudioTapPropertyFormat, kAudioTapPropertyUID,
 };
 use objc2_core_audio_types::AudioStreamBasicDescription;
@@ -44,6 +44,7 @@ type Callback = Box<dyn Fn() + Send + Sync>;
 pub(crate) unsafe trait PlainData: Copy {}
 unsafe impl PlainData for u32 {}
 unsafe impl PlainData for i32 {}
+unsafe impl PlainData for f32 {}
 unsafe impl PlainData for f64 {}
 unsafe impl PlainData for usize {}
 unsafe impl PlainData for AudioStreamBasicDescription {}
@@ -72,7 +73,22 @@ pub(crate) fn read_qualified<T: PlainData, Q: PlainData>(
     qualifier: Option<&Q>,
     call: &'static str,
 ) -> Result<T, EngineError> {
-    let address = address(selector, scope);
+    read_at(address(selector, scope), qualifier, object, call)
+}
+
+/// Propriété d'un canal précis (1 = gauche, 2 = droite) : certaines sorties n'ont pas de volume principal.
+pub(crate) fn read_element<T: PlainData>(
+    object: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    element: u32,
+    call: &'static str,
+) -> Result<T, EngineError> {
+    let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: element };
+    read_at(address, None::<&u32>, object, call)
+}
+
+fn read_at<T: PlainData, Q: PlainData>(address: AudioObjectPropertyAddress, qualifier: Option<&Q>, object: AudioObjectID, call: &'static str) -> Result<T, EngineError> {
     let mut value = MaybeUninit::<T>::zeroed();
     let mut size = size_of::<T>() as u32;
     let (qualifier_size, qualifier) = match qualifier {
@@ -140,6 +156,7 @@ pub(crate) struct ProcessObject {
     pub(crate) pid: i32,
     pub(crate) bundle_id: String,
     pub(crate) is_playing: bool,
+    pub(crate) is_recording: bool,
 }
 
 pub(crate) fn audio_processes() -> Result<Vec<ProcessObject>, EngineError> {
@@ -152,7 +169,8 @@ pub(crate) fn audio_processes() -> Result<Vec<ProcessObject>, EngineError> {
             .map(|bundle_id| bundle_id.to_string())
             .unwrap_or_default();
         let is_playing = read::<u32>(object, kAudioProcessPropertyIsRunningOutput, global, "activité du processus audio").ok()? != 0;
-        Some(ProcessObject { pid, bundle_id, is_playing })
+        let is_recording = read::<u32>(object, kAudioProcessPropertyIsRunningInput, global, "micro du processus audio").is_ok_and(|value| value != 0);
+        Some(ProcessObject { pid, bundle_id, is_playing, is_recording })
     };
     Ok(objects.into_iter().filter_map(describe).collect())
 }

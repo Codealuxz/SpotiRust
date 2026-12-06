@@ -40,6 +40,13 @@
 .menu-item:focus .menu-trail.is-check .icon { transform: none; }
 
 .menu-separator { height: 1px; margin: 4px 10px; background: var(--line); }
+.menu-search { position: sticky; top: -6px; z-index: 2; display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 9px; margin: -6px -6px 2px; padding: 10px 16px 8px; background: var(--raised); color: var(--muted); box-shadow: 0 1px 0 var(--line); cursor: text; animation: menu-item-in 280ms var(--ease) backwards; }
+.menu-search:focus-within { color: var(--text); }
+.menu-search-input { width: 100%; min-width: 0; padding: 4px 0; border: 0; background: none; color: var(--text); font: inherit; font-size: 13.5px; outline: none; }
+.menu-search-input::placeholder { color: var(--faint); }
+.menu-search-input::-webkit-search-cancel-button { display: none; }
+.menu-item[hidden] { display: none; }
+.menu.is-searching .menu-heading, .menu.is-searching .menu-separator { display: none; }
 .menu-heading { padding: 8px 10px 4px; font-size: 12px; font-weight: 600; color: var(--muted); animation: menu-item-in 280ms var(--ease) backwards; }
 
 /* Retour de succès : discret, centré au-dessus de la barre de lecture. Le toast reste réservé aux erreurs. */
@@ -223,7 +230,7 @@
 @keyframes menu-pop { 0% { transform: scale(0.5); } 60% { transform: scale(1.2); } 100% { transform: scale(1); } }
 
 @media (prefers-reduced-motion: reduce) {
-  .menu, .menu-item, .menu-heading, .menu-trail.is-check, .menu-notice-pill, .menu-notice-pill .icon, .save-button.is-on .icon, .dialog, .dialog-veil, .library-button.is-on .icon, .list-status.is-busy { animation: none; }
+  .menu, .menu-item, .menu-heading, .menu-search, .menu-trail.is-check, .menu-notice-pill, .menu-notice-pill .icon, .save-button.is-on .icon, .dialog, .dialog-veil, .library-button.is-on .icon, .list-status.is-busy { animation: none; }
   .menu, .menu-item, .menu-item::before, .menu-icon, .menu-icon .icon, .menu-trail .icon, .menu-notice-pill, .nav-pin { transition: none; }
 }
 

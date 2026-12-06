@@ -32,7 +32,9 @@ const CUSTOM_BG_LUMA = 0.03;
 const CUSTOM_LIFTS = { bg: 0, panel: 0.05, raised: 0.09, line: 0.14 };
 const CUSTOM_TINT_SHARE = 0.45;
 
-const DEFAULT_THEME = { accent: ACCENTS[0].color, base: BASES[0].id, baseColor: null };
+const DEFAULT_THEME = { accent: ACCENTS[0].color, base: BASES[0].id, baseColor: null, fromCover: false };
+// Couleurs tirées de la pochette en cours, posées par-dessus le thème choisi tant que l'option est active.
+let coverColors = null;
 
 const isBase = (id, baseColor) => BASES.some((base) => base.id === id) || (id === CUSTOM_BASE && Boolean(baseColor));
 
@@ -46,6 +48,7 @@ export function readTheme() {
       accent: HEX.test(stored?.accent ?? '') ? stored.accent.toLowerCase() : DEFAULT_THEME.accent,
       base: isBase(stored?.base, baseColor) ? stored.base : DEFAULT_THEME.base,
       baseColor,
+      fromCover: stored?.fromCover === true,
     };
   } catch {
     return { ...DEFAULT_THEME };
@@ -66,13 +69,20 @@ function customBase(color) {
 
 export const baseOf = (theme) => (theme.base === CUSTOM_BASE && theme.baseColor ? customBase(theme.baseColor) : BASES.find((base) => base.id === theme.base) ?? BASES[0]);
 
-export function applyTheme(theme = readTheme()) {
+export function applyTheme(stored = readTheme()) {
+  const theme = stored.fromCover && coverColors ? { ...stored, accent: coverColors.accent, base: CUSTOM_BASE, baseColor: coverColors.base } : stored;
   const base = baseOf(theme);
   const luminance = luminanceOf(channelsOf(theme.accent));
   const style = document.documentElement.style;
   style.setProperty('--accent', theme.accent);
   style.setProperty('--accent-ink', luminance > INK_SWITCH ? DARK_INK : LIGHT_INK);
   for (const name of ['bg', 'panel', 'raised', 'line']) style.setProperty(`--${name}`, base[name]);
+}
+
+export function setCoverColors(colors) {
+  coverColors = colors && HEX.test(colors.accent) && HEX.test(colors.base) ? colors : null;
+  const theme = readTheme();
+  if (theme.fromCover) applyTheme(theme);
 }
 
 export function writeTheme(patch) {

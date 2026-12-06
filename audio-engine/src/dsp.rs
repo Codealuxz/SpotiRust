@@ -64,6 +64,18 @@ const VINYL_GATE_SECONDS: f32 = 0.08;
 const LIMITER_LOOKAHEAD_SECONDS: f32 = 0.002;
 const LIMITER_RELEASE_SECONDS: f32 = 0.25;
 
+// Normalisation : niveau moyen visé, mesuré sur quelques secondes, et écart rattrapé au plus fort réglage.
+// La hausse est bornée plus bas que la baisse : remonter un titre doux fait travailler le limiteur sur ses crêtes.
+const LEVEL_TARGET_DB: f32 = -16.0;
+const LEVEL_MAX_BOOST_DB: f32 = 9.0;
+const LEVEL_MAX_CUT_DB: f32 = 14.0;
+const LEVEL_WINDOW_SECONDS: f32 = 3.0;
+const LEVEL_FALL_SECONDS: f32 = 2.0;
+const LEVEL_RISE_SECONDS: f32 = 6.0;
+// Sous ce niveau (silence, fondu), le gain reste où il est au lieu de remonter le souffle.
+const LEVEL_GATE_DB: f32 = -45.0;
+// La mesure ignore l'extrême grave, qui pèse beaucoup en énergie et peu à l'oreille.
+const LEVEL_DETECTOR_HZ: f32 = 150.0;
 const UNPANNED: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
 
 #[derive(Clone, Copy)]
@@ -442,6 +454,70 @@ impl Limiter {
     }
 }
 
+/// Niveleur lent : le gain suit le niveau moyen sur plusieurs secondes, si bien qu'il ne touche ni aux attaques
+/// ni aux nuances d'un titre, seulement à l'écart de volume d'un titre à l'autre.
+struct Leveler {
+    bass: f32,
+    bass_coefficient: f32,
+    power: f32,
+    // Part de la fenêtre déjà remplie : corrige la mesure au démarrage, quand la moyenne part de zéro.
+    weight: f32,
+    power_coefficient: f32,
+    gain_db: f32,
+    gain: f32,
+    fall: f32,
+    rise: f32,
+}
+
+impl Leveler {
+    fn new(sample_rate: f32) -> Self {
+        let block_rate = sample_rate / BLOCK_FRAMES as f32;
+        let per_block = |seconds: f32| 1.0 - (-1.0 / (seconds * block_rate)).exp();
+        Self {
+            bass: 0.0,
+            bass_coefficient: 1.0 - (-std::f32::consts::TAU * LEVEL_DETECTOR_HZ / sample_rate).exp(),
+            power: 0.0,
+            weight: 0.0,
+            power_coefficient: 1.0 - (-1.0 / (LEVEL_WINDOW_SECONDS * sample_rate)).exp(),
+            gain_db: 0.0,
+            gain: 1.0,
+            fall: per_block(LEVEL_FALL_SECONDS),
+            rise: per_block(LEVEL_RISE_SECONDS),
+        }
+    }
+
+    fn process(&mut self, frame: [f64; 2]) -> [f64; 2] {
+        let mono = ((frame[0] + frame[1]) * 0.5) as f32;
+        self.bass += (mono - self.bass) * self.bass_coefficient;
+        let heard = mono - self.bass;
+        self.power += (heard * heard - self.power) * self.power_coefficient;
+        self.weight += (1.0 - self.weight) * self.power_coefficient;
+        let gain = f64::from(self.gain);
+        frame.map(|sample| sample * gain)
+    }
+
+    fn update(&mut self, strength: f32) {
+        let wanted = if strength == 0.0 {
+            0.0
+        } else {
+            let level_db = 10.0 * (self.power / self.weight.max(f32::EPSILON)).max(1e-12).log10();
+            if level_db < LEVEL_GATE_DB {
+                return;
+            }
+            (LEVEL_TARGET_DB - level_db).clamp(-LEVEL_MAX_CUT_DB * strength, LEVEL_MAX_BOOST_DB * strength)
+        };
+        let rate = if wanted < self.gain_db { self.fall } else { self.rise };
+        self.gain_db += (wanted - self.gain_db) * rate;
+        self.gain = 10f32.powf(self.gain_db / 20.0);
+    }
+
+    fn clear(&mut self) {
+        self.bass = 0.0;
+        self.power = 0.0;
+        self.weight = 0.0;
+    }
+}
+
 struct Punch {
     low: [f32; 2],
     low_coefficient: f32,
@@ -619,6 +695,7 @@ pub struct Processor {
     width: Smoothed,
     vinyl_amount: Smoothed,
     vinyl: Vinyl,
+    leveler: Leveler,
     limiter: Limiter,
     // Un effet dosé à zéro n'est pas calculé ; ses lignes à retard sont vidées une fois en s'arrêtant.
     reverb_live: bool,
@@ -658,6 +735,7 @@ impl Processor {
             width: per_block(0.0),
             vinyl_amount: per_block(0.0),
             vinyl: Vinyl::new(sample_rate),
+            leveler: Leveler::new(sample_rate),
             limiter: Limiter::new(sample_rate),
             reverb_live: false,
             echo_live: false,
@@ -689,9 +767,9 @@ impl Processor {
         }
         self.block_position = (self.block_position + 1) % BLOCK_FRAMES;
 
-        let mut frame = [left, right].map(|sample| {
+        let mut frame = self.leveler.process([left, right].map(|sample| {
             if sample.is_finite() { f64::from(sample.clamp(-INPUT_LIMIT, INPUT_LIMIT)) } else { 0.0 }
-        });
+        }));
         for band in &mut self.bands[..self.layout_count] {
             frame = band.process(frame);
         }
@@ -752,6 +830,7 @@ impl Processor {
     }
 
     fn update_block(&mut self) {
+        self.leveler.update(self.target.normalize);
         self.update_equalizer();
         if self.bass_db.advance() {
             if self.bass_db.value == 0.0 {
@@ -820,6 +899,7 @@ impl Processor {
         self.echo.clear();
         self.reverb.clear();
         self.limiter.clear();
+        self.leveler.clear();
     }
 }
 
@@ -898,6 +978,28 @@ mod tests {
 
         assert!(at_100_hz.abs() < 0.5, "gain à 100 Hz : {at_100_hz} dB");
         assert!(at_5_khz < -40.0, "gain à 5 kHz : {at_5_khz} dB");
+    }
+
+    #[test]
+    fn normalize_brings_quiet_and_loud_tracks_closer() {
+        let tone = |amplitude: f32| move |index: usize| amplitude * (index as f32 * std::f32::consts::TAU * 1_000.0 / SAMPLE_RATE).sin();
+        let settled_peak = |normalize: f32, amplitude: f32| {
+            let mut processor = processor(&Params { normalize, ..Params::default() });
+            let signal = tone(amplitude);
+            let frames = (SAMPLE_RATE * 40.0) as usize;
+            (0..frames).map(|index| processor.process(signal(index), signal(index)).0.abs()).skip(frames - 4_800).fold(0.0, f32::max)
+        };
+        let spread = |normalize: f32| settled_peak(normalize, 0.5) / settled_peak(normalize, 0.05);
+        assert!((spread(0.0) - 10.0).abs() < 0.2, "sans normalisation : {}", spread(0.0));
+        assert!(spread(1.0) < 3.0, "normalisé : {}", spread(1.0));
+        assert!(spread(0.66) < spread(0.33), "le réglage fort rattrape plus");
+    }
+
+    #[test]
+    fn normalize_leaves_silence_silent() {
+        let mut processor = processor(&Params { normalize: 1.0, ..Params::default() });
+        let peak = (0..(SAMPLE_RATE * 10.0) as usize).map(|_| processor.process(1e-5, 1e-5).0.abs()).fold(0.0, f32::max);
+        assert!(peak < 2e-5, "silence remonté : {peak}");
     }
 
     #[test]
@@ -985,6 +1087,7 @@ mod tests {
             vinyl: 1.0,
             vinyl_speed: 4.0,
             vinyl_volume: 1.0,
+            normalize: 1.0,
             bands,
         };
         let mut processor = processor(&params);

@@ -1,9 +1,14 @@
 import { initUpdates } from './update.js';
+import { initOutputEq } from './output-eq.js';
 import { initDesk } from './desk.js';
 import { openPalette } from './palette.js';
 import { initListenbrainz } from './listenbrainz.js';
 import { scheduleMixes } from './mixes.js';
 import { initRoulette } from './roulette.js';
+import { initOutputPause } from './output-pause.js';
+import { initMediaPause } from './media-pause.js';
+import { initCoverTheme } from './cover-theme.js';
+import { initSmartShuffle, cycleShuffle, isSmartShuffle, isRecommended, onSmartShuffle, shuffleLabel, paintRecoTitle } from './smart-shuffle.js';
 import { loadSmart, scheduleSmartSync } from './smart.js';
 import { request, send, on, log } from './bridge.js';
 import { el, clear, formatDuration, artistNames, cover, fuse } from './dom.js';
@@ -35,13 +40,14 @@ const MAIN_NAV = [
   { name: 'albums', label: 'Albums', icon: 'disc' },
 ];
 const ROUTE_STORAGE_KEY = 'spotirust.lastRoute';
-const PLAIN_ROUTES = ['home', 'liked', 'episodes', 'playlists', 'albums', 'artists', 'shows', 'settings', 'profile', 'recent', 'retro', 'stats'];
+const PLAIN_ROUTES = ['home', 'liked', 'episodes', 'playlists', 'albums', 'artists', 'shows', 'settings', 'profile', 'recent', 'retro', 'stats', 'rewind'];
 const ENTITY_ROUTES = ['playlist', 'album', 'artist', 'show'];
 const ROUTE_ID_PATTERN = /^[0-9A-Za-z]{22}$/;
 const HOME_ROUTE = { name: 'home' };
 const CARD_LOGO = 56;
 const BRAND_LOGO = 24;
 const NOW_COVER = 56;
+const NOW_SPARK = 15;
 const SAVE_ICON = 24;
 const VOLUME_STEP = 0.1;
 const NEW_LABEL = 'Créer une playlist ou un dossier';
@@ -332,7 +338,8 @@ function buildPlayerBar(router, extraControls) {
   const nowArtist = el('div', { class: 'now-artist' });
   let shownTrack = null;
   const save = router.menus.saveButton(() => shownTrack, { className: 'control', size: SAVE_ICON });
-  const shuffle = controlButton('shuffle', 'Lecture aléatoire', () => player.setShuffle(!player.getState().shuffle));
+  const shuffle = controlButton('shuffle', 'Lecture aléatoire', cycleShuffle);
+  shuffle.append(el('span', { class: 'control-spark', attrs: { 'aria-hidden': 'true' } }, [icon('sparkle', 9)]));
   const previous = controlButton('previous', 'Titre précédent', player.previous);
   const toggle = controlButton('play', 'Lecture', player.toggle, 'is-primary');
   const next = controlButton('next', 'Titre suivant', player.next);
@@ -382,7 +389,7 @@ function buildPlayerBar(router, extraControls) {
     shownTrack = track ?? null;
     shownUri = track?.uri ?? null;
     fuse(nowCover, track ? cover(track.album?.images, NOW_COVER) : el('div', { class: 'cover' }), { flip: true, reverse: player.wentBack() });
-    nowName.textContent = track?.name ?? '';
+    paintRecoTitle(nowName, track?.name ?? '', Boolean(track && isRecommended(track.uri)), NOW_SPARK);
     nowName.classList.remove('now-swap');
     void nowName.offsetWidth;
     nowName.classList.add('now-swap');
@@ -403,7 +410,7 @@ function buildPlayerBar(router, extraControls) {
     if ((state.track?.uri ?? null) !== shownUri) showTrack(state.track);
     if (!state.track) {
       const message = state.error ? PLAYER_MESSAGES[state.error] ?? 'Erreur du lecteur.' : state.ready ? 'Choisis un titre pour lancer la lecture.' : 'Connexion du lecteur…';
-      nowName.textContent = message;
+      paintRecoTitle(nowName, message, false);
     }
     if (state.paused !== shownPaused) {
       shownPaused = state.paused;
@@ -428,11 +435,19 @@ function buildPlayerBar(router, extraControls) {
     if (!seek.node.classList.contains('is-dragging')) elapsed.textContent = formatDuration(heard ?? position);
     total.textContent = formatDuration(state.duration);
     volume.set(state.volume);
-    shuffle.classList.toggle('is-on', state.shuffle);
+    paintShuffle();
     repeat.classList.toggle('is-on', state.repeat !== 'off');
     repeat.classList.toggle('is-track', state.repeat === 'track');
     for (const button of [shuffle, previous, toggle, next, repeat]) button.disabled = !state.ready || !state.track;
   };
+  function paintShuffle() {
+    const label = shuffleLabel();
+    shuffle.classList.toggle('is-on', player.getState().shuffle);
+    shuffle.classList.toggle('is-smart', isSmartShuffle());
+    shuffle.title = label;
+    shuffle.setAttribute('aria-label', label);
+  }
+  onSmartShuffle(paintShuffle);
   player.subscribe(showPlayer);
   player.onTick(showPlayer);
 
@@ -570,6 +585,11 @@ function renderShell() {
   loadSmart().then(scheduleSmartSync, report);
   scheduleMixes();
   initRoulette();
+  initSmartShuffle();
+  initOutputPause();
+  initMediaPause();
+  initCoverTheme();
+  initOutputEq();
   const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings', tab: 'sound', page: EFFECTS_PAGE }) });
   shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons])]);
   app.append(titlebar(), el('div', { class: 'history' }, [goBack, goForward]), shell);

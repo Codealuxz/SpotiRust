@@ -47,6 +47,9 @@ const PLAYLIST_URL_PATTERN = new RegExp(`^https://open\\.spotify\\.com/(?:intl-[
 
 export const LIKED_ID = 'liked';
 export const EPISODES_ID = 'episodes';
+export const REWIND_ID = 'rewind';
+// Rewind Machine joue une liste de titres sans contexte Spotify : cette adresse maison la désigne.
+export const REWIND_SOURCE_URI = 'spotirust:rewind';
 const ARTIST_KEY_PATTERN = new RegExp(`^artist:${PLAYLIST_ID}$`);
 const FOLLOWED_PAGE = 50;
 const MAX_FOLLOWED_PAGES = 10;
@@ -362,7 +365,7 @@ export function readSidebarPins() {
   return [...new Set(ids.filter(isPinKey))].slice(0, MAX_SIDEBAR_PINS);
 }
 
-const isPinKey = (id) => typeof id === 'string' && (PLAYLIST_ID_PATTERN.test(id) || ARTIST_KEY_PATTERN.test(id) || id === EPISODES_ID);
+const isPinKey = (id) => typeof id === 'string' && (PLAYLIST_ID_PATTERN.test(id) || ARTIST_KEY_PATTERN.test(id) || id === EPISODES_ID || id === REWIND_ID);
 
 // « Titres likés » est épinglé tant que l'utilisateur n'a pas choisi le contraire.
 const isLikedPinned = () => localStorage.getItem(LIKED_PIN_STORAGE_KEY) !== LIKED_UNPINNED;
@@ -437,13 +440,14 @@ export function orderRecent(keys) {
 
 // Clé de page d'une route, si elle a sa place dans la liste latérale.
 export function routeKey(route) {
-  if (route?.name === LIKED_ID || route?.name === EPISODES_ID) return route.name;
+  if (route?.name === LIKED_ID || route?.name === EPISODES_ID || route?.name === REWIND_ID) return route.name;
   if ((route?.name === 'playlist' || route?.name === 'artist') && PLAYLIST_ID_PATTERN.test(route.id ?? '')) return `${route.name}:${route.id}`;
   return null;
 }
 
 // Clé de page de ce qui joue : playlist, artiste, titres likés ou épisodes enregistrés.
 export function contextKey(uri) {
+  if (uri === REWIND_SOURCE_URI) return REWIND_ID;
   const parts = typeof uri === 'string' ? uri.split(':') : [];
   if (parts[0] !== 'spotify') return null;
   if ((parts[1] === 'playlist' || parts[1] === 'artist') && PLAYLIST_ID_PATTERN.test(parts[2] ?? '')) return `${parts[1]}:${parts[2]}`;
@@ -461,8 +465,16 @@ function readStored(key, label) {
   }
 }
 
-const isListId = (id) => id === LIKED_ID || (typeof id === 'string' && PLAYLIST_ID_PATTERN.test(id));
+const isListId = (id) => id === LIKED_ID || id === REWIND_ID || (typeof id === 'string' && PLAYLIST_ID_PATTERN.test(id));
 const isValidFolder = (entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string' && FOLDER_ID_PATTERN.test(entry.id) && typeof entry.name === 'string' && Array.isArray(entry.playlists);
+
+// Icônes proposées pour un dossier, avec leur nom : sans choix, le dossier garde l'icône de dossier qui s'ouvre.
+export const FOLDER_ICONS = [
+  ['disc', 'Disque'], ['heartFilled', 'Cœur'], ['headphones', 'Casque'], ['radio', 'Radio'], ['mix', 'Mix'], ['sparkle', 'Étincelle'],
+  ['moon', 'Lune'], ['podcast', 'Podcast'], ['globe', 'Monde'], ['home', 'Maison'], ['user', 'Personne'], ['chart', 'Graphique'],
+  ['lyrics', 'Paroles'], ['speaker', 'Enceinte'], ['dice', 'Dé'],
+];
+const isFolderIcon = (name) => FOLDER_ICONS.some(([id]) => id === name);
 
 function cleanFolderName(name) {
   const cleaned = String(name).trim().slice(0, MAX_FOLDER_NAME);
@@ -483,6 +495,7 @@ export function readFolders() {
       id: entry.id,
       name: entry.name.trim().slice(0, MAX_FOLDER_NAME),
       collapsed: entry.collapsed === true,
+      icon: isFolderIcon(entry.icon) ? entry.icon : null,
       playlists: entry.playlists.filter((id) => isListId(id) && !placed.has(id) && placed.add(id)).slice(0, MAX_FOLDER_ITEMS),
     }));
 }
@@ -513,6 +526,10 @@ function changeFolder(id, change) {
 
 export const renameFolder = (id, name) => changeFolder(id, (folder) => {
   folder.name = cleanFolderName(name);
+});
+
+export const setFolderIcon = (id, name) => changeFolder(id, (folder) => {
+  folder.icon = isFolderIcon(name) ? name : null;
 });
 
 export const toggleFolder = (id) => changeFolder(id, (folder) => {

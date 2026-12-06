@@ -178,6 +178,8 @@ pub struct FxRequest {
     vinyl_speed: f32,
     #[serde(default = "unit")]
     vinyl_volume: f32,
+    #[serde(default)]
+    normalize: f32,
     bands: Vec<FxBand>,
 }
 
@@ -200,6 +202,7 @@ impl FxRequest {
             vinyl: self.vinyl,
             vinyl_speed: self.vinyl_speed,
             vinyl_volume: self.vinyl_volume,
+            normalize: self.normalize,
             bands: self
                 .bands
                 .iter()
@@ -535,8 +538,13 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                 self.model = Model::Failed;
             }
             Command::Spin(spin, seconds) => {
-                if let Some(running) = &self.running {
-                    running.engine.spin(spin, seconds);
+                let label = if spin == Spin::Up { "démarrage" } else { "freinage" };
+                match &self.running {
+                    Some(running) => {
+                        eprintln!("[fx] platine : {label} ({seconds:.1} s)");
+                        running.engine.spin(spin, seconds);
+                    }
+                    None => eprintln!("[fx] platine : {label} ignoré, moteur arrêté"),
                 }
             }
             // Sans moteur en marche, il n'y a rien à superposer : la page retombe sur un fondu simple.

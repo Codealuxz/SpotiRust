@@ -79,6 +79,7 @@ dependencies = [
  "rtrb",
  "wasapi",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -2745,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "spotirust"
-version = "1.1.0"
+version = "1.3.0"
 dependencies = [
  "audiofx",
  "block2",

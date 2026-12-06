@@ -26,7 +26,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 55] = [
+const ASSETS: [Asset; 63] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -47,11 +47,19 @@ const ASSETS: [Asset; 55] = [
     Asset { path: "/mini.html", file: "mini.html", content_type: HTML, embedded: include_str!("../ui/mini.html") },
     Asset { path: "/mini.css", file: "mini.css", content_type: CSS, embedded: include_str!("../ui/mini.css") },
     Asset { path: "/js/mini.js", file: "js/mini.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mini.js") },
+    Asset { path: "/js/mix-art.js", file: "js/mix-art.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mix-art.js") },
+    Asset { path: "/js/media-pause.js", file: "js/media-pause.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/media-pause.js") },
     Asset { path: "/js/mixes.js", file: "js/mixes.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mixes.js") },
     Asset { path: "/js/roulette.js", file: "js/roulette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/roulette.js") },
     Asset { path: "/js/excluded.js", file: "js/excluded.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/excluded.js") },
     Asset { path: "/js/building.js", file: "js/building.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/building.js") },
     Asset { path: "/js/liked-library.js", file: "js/liked-library.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/liked-library.js") },
+    Asset { path: "/js/smart-shuffle.js", file: "js/smart-shuffle.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/smart-shuffle.js") },
+    Asset { path: "/js/rewind.js", file: "js/rewind.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/rewind.js") },
+    Asset { path: "/js/cover-theme.js", file: "js/cover-theme.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/cover-theme.js") },
+    Asset { path: "/js/output-eq.js", file: "js/output-eq.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/output-eq.js") },
+    Asset { path: "/js/sleep-timer.js", file: "js/sleep-timer.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/sleep-timer.js") },
+    Asset { path: "/js/output-pause.js", file: "js/output-pause.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/output-pause.js") },
     Asset { path: "/js/palette.js", file: "js/palette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/palette.js") },
     Asset { path: "/js/thermal.js", file: "js/thermal.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/thermal.js") },
     Asset { path: "/js/dom.js", file: "js/dom.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/dom.js") },

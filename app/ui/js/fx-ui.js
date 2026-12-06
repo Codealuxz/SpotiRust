@@ -1,8 +1,11 @@
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
+import { outputPauseEnabled, setOutputPause } from './output-pause.js';
+import { mediaPauseEnabled, setMediaPause } from './media-pause.js';
+import { outputEqEnabled, setOutputEq, knownOutputs, outputCurve, setOutputCurve, onOutputEq, refreshOutputs } from './output-eq.js';
 import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, openDownload } from './update.js';
-import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset } from './fx.js';
+import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset, eqPresetCurve, NORMALIZE_LEVELS, getNormalize, setNormalize } from './fx.js';
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
 import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
 import { readToastPrefs, writeToastPrefs, previewToast } from './toast.js';
@@ -322,7 +325,7 @@ function buildPanel(openSettings) {
     el('div', { class: 'fx-panel-head' }, [el('span', { class: 'fx-panel-title', text: 'Effets' }), el('span', { class: 'fx-panel-tools' }, [edit, resetButton('fx-icon-button fx-reset', [icon('reset', 15)])])]),
     grid,
     editor,
-    el('div', { class: 'fx-panel-foot' }, [blockedNote, link]),
+    el('div', { class: 'fx-panel-foot' }, [blockedNote, el('div', { class: 'fx-panel-foot-row' }, [link, mixPicker(openSettings)])]),
   ]);
 
   function save() {
@@ -397,7 +400,8 @@ function createPanelController(button, onOpenSettings) {
       close({ refocus: true });
     };
     const onPointer = (event) => {
-      if (!node.contains(event.target) && !button.contains(event.target)) close();
+      // Le menu des mix s'ouvre hors du panneau : y choisir un mix ne doit pas le fermer.
+      if (!node.contains(event.target) && !button.contains(event.target) && !event.target.closest?.('[role="menu"]')) close();
     };
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('pointerdown', onPointer, true);
@@ -648,7 +652,94 @@ function playbackPage() {
   const speedCard = section('Vitesse', [speed.node, el('div', { class: 'fx-chips', attrs: { role: 'group', 'aria-label': 'Vitesses courantes' } }, steps)], { className: 'is-big-dial' });
   const optionsCard = section('Options', [switchRow(processing, PROCESSING_HINT), switchRow(pitch, PITCH_HINT), switchRow(meters, METERS_HINT)]);
   const fade = fadeControl();
-  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard]), [speed, processing, pitch, meters, quick, fade]);
+  const outputPause = switchNode('Pause quand le son est coupé', () => {
+    setOutputPause(!outputPauseEnabled());
+    outputPause.setAttribute('aria-checked', String(outputPauseEnabled()));
+  });
+  outputPause.setAttribute('aria-checked', String(outputPauseEnabled()));
+  const mediaPause = switchNode('Pause pendant un autre son', () => {
+    setMediaPause(!mediaPauseEnabled());
+    mediaPause.setAttribute('aria-checked', String(mediaPauseEnabled()));
+  });
+  mediaPause.setAttribute('aria-checked', String(mediaPauseEnabled()));
+  const outputCard = section('Sortie audio', [
+    switchRow({ node: outputPause }, 'Quand le volume de la sortie choisie tombe à zéro, la musique se met en pause, et elle reprend dès que tu remontes le son. Une pause faite à la main n’est jamais relancée.'),
+    switchRow({ node: mediaPause }, 'Quand une vidéo ou un audio se lance dans un navigateur, un lecteur vidéo ou une messagerie (message vocal), la musique se met en pause, et elle reprend quelques secondes après la fin. Elle se coupe aussi pendant que tu parles au mode vocal de l’app Claude ou ChatGPT. Les appels et salons vocaux (Discord, Zoom) ne la coupent pas. Sur Mac, il faut macOS 14.4 ou plus récent.'),
+  ]);
+  const levels = choiceRow('Normalisation du volume', NORMALIZE_LEVELS, setNormalize);
+  const normalizeCard = section('Normaliser le volume', [levels.node], {
+    audio: true,
+    hint: 'Ramène chaque titre vers un même volume moyen, mesuré sur quelques secondes : les nuances d’un morceau restent intactes, seul l’écart d’un titre à l’autre se resserre. Passe par le moteur audio, qui doit être activé dans les options.',
+  });
+  const normalize = { sync: () => levels.show(getNormalize()) };
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, outputCard]), [speed, processing, pitch, meters, quick, fade, normalize]);
+}
+
+const sameCurve = (first, second) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
+
+function curveName(curve) {
+  if (!curve) return 'Pas encore réglée';
+  if (curve.length === 0) return 'Plate';
+  const preset = [...EQ_PRESETS, ...listEqPresets()].find((entry) => sameCurve(eqPresetCurve(entry.id), curve));
+  return preset ? preset.name : 'Courbe personnalisée';
+}
+
+function outputEqSection() {
+  const toggle = switchNode('Une courbe par sortie', () => setOutputEq(!outputEqEnabled()));
+  const list = el('div', { class: 'output-eq-list', attrs: { role: 'list' } });
+  const empty = el('p', { class: 'settings-hint', text: 'Aucune sortie audio trouvée.' });
+
+  function curveMenu(anchor, output) {
+    const mine = listEqPresets();
+    openMenu([
+      { heading: output.name },
+      ...EQ_PRESETS.map((preset) => ({ label: preset.name, onSelect: () => setOutputCurve(output.uid, eqPresetCurve(preset.id)) })),
+      ...(mine.length ? [{ separator: true }, { heading: 'Mes courbes' }, ...mine.map((preset) => ({ label: preset.name, onSelect: () => setOutputCurve(output.uid, eqPresetCurve(preset.id)) }))] : []),
+      ...(outputCurve(output.uid) ? [{ separator: true }, { label: 'Oublier la courbe', icon: 'close', onSelect: () => setOutputCurve(output.uid, null) }] : []),
+    ], { label: `Courbe de ${output.name}`, anchor, below: true });
+  }
+
+  let shown = null;
+  function render() {
+    toggle.setAttribute('aria-checked', String(outputEqEnabled()));
+    const outputs = knownOutputs();
+    // Relevé toutes les deux secondes : la liste n'est refaite que si une sortie ou une courbe a changé.
+    const signature = JSON.stringify(outputs.map((output) => [output.uid, output.name, output.current, outputCurve(output.uid)]));
+    if (signature === shown) return;
+    shown = signature;
+    empty.hidden = outputs.length > 0;
+    list.replaceChildren(...outputs.map((output, index) => {
+      const pick = pressable('fx-chip', [document.createTextNode('Changer')], () => curveMenu(pick, output), { 'aria-haspopup': 'menu' });
+      const row = el('div', { class: `output-eq-row${output.current ? ' is-current' : ''}`, attrs: { role: 'listitem' } }, [
+        el('span', { class: 'output-eq-text' }, [
+          el('span', { class: 'output-eq-name', text: output.name }),
+          el('span', { class: 'output-eq-curve', text: `${curveName(outputCurve(output.uid))}${output.current ? ' · en cours' : ''}` }),
+        ]),
+        pick,
+      ]);
+      row.style.setProperty('--i', index);
+      return row;
+    }));
+  }
+
+  // La page peut être refaite à chaque ouverture des réglages : une liste qui a quitté l'écran cesse d'écouter.
+  let seen = false;
+  const stop = onOutputEq(() => {
+    if (list.isConnected) {
+      seen = true;
+      render();
+    } else if (seen) {
+      stop();
+    }
+  });
+  refreshOutputs();
+  render();
+  const node = section('Égaliseur par sortie', [
+      switchRow({ node: toggle }, 'Activé, l’égaliseur retient la courbe réglée pendant qu’une sortie joue (casque, enceinte, haut-parleurs) et la remet dès que tu repasses sur elle. Une nouvelle sortie part de la courbe en cours.'),
+      list,
+      empty,
+    ], { audio: true });
+  return { node, sync: render };
 }
 
 const switchNode = (label, onToggle) => pressable('fx-switch', [
@@ -975,6 +1066,22 @@ function chooseMix(anchor) {
     { heading: 'Préréglages' },
     ...PRESETS.map((preset) => ({ label: preset.name, icon: 'disc', onSelect: () => applyPreset(preset.id) })),
   ], { label: 'Choisir un mix', anchor, below: false });
+}
+
+// Bouton Mix des effets rapides : mes mix, les classiques, et de quoi enregistrer ou personnaliser.
+function mixPicker(openSettings) {
+  const button = pressable('fx-panel-mix', [icon('sliders', 14), el('span', { text: 'Mix' }), icon('chevron', 12)], () => {
+    const mine = listMixes().map((mix) => ({ label: mix.name, icon: 'sliders', onSelect: () => applyMix(mix.id) }));
+    openMenu([
+      ...(mine.length ? [{ heading: 'Mes mix' }, ...mine, { separator: true }] : []),
+      { heading: 'Classiques' },
+      ...PRESETS.map((preset) => ({ label: preset.name, icon: 'disc', onSelect: () => applyPreset(preset.id) })),
+      { separator: true },
+      { label: 'Enregistrer le mix actuel', icon: 'plus', onSelect: askMixName },
+      { label: 'Personnaliser…', icon: 'edit', onSelect: openSettings },
+    ], { label: 'Choisir un mix', anchor: button, below: false });
+  }, { 'aria-haspopup': 'menu', title: 'Choisir un mix' });
+  return button;
 }
 
 // Bandeau du bas de la page Effets : le mix en cours et les deux gestes qu'on fait dessus.
@@ -1350,7 +1457,13 @@ function appearancePage() {
   const basePicker = el('input', { class: 'theme-picker', attrs: { type: 'color', 'aria-label': 'Couleur de fond personnalisée' } });
   const customBase = el('label', { class: 'thumb-choice theme-custom' }, [el('span', { text: 'Autre couleur' }), basePicker]);
 
+  const coverSwitch = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: 'Couleurs de la pochette' }),
+  ], () => change({ fromCover: !readTheme().fromCover }), { role: 'switch', 'aria-checked': 'false' });
+
   function show(theme) {
+    coverSwitch.setAttribute('aria-checked', String(theme.fromCover));
     accents.forEach((button, index) => button.setAttribute('aria-pressed', String(ACCENTS[index].color === theme.accent)));
     bases.forEach((button, index) => button.setAttribute('aria-pressed', String(BASES[index].id === theme.base)));
     custom.classList.toggle('is-on', !ACCENTS.some((accent) => accent.color === theme.accent));
@@ -1359,8 +1472,9 @@ function appearancePage() {
     if (theme.baseColor) basePicker.value = theme.baseColor;
   }
 
+  // Choisir une couleur à la main reprend la main sur la pochette.
   function change(patch) {
-    show(writeTheme(patch));
+    show(writeTheme({ fromCover: false, ...patch }));
   }
 
   picker.addEventListener('input', () => change({ accent: picker.value.toLowerCase() }));
@@ -1369,6 +1483,7 @@ function appearancePage() {
   return {
     node: el('div', { class: 'settings-stack' }, [
       section('Aperçu', [themePreview()]),
+      section('Pochette', [switchRow({ node: coverSwitch }, 'L’accent et la teinte du fond suivent la pochette du titre en cours, en douceur à chaque changement. Les couleurs choisies plus bas reviennent dès que tu coupes l’option.')]),
       section('Couleur d’accent', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Couleur d’accent' } }, [...accents, custom])], { hint: 'Boutons, lecture en cours et éléments actifs.' }),
       section('Ambiance du fond', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Ambiance du fond' } }, [...bases, customBase])], { hint: 'La teinte sombre des panneaux et du fond. Une couleur libre est assombrie pour garder le texte lisible.' }),
     ]),
@@ -2056,7 +2171,7 @@ function settingsPages(onLogout, profile) {
     sound: [
       { title: 'Lecture', intro: 'Vitesse de lecture, hauteur et jauges de la barre de lecture.', ...playbackPage() },
       { title: 'Effets', intro: 'Graves, réverbération, écho, 8D et filtre, appliqués en direct.', ...effectsPage() },
-      { title: 'Égaliseur', intro: 'Le niveau de chaque bande de fréquences, avec des courbes prêtes.', ...combineStack(equalizerSection()) },
+      { title: 'Égaliseur', intro: 'Le niveau de chaque bande de fréquences, avec des courbes prêtes, et une courbe par sortie audio.', ...equalizerPage() },
       { title: 'Mix', intro: 'Des ensembles d’effets prêts à l’emploi, et les tiens.', ...mixPage() },
       { title: 'Moteur audio', intro: 'L’état du moteur qui applique les effets au son du lecteur.', ...enginePage() },
     ],
@@ -2081,6 +2196,12 @@ function settingsPages(onLogout, profile) {
       { title: 'ListenBrainz', intro: 'Envoyer tes écoutes à ListenBrainz et fusionner tout ton historique avec celui de SpotiRust.', ...listenbrainzPage() },
     ],
   };
+}
+
+function equalizerPage() {
+  const equalizer = equalizerSection();
+  const perOutput = outputEqSection();
+  return combine(el('div', { class: 'settings-stack' }, [equalizer.node, perOutput.node]), [equalizer, perOutput]);
 }
 
 function combineStack(control) {

@@ -15,15 +15,21 @@ import { recommend, currentRadio } from './recommend.js';
 import { showCard } from './podcasts.js';
 import { snapshotBefore } from './playlist-tools.js';
 import { buildOf, buildPanel } from './building.js';
+import { openJackpot } from './roulette.js';
+import { MONTHS, readPeriod, writePeriod, periodLabel, rewindTracks } from './rewind.js';
+import { cycleShuffle, isSmartShuffle, onSmartShuffle, shuffleLabel } from './smart-shuffle.js';
 import { MIXES, mixOf, moreSuggestions, shownSuggestions } from './mixes.js';
 import {
   loadPlaylists, loadProfile, findPlaylist, loadTopArtists, loadTopTracks, isDenied,
   parsePlaylistLink, playlistIdFromUri, readPinned, findPinned, pinPlaylist, unpinPlaylist, renamePinned, loadPinnedDetails,
   isEditablePlaylist, isOwnPlaylist, readPeek, writePeek, readSort, writeSort, SORT_KEYS, DEFAULT_SORT, LIKED_ID,
-  markRecent, routeKey, contextKey, readRecent, patchPlaylist,
+  markRecent, routeKey, contextKey, REWIND_SOURCE_URI, readRecent, patchPlaylist,
 } from './library.js';
 
 const PAGE_SIZE = 50;
+// Les titres likés sont joués comme une liste : cette source les fait apparaître comme le contexte en cours.
+const LIKED_SOURCE = { uri: 'spotify:collection', name: 'Titres likés' };
+const REWIND_SOURCE = { uri: REWIND_SOURCE_URI, name: 'Rewind Machine' };
 const RUNTIME_FIELDS = 'total,items(item(duration_ms),track(duration_ms))';
 const RUNTIME_SCAN_MAX = 5000;
 const MS_PER_MIN = 60000;
@@ -804,6 +810,14 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         if (filter) rebuild(true);
       },
       shown: () => shown.map((entry) => entry.track),
+      // Toute la liste, chargée si besoin, dans l'ordre et avec le filtre affichés.
+      async whole() {
+        if (!done) {
+          await loadAll();
+          if (!isStale(token)) rebuild(true);
+        }
+        return shown.map((entry) => entry.track);
+      },
       // Retire toutes les lignes de ce titre : la suppression par URI vise chacune de ses occurrences.
       removeUri(uri) {
         const kept = entries.filter((entry) => entry.track.uri !== uri);
@@ -951,13 +965,18 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   const queueFrom = (tracks, position) => tracks.slice(position, position + QUEUE_WINDOW).map((track) => track.uri);
   const playQueue = (track, position, tracks) => player.play({ uris: queueFrom(tracks, position) });
 
+  // Toute la bibliothèque locale des likes est mélangée, pas seulement quelques pages tirées au sort.
   async function shuffleLiked(total) {
-    const lastOffset = Math.max(0, total - PAGE_SIZE);
-    const offsets = new Set(Array.from({ length: LIKED_SHUFFLE_PAGES }, () => Math.floor(Math.random() * (lastOffset + 1))));
-    const pages = await Promise.all([...offsets].map((offset) => get('/v1/me/tracks', { limit: PAGE_SIZE, offset })));
-    const uris = new Set(pages.flatMap((page) => page.items.map((entry) => entry.track?.uri)).filter(Boolean));
-    if (uris.size === 0) return;
-    await player.play({ uris: shuffled([...uris]).slice(0, QUEUE_WINDOW) });
+    const local = ((await likedLibrary()) ?? []).map((track) => track.uri).filter(Boolean);
+    let uris = local;
+    if (uris.length === 0) {
+      const lastOffset = Math.max(0, total - PAGE_SIZE);
+      const offsets = new Set(Array.from({ length: LIKED_SHUFFLE_PAGES }, () => Math.floor(Math.random() * (lastOffset + 1))));
+      const pages = await Promise.all([...offsets].map((offset) => get('/v1/me/tracks', { limit: PAGE_SIZE, offset })));
+      uris = pages.flatMap((page) => page.items.map((entry) => entry.track?.uri)).filter(Boolean);
+    }
+    if (uris.length === 0) return;
+    await player.play({ uris: shuffled([...new Set(uris)]).slice(0, QUEUE_WINDOW), source: LIKED_SOURCE });
   }
 
   async function playLiked(shuffle) {
@@ -967,7 +986,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       return;
     }
     const uris = first.items.map((entry) => entry.track?.uri).filter(Boolean);
-    if (uris.length) await player.play({ uris });
+    if (uris.length) await player.play({ uris, source: LIKED_SOURCE });
   }
 
   function barButton(name, label, onClick, extraClass = '') {
@@ -979,11 +998,18 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   }
 
   function shuffleToggle() {
-    const button = barButton('shuffle', 'Lecture aléatoire', () => player.setShuffle(!player.getState().shuffle), 'has-dot');
-    watchPlayer((state) => {
-      button.classList.toggle('is-on', state.shuffle);
-      button.setAttribute('aria-pressed', String(state.shuffle));
-    });
+    const button = barButton('shuffle', 'Lecture aléatoire', cycleShuffle, 'has-dot');
+    button.append(el('span', { class: 'control-spark', attrs: { 'aria-hidden': 'true' } }, [icon('sparkle', 9)]));
+    const paint = () => {
+      const { shuffle } = player.getState();
+      button.classList.toggle('is-on', shuffle);
+      button.classList.toggle('is-smart', isSmartShuffle());
+      button.setAttribute('aria-pressed', String(shuffle));
+      button.title = shuffleLabel();
+      button.setAttribute('aria-label', shuffleLabel());
+    };
+    watchPlayer(paint);
+    onLeave(onSmartShuffle(paint));
     return button;
   }
 
@@ -1366,6 +1392,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         ...(entry?.id ? { route: { name: 'playlist', id: entry.id } } : { onOpen: () => menus.buildMix(kind) }),
       };
     });
+    items.push({ name: 'Rewind Machine', sub: 'Remonter le temps', images: [], art: { id: 'rewind', name: 'Rewind Machine' }, route: { name: 'rewind' } });
     cards(view, 'Fait par SpotiRust', items);
   }
 
@@ -1795,7 +1822,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
 
     async home(view, route, token) {
       view.append(homeBackdrop());
-      head(view, { title: greeting(), meta: new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()) });
+      const jackpot = el('button', { class: 'bar-button home-jackpot', attrs: { type: 'button', title: 'Jackpot musical', 'aria-label': 'Jackpot musical' }, on: { click: () => openJackpot().catch((error) => report(error)) } }, [icon('dice', 20)]);
+      head(view, { title: greeting(), meta: new Intl.DateTimeFormat('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date()), aside: jackpot });
       const greetingTitle = view.querySelector('h1');
       loadProfile().then((user) => {
         const name = typeof user?.display_name === 'string' ? user.display_name.trim() : '';
@@ -1895,10 +1923,11 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           ],
           onPlay: async () => {
             const { shuffle } = player.getState();
-            // Un style choisi ne joue que ses titres ; sinon toute la bibliothèque, lue dans l'index plutôt que chez Spotify.
-            const pool = styles.picked() ? tracks.shown() : await library;
-            if (!pool?.length) return playLiked(shuffle);
-            return player.play({ uris: queueFrom(shuffle ? shuffled(pool) : pool, 0) });
+            // Toute la liste, dans l'ordre affiché : la première page vient de Spotify et passe devant l'index local,
+            // qui date du démarrage et ignore les derniers likes. Un style choisi ne joue que ses titres.
+            const pool = styles.picked() ? tracks.shown() : await tracks.whole();
+            if (!pool.length) return playLiked(shuffle);
+            return player.play({ uris: queueFrom(shuffle ? shuffled(pool) : pool, 0), source: LIKED_SOURCE });
           },
         }) : null,
       });
@@ -1932,7 +1961,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           const page = offset === 0 ? first : await peek('/v1/me/tracks', { limit: PAGE_SIZE, offset });
           return page ? toPage(page) : null;
         },
-        playTrack: playQueue,
+        playTrack: (track, position, list) => player.play({ uris: queueFrom(list, position), source: LIKED_SOURCE }),
       });
       await tracks.ready;
     },
@@ -2081,6 +2110,60 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         return;
       }
       if (!isStale(token)) recommended(view, token, entity.value, tracks);
+    },
+
+    async rewind(view, route, token) {
+      const period = readPeriod();
+      const now = new Date();
+      const isFuture = ({ year, month }) => year > now.getFullYear() || (year === now.getFullYear() && month > now.getMonth());
+      const go = (next) => {
+        if (isFuture(next)) return;
+        writePeriod(next);
+        navigate({ name: 'rewind' }, { remember: false });
+      };
+      const shift = (delta) => {
+        const index = period.year * 12 + period.month + delta;
+        go({ year: Math.floor(index / 12), month: index % 12 });
+      };
+      const loading = rewindTracks(period);
+      const pickYear = el('button', { class: 'rewind-period', attrs: { type: 'button', 'aria-haspopup': 'menu' } }, [el('span', { text: periodLabel(period) }), icon('chevron', 13)]);
+      pickYear.addEventListener('click', async () => {
+        if (isMenuAnchoredTo(pickYear)) return closeMenus();
+        const { firstYear } = await loading;
+        const years = [];
+        for (let year = now.getFullYear(); year >= Math.min(firstYear, period.year); year--) years.push(year);
+        openMenu(years.map((year) => ({
+          label: String(year),
+          checked: year === period.year ? true : undefined,
+          children: MONTHS.map((name, month) => ({ label: name, disabled: isFuture({ year, month }), checked: year === period.year && month === period.month ? true : undefined, onSelect: () => go({ year, month }) })),
+        })), { label: 'Choisir le mois', anchor: pickYear, below: true });
+      });
+      const previous = el('button', { class: 'bar-button', attrs: { type: 'button', title: 'Mois précédent', 'aria-label': 'Mois précédent' }, on: { click: () => shift(-1) } }, [icon('chevron', 16)]);
+      previous.firstChild.style.transform = 'rotate(180deg)';
+      const next = el('button', { class: 'bar-button', attrs: { type: 'button', title: 'Mois suivant', 'aria-label': 'Mois suivant' }, on: { click: () => shift(1) } }, [icon('chevron', 16)]);
+      next.disabled = isFuture({ year: period.month === 11 ? period.year + 1 : period.year, month: (period.month + 1) % 12 });
+      const picker = el('div', { class: 'rewind-picker' }, [previous, pickYear, next]);
+      const { tracks } = await loading;
+      if (isStale(token)) return;
+      const uris = tracks.map((track) => track.uri);
+      head(view, {
+        kind: 'Playlist',
+        title: 'Rewind Machine',
+        meta: `${periodLabel(period)} · ${tracks.length} titres`,
+        images: [],
+        art: { id: 'rewind', name: 'Rewind Machine' },
+        backdrop: tracks.find((track) => track.album?.images?.length)?.album.images,
+        bar: actionBar({ mix: true, tools: [picker], onPlay: () => uris.length && player.play({ uris: queueFrom(player.getState().shuffle ? shuffled(tracks) : tracks, 0), source: REWIND_SOURCE }) }),
+      });
+      if (tracks.length === 0) {
+        view.append(notice('Rien de liké ni ajouté à tes playlists ce mois-là. Essaie un autre mois.'));
+        return;
+      }
+      await trackList(view, token, {
+        addedAt: (track) => track.added_at ?? null,
+        load: async (offset) => (offset === 0 ? { tracks, size: tracks.length, hasMore: false } : { tracks: [], size: 0, hasMore: false }),
+        playTrack: (track, position, list) => player.play({ uris: queueFrom(list, position), source: REWIND_SOURCE }),
+      }).ready;
     },
 
     async radio(view, route, token) {

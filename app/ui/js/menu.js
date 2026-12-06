@@ -26,7 +26,8 @@ const itemOf = new WeakMap();
 
 const isOpen = (node) => stack.some((entry) => entry.node === node);
 const depthOf = (row) => stack.findIndex((entry) => entry.node === row.parentNode);
-const rowsOf = (node) => [...node.querySelectorAll('.menu-item')];
+const rowsOf = (node) => [...node.querySelectorAll('.menu-item:not([hidden])')];
+const fold = (text) => String(text ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
 
 // « locate » reçoit la taille du panneau et renvoie sa position voulue ; elle est ensuite ramenée dans la fenêtre.
@@ -195,7 +196,23 @@ function buildRow(item, index) {
   return row;
 }
 
+// Champ de recherche : filtre les entrées marquées « searchable » du même menu, par leur libellé.
+function searchEntry(item) {
+  const input = el('input', { class: 'menu-search-input', attrs: { type: 'search', placeholder: item.search, 'aria-label': item.search, autocomplete: 'off', spellcheck: 'false' } });
+  input.addEventListener('input', () => {
+    const query = fold(input.value.trim());
+    const menu = input.closest('.menu');
+    for (const row of menu.querySelectorAll('.menu-item')) {
+      const entry = itemOf.get(row);
+      if (entry?.searchable) row.hidden = Boolean(query) && !fold(entry.label).includes(query);
+    }
+    menu.classList.toggle('is-searching', Boolean(query));
+  });
+  return el('label', { class: 'menu-search' }, [icon('search', ICON_ITEM), input]);
+}
+
 function buildEntry(item, index) {
+  if (item.search) return searchEntry(item);
   if (item.separator) return el('div', { class: 'menu-separator', attrs: { role: 'separator' } });
   if (item.heading) return el('div', { class: 'menu-heading', text: item.heading, attrs: { role: 'presentation' } });
   return buildRow(item, index);
@@ -243,7 +260,25 @@ function shortcutRow(event) {
   return null;
 }
 
+// Dans le champ de recherche, les lettres s'écrivent : seules les flèches, Entrée et Échap gardent leur rôle de menu.
+function onSearchKey(event) {
+  const rows = rowsOf(event.target.closest('.menu'));
+  if (event.key === 'ArrowDown' || event.key === 'Enter') {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'ArrowDown') rows[0]?.focus();
+    else if (rows[0]) rows[0].click();
+  } else if (event.key === 'Escape') {
+    event.stopPropagation();
+    closeMenus();
+  }
+}
+
 function onKey(event) {
+  if (event.target instanceof HTMLInputElement && event.target.classList.contains('menu-search-input')) {
+    onSearchKey(event);
+    return;
+  }
   const handler = KEY_HANDLERS.get(event.key);
   const row = handler ? null : shortcutRow(event);
   if (row) {
@@ -311,7 +346,7 @@ export function openMenu(items, { label, point = null, anchor = null, origin = n
   } else {
     placeAtPoint(node, point);
   }
-  node.focus({ preventScroll: true });
+  (node.querySelector('.menu-search-input') ?? node).focus({ preventScroll: true });
 }
 
 export function notify(text) {

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use wasapi::{AudioCaptureClient, AudioClient, AudioRenderClient, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, WaveFormat};
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume};
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
@@ -123,6 +124,42 @@ pub fn find_audio_pids(app_pid: i32) -> Vec<i32> {
         .filter(|process| process.parent == app_pid as u32 && process.name.eq_ignore_ascii_case(WEBVIEW_PROCESS))
         .map(|process| process.pid as i32)
         .collect()
+}
+
+// Crête sous laquelle une session est tenue pour muette (bruit de fond, son coupé dans l'app).
+const OTHER_AUDIO_PEAK: f32 = 0.01;
+
+/// Autres programmes qui font du son en ce moment sur la sortie par défaut (PID, nom, sortie active, micro actif),
+/// hors l'app `app_pid` et ses enfants. Le micro n'est pas suivi ici : toujours `false`.
+pub fn other_audio_playing(app_pid: i32) -> Option<Vec<(i32, String, bool, bool)>> {
+    let _com = Com::enter();
+    let all = processes();
+    let own = descendants(&all, app_pid as u32);
+    let device = DeviceEnumerator::new().ok()?.get_default_device(Direction::Render).ok()?;
+    let mut names = Vec::new();
+    // SAFETY: appels COM ordinaires sur un périphérique valide, depuis un fil où COM est ouvert.
+    unsafe {
+        let manager = device.as_immdevice().Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
+        let sessions = manager.GetSessionEnumerator().ok()?;
+        for index in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(session) = sessions.GetSession(index) else { continue };
+            let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
+            // S_OK (0) signale la session des sons du système.
+            if control.IsSystemSoundsSession().0 == 0 {
+                continue;
+            }
+            let Ok(pid) = control.GetProcessId() else { continue };
+            if pid == 0 || own.contains(&pid) {
+                continue;
+            }
+            let peak = session.cast::<IAudioMeterInformation>().and_then(|meter| meter.GetPeakValue()).unwrap_or(0.0);
+            if peak > OTHER_AUDIO_PEAK {
+                let name = all.iter().find(|process| process.pid == pid).map(|process| process.name.clone()).unwrap_or_default();
+                names.push((pid as i32, name, true, false));
+            }
+        }
+    }
+    Some(names)
 }
 
 /// Réglages de volume, dans le mélangeur de Windows, des sessions audio ouvertes par les processus de `tree`.

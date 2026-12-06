@@ -36,7 +36,14 @@
 .fx-panel-knobs { display: grid; gap: 14px; }
 .fx-panel .dial-track { background: var(--fx-groove, var(--line)); }
 .fx-panel-blocked { margin: 0; min-height: 2.9em; padding: 10px 12px; border-radius: 14px; background: var(--line); font-size: 12.5px; color: var(--muted); }
-.fx-panel-foot { display: grid; gap: 6px; justify-items: start; padding-top: 12px; box-shadow: 0 -1px 0 var(--line); }
+.fx-panel-foot { display: grid; gap: 6px; padding-top: 12px; box-shadow: 0 -1px 0 var(--line); }
+.fx-panel-foot-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.fx-panel-mix { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--text); font-size: 12.5px; font-weight: 600; transition: border-color 180ms var(--ease), background-color 180ms var(--ease), transform 160ms var(--ease); }
+.fx-panel-mix:hover { border-color: var(--accent); }
+.fx-panel-mix:active { transform: scale(0.97); }
+.fx-panel-mix .icon:last-child { transform: rotate(-90deg); transition: transform 200ms var(--ease); }
+.fx-panel-mix[aria-expanded="true"] .icon:last-child { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .fx-panel-mix, .fx-panel-mix .icon:last-child { transition: none; } }
 .link.fx-panel-link { display: inline-flex; align-items: center; gap: 4px; padding: 2px 0; color: var(--accent); font-size: 13px; overflow: visible; }
 .fx-panel-link .icon { transition: transform 200ms var(--ease); }
 .fx-panel-link:hover .icon { transform: translateX(3px); }
@@ -579,3 +586,12 @@ html.in-settings .main { scrollbar-gutter: stable; }
 .settings-side { position: static; }
 .settings-page { padding-bottom: 44px; padding-right: 6px; }
 @media (prefers-reduced-motion: reduce) { .settings-side, .settings-page { scroll-behavior: auto; } }
+
+.output-eq-list { display: grid; gap: 6px; margin-top: 12px; }
+.output-eq-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--raised); box-shadow: inset 0 0 0 1px transparent; transition: box-shadow 180ms var(--ease), transform 180ms var(--ease); animation: rise 420ms var(--ease) backwards; animation-delay: calc(var(--i, 0) * 50ms); }
+.output-eq-row:hover { transform: translateY(-1px); box-shadow: inset 0 0 0 1px var(--line); }
+.output-eq-row.is-current { box-shadow: inset 0 0 0 1px var(--accent); }
+.output-eq-text { display: grid; gap: 2px; flex: 1; min-width: 0; }
+.output-eq-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.output-eq-curve { color: var(--muted); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { .output-eq-row { animation: none; transition: none; } }

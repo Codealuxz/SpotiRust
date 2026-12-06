@@ -33,6 +33,14 @@ const BAND_LAYOUTS = {
   12: [30, 60, 120, 250, 500, 1000, 2000, 4000, 6000, 8000, 12000, 16000],
 };
 const DEFAULT_BAND_COUNT = 8;
+// Normalisation : force envoyée au moteur pour chaque niveau. Moyen par défaut : le niveleur est lent, il ne touche pas aux nuances.
+export const NORMALIZE_LEVELS = [
+  { id: 'off', label: 'Désactivée', strength: 0 },
+  { id: 'low', label: 'Faible', strength: 0.33 },
+  { id: 'medium', label: 'Moyenne', strength: 0.66 },
+  { id: 'high', label: 'Forte', strength: 1 },
+];
+const DEFAULT_NORMALIZE = 'medium';
 
 export const RANGES = {
   rate: { min: 0.75, max: 1.5, neutral: 1 },
@@ -121,7 +129,7 @@ function zeros(count) {
 
 function neutralState() {
   const values = Object.fromEntries(NUMERIC_KEYS.map((key) => [key, RANGES[key].neutral]));
-  return { ...values, preservePitch: false, meters: false, engine: false, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
+  return { ...values, preservePitch: false, meters: false, engine: false, normalize: DEFAULT_NORMALIZE, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
 }
 
 function clamp(value, range) {
@@ -139,6 +147,7 @@ function sanitize(raw) {
   if (typeof raw.meters === 'boolean') clean.meters = raw.meters;
   // Le moteur audio reste coupé tant qu'on ne l'a pas demandé explicitement : aucune capture au repos.
   if (typeof raw.engine === 'boolean') clean.engine = raw.engine;
+  if (NORMALIZE_LEVELS.some((level) => level.id === raw.normalize)) clean.normalize = raw.normalize;
   if (BAND_COUNTS.includes(raw.bandCount)) clean.bandCount = raw.bandCount;
   for (const count of BAND_COUNTS) {
     const stored = raw.gains?.[count];
@@ -183,6 +192,7 @@ function nativeRequest() {
   request.vinylSpeed = state.rate * transitionRate;
   request.vinylVolume = vinylVolume;
   request.reverb = state.reverb * REVERB_SCALE;
+  request.normalize = normalizeStrength();
   return request;
 }
 
@@ -355,6 +365,7 @@ function storeEqPresets() {
 }
 
 export const listEqPresets = () => eqPresets.map((preset) => ({ id: preset.id, name: preset.name }));
+export const eqPresetCurve = (id) => (EQ_PRESETS.find((entry) => entry.id === id) ?? eqPresets.find((entry) => entry.id === id))?.curve ?? null;
 export const canSaveEqPreset = () => eqPresets.length < EQ_PRESET_LIMIT;
 
 export function saveEqPreset(name) {
@@ -518,8 +529,29 @@ export function describe() {
   return parts.length ? parts.join(' · ') : 'Aucun effet';
 }
 
+const normalizeStrength = () => NORMALIZE_LEVELS.find((level) => level.id === state.normalize)?.strength ?? 0;
+
+export const getNormalize = () => state.normalize;
+
+export function setNormalize(id) {
+  if (!NORMALIZE_LEVELS.some((level) => level.id === id)) return;
+  state.normalize = id;
+  commit();
+}
+
+// Courbe de l'égaliseur en cours, pour la mémoriser ailleurs (par sortie audio), et son rappel.
+export const currentEqCurve = () => currentCurve();
+
+export function setEqCurve(curve) {
+  const clean = cleanCurve(curve) ?? [];
+  if (JSON.stringify(clean) === JSON.stringify(currentCurve())) return;
+  setCurve(clean);
+  commit();
+}
+
 function usesAudioProcessing() {
-    if (!state.engine) return false;
+  if (!state.engine) return false;
+  if (normalizeStrength() > 0) return true;
   return AUDIO_KEYS.some((key) => state[key] !== RANGES[key].neutral) || state.gains[state.bandCount].some((gain) => gain !== 0);
 }
 
