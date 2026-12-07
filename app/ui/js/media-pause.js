@@ -67,8 +67,8 @@ export function setMediaPause(on) {
 }
 
 async function check() {
-  const { paused, track } = player.getState();
-  if (checking || !enabled || !track) return;
+  const { paused, track, remote } = player.getState();
+  if (checking || !enabled || !track || remote) return;
   if (paused && !pausedHere) {
     resetTracking();
     return;

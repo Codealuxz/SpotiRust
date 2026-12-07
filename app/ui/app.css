@@ -282,6 +282,10 @@ input { font: inherit; color: inherit; }
 .now-name { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; cursor: pointer; transition: color 180ms var(--ease); }
 .now-name:hover { color: var(--accent); }
 .now-artist { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.now-device { display: flex; align-items: center; gap: 5px; margin-top: 2px; color: var(--accent); font-size: 11.5px; font-weight: 600; white-space: nowrap; overflow: hidden; animation: rise 300ms var(--ease) both; }
+.now-device[hidden] { display: none; }
+.now-device span { overflow: hidden; text-overflow: ellipsis; }
+.now-device svg { flex: none; }
 .now-swap { animation: rise 380ms var(--ease) both; }
 .transport { display: grid; justify-items: center; gap: 2px; min-width: 0; }
 .controls { display: flex; align-items: center; gap: 10px; }
@@ -906,3 +910,4 @@ button.stats-row:active { transform: scale(0.985); }
   .cover-viewer { animation: none; }
   .side-now-cover.is-zoomable:active { transform: none; }
 }
+@media (prefers-reduced-motion: reduce) { .now-device { animation: none; } }

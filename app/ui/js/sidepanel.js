@@ -37,9 +37,7 @@ const QUEUE_DRAG_START_PX = 6;
 const QUEUE_REMOVE_LABEL = 'Retirer de la file';
 const QUEUE_EDIT_ERROR = 'La file n’a pas pu être modifiée.';
 const DEVICES_POLL_MS = 15000;
-const REMOTE_POLL_MS = 15000;
 const LYRICS_TICK_MS = 250;
-const REMOTE_CHECK_DELAY_MS = 600;
 const TRANSFER_SETTLE_MS = 900;
 const STAGE_LEAVE_MS = 260;
 const TITLE_SWAP_MS = 220;
@@ -72,7 +70,6 @@ const IDLE_TEXT = 'Lance un titre : sa pochette, ses artistes et son album s’a
 const CONTEXT_LABEL = 'Lecture depuis';
 const REMOTE_LABEL = 'Écoute sur';
 const RESUME_LABEL = 'Reprendre ici';
-const UNKNOWN_DEVICE = 'un autre appareil';
 const QUEUE_CURRENT_LABEL = 'En lecture';
 const QUEUE_NEXT_LABEL = 'À suivre';
 const QUEUE_EMPTY_TITLE = 'File vide';
@@ -100,6 +97,7 @@ const THIS_COMPUTER = 'Cet ordinateur';
 const STATUS_CONNECTING = 'Connexion…';
 const STATUS_RESTRICTED = 'Non pilotable depuis cette app';
 const STATUS_ACTIVE = 'Lecture sur cet appareil';
+const STATUS_PLAYING = 'En lecture';
 const TRANSFER_ERROR = 'Impossible de basculer la lecture sur cet appareil.';
 const PEEK_LABEL = 'Paroles';
 const EXPAND_LABEL = 'Paroles en plein écran';
@@ -630,7 +628,7 @@ function createQueuePane({ toast, later, isVisible, menus, toArtist }) {
 function deviceStatus(device, { isLocal, pending, kind }) {
   if (pending) return STATUS_CONNECTING;
   if (device.is_restricted) return STATUS_RESTRICTED;
-  if (device.is_active) return STATUS_ACTIVE;
+  if (device.is_active) return isLocal ? STATUS_ACTIVE : STATUS_PLAYING;
   return isLocal ? device.name : kind.label;
 }
 
@@ -775,12 +773,6 @@ function createDevicesPane({ getPendingId, onPick }) {
   }
 
   return { node: el('div', { class: 'side-devices' }, [output.node, el('div', { class: 'side-toolbar' }, [count, refreshButton]), content]), refresh, render };
-}
-
-function parseRemote(data, localId) {
-  const device = data?.device;
-  if (!device || (device.id && device.id === localId)) return null;
-  return { track: isTrack(data.item) ? data.item : null, deviceName: device.name || UNKNOWN_DEVICE, playing: data.is_playing === true };
 }
 
 // icons.js n'a pas d'icône « plein écran » : quatre coins tracés au trait.
@@ -1041,13 +1033,9 @@ export function createSidePanel({ router, toast }) {
   let open = false;
   let tab = stored.tab;
   let disposed = false;
-  let remote = null;
-  let remoteToken = 0;
   let transferring = null;
   let shownUri = null;
   let localDeviceId = null;
-  let hadLocalTrack = false;
-  let wasIdle = false;
 
   function later(task, delay) {
     const id = setTimeout(() => {
@@ -1106,8 +1094,8 @@ export function createSidePanel({ router, toast }) {
   }
 
   function nowModel(state) {
-    if (state.track) return { track: state.track, contextName: state.context?.name ?? null, contextUri: state.context?.uri ?? null, deviceName: null, resumable: false };
-    return { track: remote?.track ?? null, contextName: null, contextUri: null, deviceName: remote?.deviceName ?? null, resumable: Boolean(state.deviceId) };
+    const deviceName = state.remote?.name ?? null;
+    return { track: state.track, contextName: state.context?.name ?? null, contextUri: state.context?.uri ?? null, deviceName, resumable: Boolean(deviceName && state.deviceId) };
   }
 
   function setPoll(name, wanted, interval, task) {
@@ -1128,7 +1116,6 @@ export function createSidePanel({ router, toast }) {
     setPoll('lyrics', visible && tab === 'lyrics', LYRICS_TICK_MS, panes.lyrics.tick);
     setPoll('preview', visible && tab === 'now', LYRICS_TICK_MS, preview.tick);
     setPoll('stage', staged, LYRICS_TICK_MS, stage.tick);
-    setPoll('remote', (visible || staged) && !player.getState().track, REMOTE_POLL_MS, refreshRemote);
   }
 
   function showActive() {
@@ -1142,8 +1129,7 @@ export function createSidePanel({ router, toast }) {
 
   function lyricsTarget() {
     const state = player.getState();
-    const track = state.track ?? remote?.track ?? null;
-    return { track, duration: state.track ? state.duration : track?.duration_ms ?? 0 };
+    return { track: state.track, duration: state.duration };
   }
 
   function showLyrics() {
@@ -1229,9 +1215,8 @@ export function createSidePanel({ router, toast }) {
     if (event.key === 'Escape') close();
   }
 
-  function setRemote(next) {
-    remote = next;
-    const elsewhere = Boolean(remote?.playing);
+  function showRemote(state) {
+    const elsewhere = Boolean(state.remote) && !state.paused;
     const label = elsewhere ? DEVICES_REMOTE_LABEL : DEVICES_BUTTON_LABEL;
     toggles.devices.classList.toggle('has-remote', elsewhere);
     toggles.devices.title = label;
@@ -1248,7 +1233,7 @@ export function createSidePanel({ router, toast }) {
       checkLyrics(uri);
       panes.queue.request(QUEUE_SETTLE_MS);
     }
-    node.classList.toggle('is-playing', state.track ? !state.paused : Boolean(remote?.playing));
+    node.classList.toggle('is-playing', Boolean(state.track) && !state.paused);
     if (isShown('now')) {
       panes.now.show(model);
       showPreview();
@@ -1257,23 +1242,11 @@ export function createSidePanel({ router, toast }) {
     if (stage.isOpen()) stage.show(lyricsTarget());
   }
 
-  async function refreshRemote() {
-    const current = ++remoteToken;
-    try {
-      const data = await get(PATH_PLAYER);
-      if (current !== remoteToken || disposed || player.getState().track) return;
-      setRemote(parseRemote(data, player.getState().deviceId));
-      refreshView();
-    } catch (error) {
-      if (current === remoteToken) log(`lecture distante illisible : ${statusOf(error)}`);
-    }
-  }
-
   function finishTransfer() {
     transferring = null;
     if (isShown('devices')) panes.devices.refresh();
     else panes.devices.render();
-    if (!player.getState().track) refreshRemote();
+    player.followRemote();
   }
 
   async function transfer(deviceId) {
@@ -1295,15 +1268,7 @@ export function createSidePanel({ router, toast }) {
   function onPlayerState(state) {
     if (disposed) return;
     syncTitle();
-    const hasTrack = Boolean(state.track);
-    const idle = state.ready && !hasTrack;
-    if (hasTrack && remote) setRemote(null);
-    if (hasTrack !== hadLocalTrack) {
-      hadLocalTrack = hasTrack;
-      syncPolling();
-    }
-    if (idle && !wasIdle && !transferring) later(refreshRemote, REMOTE_CHECK_DELAY_MS);
-    wasIdle = idle;
+    showRemote(state);
     if (state.deviceId !== localDeviceId) {
       localDeviceId = state.deviceId;
       panes.devices.render();

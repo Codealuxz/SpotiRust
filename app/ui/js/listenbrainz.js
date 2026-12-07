@@ -253,8 +253,8 @@ export async function initListenbrainz() {
   started = true;
   await Promise.all([loadHistory(), listenbrainzState()]);
   let announced = null;
-  player.subscribe(({ track }) => {
-    if (!track || track.uri === announced || !ready(track)) return;
+  player.subscribe(({ track, remote }) => {
+    if (!track || remote || track.uri === announced || !ready(track)) return;
     announced = track.uri;
     send('listenbrainz_now_playing', asScrobble(track));
     setTimeout(warnOnce, PROBLEM_CHECK_MS);

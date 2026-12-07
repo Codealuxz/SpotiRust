@@ -51,6 +51,7 @@ const HOME_ROUTE = { name: 'home' };
 const CARD_LOGO = 56;
 const BRAND_LOGO = 24;
 const NOW_COVER = 56;
+const NOW_DEVICE_ICON = 12;
 const NOW_SPARK = 15;
 const SAVE_ICON = 24;
 const VOLUME_STEP = 0.1;
@@ -299,6 +300,9 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
   const nowCover = el('div', { class: 'now-cover fuse' });
   const nowName = el('div', { class: 'now-name', attrs: { role: 'button', tabindex: '0', title: 'Afficher En cours' }, on: { click: onOpenNow, keydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpenNow(); } } } });
   const nowArtist = el('div', { class: 'now-artist' });
+  const nowDeviceName = el('span');
+  const nowDevice = el('div', { class: 'now-device', attrs: { hidden: '' } }, [icon('speaker', NOW_DEVICE_ICON), nowDeviceName]);
+  let shownDevice = null;
   let shownTrack = null;
   const save = router.menus.saveButton(() => shownTrack, { className: 'control', size: SAVE_ICON });
   const shuffle = controlButton('shuffle', 'Lecture aléatoire', cycleShuffle);
@@ -401,7 +405,13 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
     paintShuffle();
     repeat.classList.toggle('is-on', state.repeat !== 'off');
     repeat.classList.toggle('is-track', state.repeat === 'track');
-    for (const button of [shuffle, previous, toggle, next, repeat]) button.disabled = !state.ready || !state.track;
+    const device = state.remote?.name ?? null;
+    if (device !== shownDevice) {
+      shownDevice = device;
+      nowDevice.hidden = !device;
+      nowDeviceName.textContent = device ? `Écoute sur ${device}` : '';
+    }
+    for (const button of [shuffle, previous, toggle, next, repeat]) button.disabled = !(state.ready || state.remote) || !state.track;
   };
   function paintShuffle() {
     const label = shuffleLabel();
@@ -414,7 +424,7 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
   player.subscribe(showPlayer);
   player.onTick(showPlayer);
 
-  const now = el('div', { class: 'now' }, [nowCover, el('div', { class: 'now-text' }, [nowName, nowArtist]), save]);
+  const now = el('div', { class: 'now' }, [nowCover, el('div', { class: 'now-text' }, [nowName, nowArtist, nowDevice]), save]);
   router.menus.track(now, () => shownTrack);
 
   return el('footer', { class: 'player' }, [

@@ -1,5 +1,5 @@
 import { request, log, send, on } from './bridge.js';
-import { get, put } from './api.js';
+import { get, put, post } from './api.js';
 import { recordListening } from './history.js';
 import { effectiveRate, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
 
@@ -112,6 +112,12 @@ const PEEK_QUEUE_RETRIES = 8;
 const PEEK_QUEUE_RETRY_MS = 300;
 const PEEK_BUSY = 'busy';
 const PEEK_REMOTE = 'remote';
+const REMOTE_POLL_MS = 4000;
+const REMOTE_AFTER_LOSS_MS = 1200;
+const REMOTE_SETTLE_MS = 700;
+const REMOTE_HOLD_MS = 6000;
+const REMOTE_VOLUME_DELAY_MS = 250;
+const REMOTE_UNKNOWN = 'un autre appareil';
 const ERROR_EVENTS = ['initialization_error', 'authentication_error', 'account_error', 'playback_error'];
 
 const resume = readResume();
@@ -136,6 +142,8 @@ const state = {
   mix: localStorage.getItem(MIX_STORAGE_KEY) === MIX_ON,
   crossfade: localStorage.getItem(CROSSFADE_KEY) === MIX_ON,
   error: null,
+  // Lecture en cours sur un autre appareil du compte : { id, name }. L'état affiché est alors le sien.
+  remote: null,
 };
 // Enchaînements du Mix : « fade » multiplie le volume réglé sans jamais y toucher, ni l'enregistrer.
 let mixFade = MIX_FADES.some((fade) => fade.id === localStorage.getItem(MIX_FADE_KEY)) ? localStorage.getItem(MIX_FADE_KEY) : MIX_FADE_AUTO;
@@ -653,7 +661,8 @@ export function getState() {
 // Entre deux événements du SDK, la position est extrapolée localement.
 function mediaPosition() {
   if (state.paused || peek.active) return state.position;
-  return Math.min(state.duration, state.position + (performance.now() - lastSync) * effectiveRate());
+  const rate = state.remote ? 1 : effectiveRate();
+  return Math.min(state.duration, state.position + (performance.now() - lastSync) * rate);
 }
 
 // La position est extrapolée depuis le dernier état du lecteur : sans ce recalage, tout le temps
@@ -732,13 +741,19 @@ function syncSpotifyShuffle(reported) {
 
 function applySdkState(sdkState) {
   // Tant que rien n'a été lancé, le lecteur n'a pas d'état : le titre repris de la dernière session reste affiché.
-  if (!sdkState && state.pending) return;
+  if (!sdkState && (state.pending || state.remote)) return;
+  // Un état local en pause n'enlève pas la main à l'autre appareil : seul un vrai départ de lecture ici la reprend.
+  if (sdkState && state.remote) {
+    if (sdkState.paused) return;
+    leaveRemote();
+  }
   state.pending = false;
   if (!sdkState) {
     state.track = null;
     state.context = null;
     state.paused = true;
     notify();
+    setTimeout(followRemote, REMOTE_AFTER_LOSS_MS);
     return;
   }
   const current = sdkState.track_window?.current_track ?? null;
@@ -838,9 +853,9 @@ function createPlayer() {
     const elapsed = now - lastTick;
     lastTick = now;
     if (state.paused || peek.active) return;
-    if (!state.pending && !excerpts.active) recordListening(state.track, elapsed);
+    if (!state.pending && !excerpts.active && !state.remote) recordListening(state.track, elapsed);
     if (!document.hidden) for (const listener of tickListeners) listener(state);
-    if (performance.now() - lastResumeSave > RESUME_SAVE_INTERVAL_MS) saveResume();
+    if (!state.remote && performance.now() - lastResumeSave > RESUME_SAVE_INTERVAL_MS) saveResume();
   }, TICK_INTERVAL_MS);
   window.addEventListener('pagehide', saveResume);
   // Au réveil du Mac ou au retour du réseau, un lecteur resté déconnecté se rebranche sans attendre un clic.
@@ -848,6 +863,13 @@ function createPlayer() {
     if (document.visibilityState === 'visible' && !state.ready && !reconnecting) sdkPlayer.connect();
   };
   document.addEventListener('visibilitychange', wake);
+  setInterval(() => {
+    if (!document.hidden) followRemote();
+  }, REMOTE_POLL_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) followRemote();
+  });
+  followRemote();
   window.addEventListener('online', wake);
 }
 
@@ -925,6 +947,101 @@ async function withDevice(run) {
   }
 }
 
+// Lecture sur un autre appareil (autre instance, app Spotify, enceinte) : l'app l'affiche et la pilote, sans jouer ici.
+let remoteHoldUntil = -Infinity;
+let remoteTurn = 0;
+let remoteVolumeTimer = null;
+let remoteCommandAt = -Infinity;
+
+const playsHere = () => Boolean(lastSdk) && !lastSdk.paused && !state.remote;
+
+function remoteContext(context, item) {
+  if (!context?.uri) return null;
+  if (context.uri.endsWith(':collection')) return { uri: context.uri, name: LIKED_NAME };
+  const name = context.uri === item.album?.uri ? item.album.name : null;
+  return { uri: context.uri, name };
+}
+
+function mirrorRemote(data) {
+  const { device, item } = data;
+  if (!state.remote) log('lecture sur un autre appareil : affichée ici');
+  state.remote = { id: device.id ?? null, name: device.name || REMOTE_UNKNOWN };
+  if (Number.isFinite(device.volume_percent) && device.supports_volume !== false && !remoteVolumeTimer) state.volume = device.volume_percent / 100;
+  state.pending = false;
+  const sameContext = state.context?.uri === data.context?.uri && state.context?.name;
+  state.track = { uri: item.uri, linkedUri: item.linked_from?.uri ?? null, name: item.name, artists: item.artists ?? [], album: item.album ?? null };
+  state.context = sameContext ? state.context : remoteContext(data.context, item);
+  state.duration = item.duration_ms ?? 0;
+  state.nextTrack = null;
+  state.repeat = settled('repeat', REPEAT_MODES.includes(data.repeat_state) ? data.repeat_state : state.repeat);
+  // Juste après une commande, Spotify renvoie parfois encore l'ancien état : la bascule affichée est gardée.
+  if (performance.now() - remoteCommandAt > REMOTE_SETTLE_MS * 2) state.paused = !data.is_playing;
+  state.position = data.progress_ms ?? 0;
+  lastSync = performance.now();
+  notify();
+}
+
+// L'autre appareil s'est arrêté : son dernier titre reste affiché, prêt à reprendre ici.
+function leaveRemote() {
+  if (!state.remote) return;
+  state.remote = null;
+  clearTimeout(remoteVolumeTimer);
+  remoteVolumeTimer = null;
+  state.volume = readStoredVolume();
+  state.position = mediaPosition();
+  state.paused = true;
+  state.pending = Boolean(state.track);
+  if (state.pending) saveResume();
+  log('lecture sur un autre appareil : terminée');
+  notify();
+}
+
+export async function followRemote() {
+  if (peek.active || warm.active || playsHere() || performance.now() < remoteHoldUntil) return;
+  const turn = ++remoteTurn;
+  let data;
+  try {
+    data = await get('/v1/me/player');
+  } catch (error) {
+    log(`lecture distante illisible (${error.status ?? error.name})`);
+    return;
+  }
+  if (turn !== remoteTurn || playsHere() || performance.now() < remoteHoldUntil) return;
+  const device = data?.device;
+  const elsewhere = Boolean(device) && (!device.id || device.id !== state.deviceId);
+  if (elsewhere && TRACK_URI_PATTERN.test(data.item?.uri ?? '')) mirrorRemote(data);
+  else if (state.remote) leaveRemote();
+}
+
+async function remoteCommand(send) {
+  remoteCommandAt = performance.now();
+  try {
+    await send();
+  } finally {
+    setTimeout(followRemote, REMOTE_SETTLE_MS);
+  }
+}
+
+async function remoteToggle() {
+  state.position = mediaPosition();
+  lastSync = performance.now();
+  state.paused = !state.paused;
+  notify();
+  await remoteCommand(() => put(state.paused ? '/v1/me/player/pause' : '/v1/me/player/play'));
+}
+
+// Le volume réglé ici part vers l'autre appareil, sans toucher à celui de l'app.
+function remoteVolume(volume) {
+  state.volume = volume;
+  notify();
+  clearTimeout(remoteVolumeTimer);
+  remoteVolumeTimer = setTimeout(() => {
+    remoteVolumeTimer = null;
+    put('/v1/me/player/volume', { query: { volume_percent: Math.round(volume * 100) } })
+      .catch((error) => log(`volume de l'autre appareil refusé (${error.status ?? error.name})`));
+  }, REMOTE_VOLUME_DELAY_MS);
+}
+
 const sendPlay = (body) => withDevice((device) => put('/v1/me/player/play', { query: { device_id: device }, body }));
 
 const playRequests = new Set();
@@ -935,7 +1052,13 @@ export function onPlayRequest(listener) {
 }
 
 export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
-  activateIfNeeded();
+  // Un autre appareil joue : le titre choisi part sur lui, comme depuis l'app Spotify.
+  const target = state.remote;
+  const send = target ? (playBody) => remoteCommand(() => put('/v1/me/player/play', { query: target.id ? { device_id: target.id } : {}, body: playBody })) : sendPlay;
+  if (!target) {
+    activateIfNeeded();
+    remoteHoldUntil = performance.now() + REMOTE_HOLD_MS;
+  }
   for (const listener of playRequests) listener(contextUri);
   mix.skipRequested = true;
   // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
@@ -949,13 +1072,18 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
   else if (offsetIndex !== null) body.offset = { position: offsetIndex };
   if (positionMs !== null) body.position_ms = positionMs;
   try {
-    await sendPlay(body);
+    await send(body);
   } catch (error) {
     log(`lecture refusée : ${error.status ?? error.name} ${error.message ?? ''}`.trim());
+    // L'autre appareil n'est plus joignable : le titre est joué ici.
+    if (target && error.status === STATUS_NOT_FOUND) {
+      leaveRemote();
+      return play({ contextUri, uris, offsetUri, offsetIndex, positionMs, source });
+    }
     // Le lecteur reconnecté refuse encore ce titre dans sa playlist (titre retiré, contexte illisible) : il est lu seul.
     if (error.status !== STATUS_NOT_FOUND || !contextUri || !offsetUri) throw error;
     playedUris = cleanUris([offsetUri]);
-    await sendPlay({ uris: [offsetUri], ...(positionMs !== null ? { position_ms: positionMs } : {}) });
+    await send({ uris: [offsetUri], ...(positionMs !== null ? { position_ms: positionMs } : {}) });
   }
 }
 
@@ -1314,6 +1442,10 @@ export async function toggle() {
     return;
   }
   if (peek.active) return;
+  if (state.remote) {
+    await remoteToggle();
+    return;
+  }
   activateIfNeeded();
   if (mix.stage) cancelFade();
   if (state.pending && state.track) {
@@ -1369,6 +1501,10 @@ export function wentBack() {
 
 export async function next() {
   if (peek.active) return;
+  if (state.remote) {
+    await remoteCommand(() => post('/v1/me/player/next'));
+    return;
+  }
   wentBackAt = -Infinity;
   mix.skipRequested = true;
   if (!sdkPlayer) return;
@@ -1385,6 +1521,10 @@ export function interceptPrevious(handler) {
 
 export async function previous() {
   if (peek.active) return;
+  if (state.remote) {
+    await remoteCommand(() => post('/v1/me/player/previous'));
+    return;
+  }
   if (previousInterceptor && !state.pending) {
     try {
       if (await previousInterceptor()) return;
@@ -1400,6 +1540,13 @@ export async function previous() {
 }
 
 export async function seek(milliseconds) {
+  if (state.remote) {
+    state.position = milliseconds;
+    lastSync = performance.now();
+    notify();
+    await remoteCommand(() => put('/v1/me/player/seek', { query: { position_ms: Math.round(milliseconds) } }));
+    return;
+  }
   if (!sdkPlayer || peek.active) return;
   state.position = milliseconds;
   lastSync = performance.now();
@@ -1410,6 +1557,10 @@ export async function seek(milliseconds) {
 }
 
 export async function setVolume(volume) {
+  if (state.remote) {
+    remoteVolume(Math.min(1, Math.max(0, volume)));
+    return;
+  }
   state.volume = Math.min(1, Math.max(0, volume));
   localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
   notify();
@@ -1446,7 +1597,7 @@ const settled = (key, reported) => {
 };
 
 export async function setShuffle(enabled) {
-  requireDevice();
+  if (!state.remote) requireDevice();
   rememberShuffle(state.context?.uri, enabled);
   state.shuffle = enabled;
   notify();
@@ -1455,7 +1606,9 @@ export async function setShuffle(enabled) {
   await sendSpotifyShuffle(wanted);
 }
 
-export const sendSpotifyShuffle = (enabled) => withDevice((device) => put('/v1/me/player/shuffle', { query: { state: enabled, device_id: device } }));
+export const sendSpotifyShuffle = (enabled) => (state.remote
+  ? put('/v1/me/player/shuffle', { query: { state: enabled } })
+  : withDevice((device) => put('/v1/me/player/shuffle', { query: { state: enabled, device_id: device } })));
 
 // Lancement depuis une page : l'aléatoire de cette source est retenu d'avance, avant que le lecteur ne la joue.
 export function setShuffleFor(sourceUri, enabled) {
@@ -1464,6 +1617,10 @@ export function setShuffleFor(sourceUri, enabled) {
 
 export async function cycleRepeat() {
   const mode = REPEAT_MODES[(REPEAT_MODES.indexOf(state.repeat) + 1) % REPEAT_MODES.length];
+  if (state.remote) {
+    await setMode('repeat', mode, () => put('/v1/me/player/repeat', { query: { state: mode } }));
+    return;
+  }
   requireDevice();
   await setMode('repeat', mode, () => withDevice((device) => put('/v1/me/player/repeat', { query: { state: mode, device_id: device } })));
 }

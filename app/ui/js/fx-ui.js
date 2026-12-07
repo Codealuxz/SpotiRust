@@ -2337,4 +2337,4 @@ function paintMeters(levels) {
 }
 
 onLevels(paintMeters);
-player.subscribe((state) => setPlaying(Boolean(state.track) && !state.paused));
+player.subscribe((state) => setPlaying(Boolean(state.track) && !state.paused && !state.remote));

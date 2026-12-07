@@ -67,7 +67,7 @@ function snapshot() {
   // Spotify remplace parfois un titre par son équivalent disponible dans le pays : c'est l'identifiant demandé
   // qui est partagé, le même pour tous les participants.
   const uri = state.track?.linkedUri ?? state.track?.uri;
-  if (!uri || !TRACK_URI.test(uri)) return null;
+  if (!uri || state.remote || !TRACK_URI.test(uri)) return null;
   return { uri, position: Math.round(player.currentPosition()), paused: state.paused, rate: effects.rate, pitch: effects.pitch };
 }
 
