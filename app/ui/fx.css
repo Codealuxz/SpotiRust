@@ -582,7 +582,7 @@ html.in-settings .main { scrollbar-gutter: stable; }
 .main:has(> .view > .settings) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 .main:has(> .view > .settings) > .view { flex: 1; min-height: 0; }
 .settings { height: 100%; align-items: stretch; }
-.settings-side, .settings-page { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: smooth; scrollbar-width: thin; }
+.settings-side, .settings-page { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scroll-behavior: smooth; }
 .settings-side { position: static; }
 .settings-page { padding-bottom: 44px; padding-right: 6px; }
 @media (prefers-reduced-motion: reduce) { .settings-side, .settings-page { scroll-behavior: auto; } }

@@ -2760,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "spotirust"
-version = "1.4.2"
+version = "1.4.3"
 dependencies = [
  "audiofx",
  "block2",
