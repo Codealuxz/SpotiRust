@@ -5,7 +5,8 @@ import { z } from 'zod';
 
 const PORT = Number(process.env.PORT ?? 3000);
 // L'app SpotiRust sert son interface sur cette origine locale : un site web quelconque ne peut pas s'en réclamer.
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN ?? 'http://127.0.0.1:8888';
+// L'app de bureau (page locale) et l'app iPhone (Capacitor). Seuls les navigateurs respectent l'origine : c'est un garde-fou contre les sites web, pas une authentification.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? 'http://127.0.0.1:8888,capacitor://localhost').split(',').map((origin) => origin.trim()).filter(Boolean);
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
 const MAX_ROOMS = 300;
@@ -226,7 +227,7 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES 
 http.on('upgrade', (request, socket, head) => {
   const address = addressOf(request);
   const open = perAddress.get(address) ?? 0;
-  if (request.url !== '/jam' || request.headers.origin !== ALLOWED_ORIGIN || open >= MAX_SOCKETS_PER_ADDRESS) {
+  if (request.url !== '/jam' || !ALLOWED_ORIGINS.includes(request.headers.origin) || open >= MAX_SOCKETS_PER_ADDRESS) {
     socket.destroy();
     return;
   }
