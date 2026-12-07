@@ -69,7 +69,7 @@ fn downloads_dir() -> Option<PathBuf> {
 
 /// Écrit un export dans Téléchargements sans écraser un fichier existant, puis le montre dans le Finder ou l'Explorateur.
 pub fn export(name: &str, extension: &str, content: &str) -> Result<String, String> {
-    if !["csv", "txt"].contains(&extension) {
+    if !["csv", "txt", "json"].contains(&extension) {
         return Err("format refusé".into());
     }
     if content.len() > EXPORT_LIMIT {

@@ -28,7 +28,7 @@
 @media (prefers-reduced-motion: reduce) { :root { transition: none; } }
 
 /* Hors macOS la fenêtre garde sa barre de titre native : rien à réserver en haut. */
-:root:not([data-platform="macos"])[data-platform] { --titlebar: 0px; }
+:root:not([data-platform="macos"]):not([data-platform="windows"])[data-platform] { --titlebar: 0px; }
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; }
@@ -90,6 +90,28 @@ input { font: inherit; color: inherit; }
 .login-card .logo:hover .logo-gear, .brand:hover .logo-gear { transform: rotate(45deg); }
 @keyframes logo-turn { to { transform: rotate(360deg); } }
 .history { position: fixed; z-index: 21; top: 19px; left: 96px; display: flex; gap: 2px; }
+:root[data-platform="windows"] .history { top: 6px; left: 128px; }
+.window-controls { position: absolute; top: 6px; left: 12px; display: flex; gap: 2px; }
+.window-button { width: 34px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); background: none; transition: color 160ms var(--ease), background-color 160ms var(--ease), transform 160ms var(--ease); }
+.window-button:hover { color: var(--text); background: var(--raised); }
+.window-button.is-close:hover { color: #fff; background: #c42b1c; }
+.window-button:active { transform: scale(0.94); }
+.window-button svg { transition: transform 200ms var(--ease); }
+.window-button.is-close:hover svg { transform: rotate(90deg); }
+.window-edge { position: fixed; z-index: 100; }
+.window-edge.is-n, .window-edge.is-s { left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.window-edge.is-e, .window-edge.is-w { top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.window-edge.is-n { top: 0; }
+.window-edge.is-s { bottom: 0; }
+.window-edge.is-e { right: 0; }
+.window-edge.is-w { left: 0; }
+.window-edge.is-ne, .window-edge.is-nw, .window-edge.is-se, .window-edge.is-sw { width: 8px; height: 8px; }
+.window-edge.is-ne { top: 0; right: 0; cursor: nesw-resize; }
+.window-edge.is-sw { bottom: 0; left: 0; cursor: nesw-resize; }
+.window-edge.is-nw { top: 0; left: 0; cursor: nwse-resize; }
+.window-edge.is-se { bottom: 0; right: 0; cursor: nwse-resize; }
+.is-maximized .window-edges { display: none; }
+@media (prefers-reduced-motion: reduce) { .window-button, .window-button svg { transition: none; } }
 .history-button { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 9px; color: var(--muted); background: none; transition: color 180ms var(--ease), background-color 180ms var(--ease), transform 200ms var(--ease), opacity 180ms var(--ease); }
 .history-button .icon { transition: transform 220ms var(--ease); }
 .history-button.is-back .icon { transform: rotate(180deg); }
@@ -257,7 +279,8 @@ input { font: inherit; color: inherit; }
 .now-cover { flex: none; }
 .now .cover { width: 56px; height: 56px; border-radius: 16px; }
 .now-text { flex: 1; min-width: 0; }
-.now-name { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; }
+.now-name { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; cursor: pointer; transition: color 180ms var(--ease); }
+.now-name:hover { color: var(--accent); }
 .now-artist { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .now-swap { animation: rise 380ms var(--ease) both; }
 .transport { display: grid; justify-items: center; gap: 2px; min-width: 0; }
@@ -869,3 +892,17 @@ button.stats-row:active { transform: scale(0.985); }
 .rewind-period .icon { transform: rotate(90deg); transition: transform 200ms var(--ease); }
 .rewind-period[aria-expanded="true"] .icon { transform: rotate(-90deg); }
 @media (prefers-reduced-motion: reduce) { .rewind-period, .rewind-period .icon { transition: none; } }
+
+/* Pochette en grand : inclinée vers le curseur, avec un reflet qui le suit */
+.cover-viewer { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; perspective: 1200px; background: rgba(8, 9, 10, 0.78); cursor: zoom-out; outline: none; animation: cover-viewer-in 240ms var(--ease) backwards; transition: opacity 240ms var(--ease); }
+.cover-viewer.is-leaving { opacity: 0; pointer-events: none; }
+.cover-viewer-card { position: relative; width: min(72vmin, 640px); aspect-ratio: 1; border-radius: 14px; overflow: hidden; transform-style: preserve-3d; will-change: transform; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 40px 90px rgba(0, 0, 0, 0.6); }
+.cover-viewer-image { display: block; width: 100%; height: 100%; object-fit: cover; user-select: none; -webkit-user-select: none; }
+.cover-viewer-glare { position: absolute; left: 10%; top: 10%; width: 80%; height: 80%; border-radius: 50%; background: rgba(255, 255, 255, 0.55); filter: blur(60px); mix-blend-mode: soft-light; pointer-events: none; will-change: transform; }
+@keyframes cover-viewer-in { from { opacity: 0; } }
+.side-now-cover.is-zoomable { cursor: zoom-in; transition: transform 200ms var(--ease); }
+.side-now-cover.is-zoomable:active { transform: scale(0.97); }
+@media (prefers-reduced-motion: reduce) {
+  .cover-viewer { animation: none; }
+  .side-now-cover.is-zoomable:active { transform: none; }
+}

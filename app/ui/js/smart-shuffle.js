@@ -5,6 +5,7 @@ import { recommend } from './recommend.js';
 import { likedLibrary } from './liked-library.js';
 import { el } from './dom.js';
 import { icon } from './icons.js';
+import { reshuffleAround, unshuffleAround } from './actions.js';
 
 // Aléatoire avec recommandations : après quelques titres de la liste, un titre proche des deux qui l'entourent
 // (celui qui se termine et celui qui suit) est glissé dans la file. Spotify n'ouvre pas son propre mode à l'API.
@@ -84,11 +85,13 @@ export async function cycleShuffle() {
   if (!shuffle) {
     setSmart(false);
     await player.setShuffle(true);
+    reshuffleAround().catch((error) => log(`aléatoire : mélange refusé (${error.status ?? error.name})`));
   } else if (!smart) {
     setSmart(true);
   } else {
     setSmart(false);
     await player.setShuffle(false);
+    unshuffleAround().catch((error) => log(`aléatoire : remise dans l’ordre refusée (${error.status ?? error.name})`));
   }
 }
 

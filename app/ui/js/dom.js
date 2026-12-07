@@ -126,10 +126,13 @@ export function cover(images, size, className = 'cover') {
   return frame;
 }
 
-// Pochette floutée à bas coût : réduite à quelques pixels puis agrandie par le navigateur. Un filtre CSS blur()
+// Pochette floutée à bas coût : réduite puis agrandie par paliers par le navigateur. Un filtre CSS blur()
 // sur un fond de la taille de la fenêtre alloue plusieurs textures de cette taille et les recalcule à chaque image.
-const BLUR_SMALL = 12;
-const BLUR_CANVAS = 40;
+// Agrandie d'un coup depuis trop peu de pixels, elle tourne aux pavés et aux bandes : d'où trois fois plus de détail
+// et un agrandissement en deux temps.
+const BLUR_SMALL = 36;
+const BLUR_STEP = 72;
+const BLUR_CANVAS = 160;
 
 export function blurredCover(url, { onReady = null, onError = null } = {}) {
   const canvas = document.createElement('canvas');
@@ -144,9 +147,15 @@ export function blurredCover(url, { onReady = null, onError = null } = {}) {
     const shrink = small.getContext('2d');
     shrink.imageSmoothingQuality = 'high';
     shrink.drawImage(image, 0, 0, BLUR_SMALL, BLUR_SMALL);
+    const step = document.createElement('canvas');
+    step.width = BLUR_STEP;
+    step.height = BLUR_STEP;
+    const middle = step.getContext('2d');
+    middle.imageSmoothingQuality = 'high';
+    middle.drawImage(small, 0, 0, BLUR_STEP, BLUR_STEP);
     const grow = canvas.getContext('2d');
     grow.imageSmoothingQuality = 'high';
-    grow.drawImage(small, 0, 0, BLUR_CANVAS, BLUR_CANVAS);
+    grow.drawImage(step, 0, 0, BLUR_CANVAS, BLUR_CANVAS);
     onReady?.();
   }, { once: true });
   image.addEventListener('error', () => onError?.(), { once: true });

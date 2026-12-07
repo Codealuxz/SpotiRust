@@ -40,19 +40,34 @@ export async function checkForUpdate() {
     return { current: typeof reply?.current === 'string' ? reply.current : null, latest: null, newer: false };
   }
   log(`mise à jour : version ${reply.current}, dernière publiée ${reply.latest}`);
-  return { current: reply.current, latest: reply.latest, newer: reply.newer === true };
+  return { current: reply.current, latest: reply.latest, newer: reply.newer === true, auto: reply.auto === true };
 }
 
-function showBanner(latest) {
+// Télécharge et vérifie la nouvelle version ; l'app l'installe à sa fermeture.
+async function prepareUpdate() {
+  const reply = await request('update_download');
+  if (reply?.status !== 'ready' || !VERSION_PATTERN.test(reply.version ?? '')) {
+    log('mise à jour : téléchargement impossible');
+    return null;
+  }
+  return reply.version;
+}
+
+// ready : la version est déjà téléchargée, elle s'installera à la fermeture ; sinon on propose la page de téléchargement.
+function showBanner(latest, ready = false) {
   document.querySelector('.update-banner')?.remove();
   const leave = () => {
     node.classList.add('is-leaving');
     setTimeout(() => node.remove(), BANNER_LEAVE_MS);
   };
+  const action = ready
+    ? el('button', { class: 'update-banner-get', text: 'Redémarrer', attrs: { type: 'button' }, on: { click: () => send('update_restart') } })
+    : el('button', { class: 'update-banner-get', text: 'Télécharger', attrs: { type: 'button' }, on: { click: () => { openDownload(); leave(); } } });
+  const text = ready ? `SpotiRust ${latest} est prête, elle s’installe à la fermeture` : `SpotiRust ${latest} est disponible`;
   const node = el('div', { class: 'update-banner', attrs: { role: 'status' } }, [
     icon('download', 16),
-    el('span', { class: 'update-banner-text', text: `SpotiRust ${latest} est disponible` }),
-    el('button', { class: 'update-banner-get', text: 'Télécharger', attrs: { type: 'button' }, on: { click: () => { openDownload(); leave(); } } }),
+    el('span', { class: 'update-banner-text', text }),
+    action,
     el('button', { class: 'update-banner-close', attrs: { type: 'button', title: 'Ignorer cette version', 'aria-label': 'Ignorer cette version' }, on: { click: () => { prefs.skipped = latest; savePrefs(); leave(); } } }, [icon('close', 14)]),
   ]);
   document.body.append(node);
@@ -62,6 +77,8 @@ export function initUpdates() {
   if (!prefs.auto || Date.now() - prefs.checkedAt < CHECK_EVERY_MS) return;
   setTimeout(async () => {
     const found = await checkForUpdate();
-    if (found.newer && found.latest !== prefs.skipped) showBanner(found.latest);
+    if (!found.newer || found.latest === prefs.skipped) return;
+    const ready = found.auto ? await prepareUpdate() : null;
+    showBanner(found.latest, ready === found.latest);
   }, FIRST_CHECK_DELAY_MS);
 }

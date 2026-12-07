@@ -2,7 +2,7 @@ import { get } from './api.js';
 import { log } from './bridge.js';
 import { el, pickImage } from './dom.js';
 import { icon } from './icons.js';
-import { loadPlaylists, loadFollowedArtists, readSidebarPins, isSidebarPinned, setSidebarPin, readFolders, toggleFolder, moveToFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, readRecent, markRecent, orderRecent, contextKey, LIKED_ID, EPISODES_ID, REWIND_ID } from './library.js';
+import { loadPlaylists, loadFollowedArtists, readSidebarPins, isSidebarPinned, setSidebarPin, readFolders, toggleFolder, moveToFolder, onLibraryChange, readPinned, loadPinnedDetails, readThumbStyle, readRecent, markRecent, orderRecent, contextKey, readArchives, LIKED_ID, EPISODES_ID, REWIND_ID } from './library.js';
 import * as player from './player.js';
 import { onBuild, buildOf } from './building.js';
 import { playlistCover } from './thumbs.js';
@@ -406,6 +406,7 @@ export async function fillPlaylists(container, router, navItems) {
       ...playlists.map((playlist) => [playlist.id, playlist.name]),
       ...artists.map((artist) => [`${ARTIST_PREFIX}${artist.id}`, artist.name]),
     ]);
+    for (const { id } of readArchives()) names.delete(id);
     const nodeOf = (key) => {
       if (key === LIKED_ID) return liked.node;
       if (key === EPISODES_ID) return episodes;

@@ -102,6 +102,28 @@ function emitLibraryChange() {
   for (const listener of libraryListeners) listener();
 }
 
+// Archives : playlists cachées de la barre latérale sans être supprimées ni retirées de la bibliothèque Spotify.
+const ARCHIVE_KEY = 'spotirust-archives';
+const ARCHIVE_ID = new RegExp(`^${PLAYLIST_ID}$`);
+
+export function readArchives() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ARCHIVE_KEY));
+    return Array.isArray(raw) ? raw.filter((entry) => ARCHIVE_ID.test(entry?.id ?? '')).map((entry) => ({ id: entry.id, name: typeof entry.name === 'string' ? entry.name : '', at: Number(entry.at) || 0 })) : [];
+  } catch {
+    return [];
+  }
+}
+
+export const isArchived = (id) => readArchives().some((entry) => entry.id === id);
+
+export function setArchived(playlist, archived) {
+  const rest = readArchives().filter((entry) => entry.id !== playlist.id);
+  const next = archived ? [{ id: playlist.id, name: playlist.name ?? '', at: Date.now() }, ...rest] : rest;
+  localStorage.setItem(ARCHIVE_KEY, JSON.stringify(next));
+  emitLibraryChange();
+}
+
 const profile = cached(async () => {
   const user = await get('/v1/me');
   userId = typeof user?.id === 'string' ? user.id : null;

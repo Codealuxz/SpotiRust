@@ -26,7 +26,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 63] = [
+const ASSETS: [Asset; 69] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -49,6 +49,12 @@ const ASSETS: [Asset; 63] = [
     Asset { path: "/js/mini.js", file: "js/mini.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mini.js") },
     Asset { path: "/js/mix-art.js", file: "js/mix-art.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mix-art.js") },
     Asset { path: "/js/media-pause.js", file: "js/media-pause.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/media-pause.js") },
+    Asset { path: "/js/playlist-insights.js", file: "js/playlist-insights.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/playlist-insights.js") },
+    Asset { path: "/js/settings-backup.js", file: "js/settings-backup.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/settings-backup.js") },
+    Asset { path: "/js/capture-access.js", file: "js/capture-access.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/capture-access.js") },
+    Asset { path: "/js/scale.js", file: "js/scale.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/scale.js") },
+    Asset { path: "/js/window-frame.js", file: "js/window-frame.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/window-frame.js") },
+    Asset { path: "/js/cover-viewer.js", file: "js/cover-viewer.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/cover-viewer.js") },
     Asset { path: "/js/mixes.js", file: "js/mixes.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mixes.js") },
     Asset { path: "/js/roulette.js", file: "js/roulette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/roulette.js") },
     Asset { path: "/js/excluded.js", file: "js/excluded.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/excluded.js") },

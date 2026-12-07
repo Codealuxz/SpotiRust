@@ -199,8 +199,14 @@ button.side-device:hover .side-device-icon .icon { transform: translateY(-1px) s
 .lyrics-stage-control:hover { background: rgba(255, 255, 255, 0.16); }
 .lyrics-stage-control.is-toggle:hover { background: #fff; transform: scale(1.06); }
 .lyrics-stage-control:active, .lyrics-stage-control.is-toggle:active { transform: scale(0.94); transition-delay: 0ms; }
-@media (max-width: 820px) { .lyrics-stage-controls { display: none; } }
-@media (prefers-reduced-motion: reduce) { .lyrics-stage-controls, .lyrics-stage-control { transition: none; transform: none; } }
+.lyrics-stage-volume { position: absolute; left: 16px; bottom: 16px; z-index: 2; width: min(46%, 200px); display: flex; align-items: center; gap: 10px; padding: 8px 14px 8px 12px; border-radius: 999px; color: #fff; background: rgba(13, 15, 17, 0.62); backdrop-filter: blur(12px); opacity: 0; transform: translateY(8px); transition: opacity 240ms var(--ease), transform 320ms var(--ease); }
+.lyrics-stage-volume .scale { --fill: #fff; flex: 1; }
+.lyrics-stage-volume .scale-rest { background: rgba(255, 255, 255, 0.24); }
+.lyrics-stage-volume-icon { display: grid; place-items: center; transition: transform 200ms var(--ease); }
+.lyrics-stage-volume:hover .lyrics-stage-volume-icon { transform: scale(1.1); }
+.lyrics-stage-cover:hover .lyrics-stage-volume, .lyrics-stage-volume:focus-within { opacity: 1; transform: none; transition-delay: 60ms; }
+@media (max-width: 820px) { .lyrics-stage-controls, .lyrics-stage-volume { display: none; } }
+@media (prefers-reduced-motion: reduce) { .lyrics-stage-controls, .lyrics-stage-control, .lyrics-stage-volume { transition: none; transform: none; } }
 .lyrics-stage-cover.is-placeholder { color: var(--muted); }
 .lyrics-stage-title { margin: 0; padding-top: 2px; font-size: clamp(22px, 2.4vw, 34px); font-weight: 800; line-height: 1.12; letter-spacing: -0.02em; color: var(--text); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .lyrics-stage-artists { margin: 0; font-size: 16px; font-weight: 600; color: color-mix(in srgb, var(--text) 74%, transparent); }
@@ -286,7 +292,7 @@ body:has(.lyrics-stage) .account { visibility: hidden; }
 /* Plein écran sans paroles : la pochette seule, au centre. */
 .lyrics-stage.is-solo .lyrics-stage-grid { grid-template-columns: minmax(0, 1fr); justify-items: center; }
 .lyrics-stage.is-solo .lyrics-stage-scroller { display: none; }
-.lyrics-stage.is-solo .lyrics-stage-info { justify-self: center; width: min(100%, 46vh, 520px); text-align: center; }
+.lyrics-stage.is-solo .lyrics-stage-info { justify-self: center; width: min(100%, 62vh, 720px); text-align: center; }
 /* Pas de transition : une animation continue ferait recalculer la page 60 fois par seconde. Le niveau arrive 20 fois par seconde, ce qui suffit. */
 .lyrics-stage-veil { will-change: opacity; }
 @media (prefers-reduced-motion: reduce) { .side-stage-bar, .side-stage-bar .icon-expand { transition: none; } }

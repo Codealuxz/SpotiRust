@@ -4,10 +4,14 @@
 mod api;
 mod apps;
 mod audio;
+#[cfg(target_os = "macos")]
+mod capture_access;
 mod auth;
 mod config;
 #[cfg(any(target_os = "macos", windows))]
 mod desk;
+#[cfg(windows)]
+mod desktop_shortcut;
 mod genres;
 mod haptic;
 mod karaoke_model;
@@ -80,6 +84,21 @@ const FRAME_SCRIPT_FILE: &str = "js/frame.js";
 const FRAME_SCRIPT: &str = include_str!("../ui/js/frame.js");
 const ORIGIN_PLACEHOLDER: &str = "__APP_ORIGIN__";
 /// Numérote les pastilles demandées : leur pochette arrive par le réseau, donc dans le désordre.
+fn resize_direction(edge: &str) -> Option<tao::window::ResizeDirection> {
+    use tao::window::ResizeDirection;
+    Some(match edge {
+        "n" => ResizeDirection::North,
+        "s" => ResizeDirection::South,
+        "e" => ResizeDirection::East,
+        "w" => ResizeDirection::West,
+        "ne" => ResizeDirection::NorthEast,
+        "nw" => ResizeDirection::NorthWest,
+        "se" => ResizeDirection::SouthEast,
+        "sw" => ResizeDirection::SouthWest,
+        _ => return None,
+    })
+}
+
 static TOAST_ORDER: AtomicU64 = AtomicU64::new(0);
 
 enum AppEvent {
@@ -87,6 +106,10 @@ enum AppEvent {
     Reply { id: u64, payload: String },
     Drag,
     Zoom,
+    Minimize,
+    Close,
+    /// Bord saisi pour redimensionner une fenêtre sans cadre (Windows).
+    Resize(String),
     Fullscreen(bool),
     RadioFind { id: u64, track_id: String },
     RadioLogin(bool),
@@ -116,6 +139,9 @@ enum IpcMessage {
     Idle,
     Drag,
     Zoom,
+    Minimize,
+    Close,
+    Resize { edge: String },
     Fullscreen { on: bool },
     RadioFind { id: u64, track_id: String },
     RadioLogin { show: bool },
@@ -128,6 +154,8 @@ enum IpcMessage {
     Fx(FxRequest),
     FxTransition(FxTransition),
     FxSource { gain: f32 },
+    FxAskAccess,
+    FxOpenSettings,
     FxSpin { id: Option<u64>, up: bool, seconds: f32 },
     KaraokeModel { id: u64 },
     AudioOutputs { id: u64 },
@@ -150,6 +178,8 @@ enum IpcMessage {
     Haptic { kind: haptic::Haptic },
     UpdateCheck { id: u64 },
     UpdateOpen,
+    UpdateDownload { id: u64 },
+    UpdateRestart,
     StoreGet { id: u64, key: String },
     StorePut { key: String, value: Value },
     Export { id: u64, name: String, extension: String, content: String },
@@ -287,6 +317,13 @@ impl Bridge {
             IpcMessage::UpdateOpen => {
                 thread::spawn(update::open_page);
             }
+            IpcMessage::UpdateDownload { id } => {
+                thread::spawn(move || bridge.reply(id, update::download(&bridge.http)));
+            }
+            IpcMessage::UpdateRestart => {
+                update::want_relaunch();
+                self.send(AppEvent::Close);
+            }
             IpcMessage::StoreGet { id, key } => {
                 thread::spawn(move || bridge.reply(id, store::get(&key)));
             }
@@ -367,6 +404,9 @@ impl Bridge {
             }
             IpcMessage::Drag => self.send(AppEvent::Drag),
             IpcMessage::Zoom => self.send(AppEvent::Zoom),
+            IpcMessage::Minimize => self.send(AppEvent::Minimize),
+            IpcMessage::Close => self.send(AppEvent::Close),
+            IpcMessage::Resize { edge } => self.send(AppEvent::Resize(edge)),
             IpcMessage::Fullscreen { on } => self.send(AppEvent::Fullscreen(on)),
             IpcMessage::RadioFind { id, track_id } => self.send(AppEvent::RadioFind { id, track_id }),
             IpcMessage::RadioLogin { show } => self.send(AppEvent::RadioLogin(show)),
@@ -398,6 +438,11 @@ impl Bridge {
             IpcMessage::Fx(request) => self.fx.configure(request),
             IpcMessage::FxTransition(request) => self.fx.transition(request),
             IpcMessage::FxSource { gain } => self.fx.source_gain(gain),
+            IpcMessage::FxAskAccess => self.fx.ask_access(),
+            IpcMessage::FxOpenSettings => {
+                #[cfg(target_os = "macos")]
+                capture_access::open_settings();
+            }
             IpcMessage::FxSpin { id, up, seconds } => {
                 self.fx.spin(up, seconds);
                 // La page en arrière-plan voit ses minuteries ralenties : c'est d'ici qu'on lui dit quand le freinage est fini.
@@ -608,17 +653,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    #[cfg(windows)]
+    desktop_shortcut::spawn();
     let builder = WindowBuilder::new()
         .with_title(APP_NAME)
         .with_inner_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1))
         .with_min_inner_size(LogicalSize::new(WINDOW_MIN_SIZE.0, WINDOW_MIN_SIZE.1));
-    // Sur macOS l'interface s'étend sous la barre de titre ; ailleurs la fenêtre garde sa barre native.
+    // Sur macOS l'interface s'étend sous la barre de titre. Sur Windows la fenêtre perd son cadre : l'interface dessine
+    // sa propre barre, avec les boutons de fenêtre à gauche comme sur Mac.
     #[cfg(target_os = "macos")]
     let builder = builder
         .with_titlebar_transparent(true)
         .with_fullsize_content_view(true)
         .with_title_hidden(true)
         .with_traffic_light_inset(LogicalPosition::new(TRAFFIC_LIGHT_INSET.0, TRAFFIC_LIGHT_INSET.1));
+    #[cfg(windows)]
+    let builder = {
+        use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+        let icon = || tao::window::Icon::from_resource(1, None).ok();
+        builder.with_window_icon(icon()).with_taskbar_icon(icon()).with_decorations(false).with_undecorated_shadow(true)
+    };
     let window = builder.build(&event_loop)?;
 
     let allowed_prefix = format!("{ORIGIN}/");
@@ -697,6 +751,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let script = match event {
+            // Une mise à jour téléchargée s'installe une fois l'app fermée, quelle que soit la façon de quitter.
+            Event::LoopDestroyed => {
+                update::apply_pending();
+                return;
+            }
             #[cfg(target_os = "macos")]
             Event::NewEvents(StartCause::Init) => {
                 menu.init_for_nsapp();
@@ -864,6 +923,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Event::UserEvent(AppEvent::Zoom) => {
                 window.set_maximized(!window.is_maximized());
+                return;
+            }
+            Event::UserEvent(AppEvent::Minimize) => {
+                window.set_minimized(true);
+                return;
+            }
+            Event::UserEvent(AppEvent::Close) => {
+                api::flush();
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
+            Event::UserEvent(AppEvent::Resize(edge)) => {
+                if let Some(direction) = resize_direction(&edge)
+                    && let Err(error) = window.drag_resize_window(direction)
+                {
+                    eprintln!("[app] redimensionnement impossible : {error}");
+                }
                 return;
             }
             Event::UserEvent(AppEvent::Fullscreen(on)) => {

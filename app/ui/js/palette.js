@@ -27,6 +27,7 @@ function commands(router) {
     { label: 'Artistes suivis', hint: 'Aller à', icon: 'user', run: go({ name: 'artists' }) },
     { label: 'Vos épisodes', hint: 'Aller à', icon: 'podcast', run: go({ name: 'episodes' }) },
     { label: 'Contenu récent', hint: 'Aller à', icon: 'refresh', run: go({ name: 'recent' }) },
+    { label: 'Archives', hint: 'Aller à', icon: 'archive', run: go({ name: 'archives' }) },
     { label: 'Statistiques d’écoute', hint: 'Aller à', icon: 'chart', run: go({ name: 'stats' }) },
     { label: 'Rétrospective', hint: 'Aller à', icon: 'sparkle', run: go({ name: 'retro' }) },
     { label: 'Profil', hint: 'Aller à', icon: 'user', run: go({ name: 'profile' }) },

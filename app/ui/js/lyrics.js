@@ -21,6 +21,9 @@ const SECONDS_PER_WEIGHT = 0.085;
 const MIN_LINE_SECONDS = 1.2;
 const LINE_FILL = 0.92;
 const LAST_LINE_SECONDS = 4;
+// Texte sans horodatage : il défile au prorata de la lecture, en laissant passer l'intro et la fin.
+const PLAIN_LEAD_RATIO = 0.06;
+const PLAIN_TAIL_RATIO = 0.06;
 // Au-delà, toutes les lignes ont le même flou : inutile de distinguer la 6e de la 60e.
 const MAX_DISTANCE = 5;
 
@@ -34,8 +37,7 @@ const TEXTS = {
   errorTitle: 'Paroles indisponibles',
   errorText: 'Le service de paroles ne répond pas pour le moment.',
   retry: 'Réessayer',
-  unsynced: 'Paroles non synchronisées',
-  source: 'Paroles fournies par LRCLIB',
+  source: (name, unsynced) => `Paroles fournies par ${name ?? 'LRCLIB'}${unsynced ? ', sans synchronisation' : ''}`,
   gap: '· · ·',
 };
 
@@ -108,9 +110,10 @@ function parsePlain(text) {
 function interpret(reply) {
   if (reply?.status === 'none') return { kind: 'none' };
   if (reply?.status !== 'ok') return { kind: 'error' };
+  const source = typeof reply.source === 'string' ? reply.source : null;
   const synced = typeof reply.synced === 'string' ? parseSynced(reply.synced) : [];
-  if (synced.length) return { kind: 'synced', lines: synced };
-  if (typeof reply.plain === 'string') return { kind: 'plain', lines: parsePlain(reply.plain) };
+  if (synced.length) return { kind: 'synced', lines: synced, source };
+  if (typeof reply.plain === 'string') return { kind: 'plain', lines: parsePlain(reply.plain), source };
   return { kind: reply.instrumental === true ? 'instrumental' : 'none' };
 }
 
@@ -175,6 +178,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
   let token = 0;
   let lines = [];
   let rows = [];
+  let plain = null;
   let current = -1;
   let currentWord = -1;
   let following = false;
@@ -188,6 +192,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
 
   function reset(content) {
     lines = [];
+    plain = null;
     rows = [];
     current = -1;
     currentWord = -1;
@@ -230,7 +235,22 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
     });
   }
 
+  // Texte sans horodatage : la ligne au niveau du repère avance au même rythme que la lecture.
+  function scrollPlain() {
+    const scroller = getScroller();
+    const duration = player.getState().duration;
+    if (!scroller || !(duration > 0) || performance.now() - manualScrollAt < MANUAL_SCROLL_PAUSE_MS) return;
+    const progress = clamp01((player.currentPosition() / duration - PLAIN_LEAD_RATIO) / (1 - PLAIN_LEAD_RATIO - PLAIN_TAIL_RATIO));
+    const box = plain.getBoundingClientRect();
+    const top = scroller.scrollTop + box.top - scroller.getBoundingClientRect().top;
+    scroller.scrollTop = top + progress * box.height - scroller.clientHeight * focusRatio;
+  }
+
   function update() {
+    if (plain) {
+      scrollPlain();
+      return;
+    }
     const seconds = player.currentPosition() / 1000 + LEAD_SECONDS;
     const index = activeIndex(lines, seconds);
     if (index !== current) {
@@ -244,7 +264,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
 
   // Le suivi mot par mot tourne à chaque image, mais seulement tant que ce volet est réellement visible.
   function frame() {
-    if (!node.isConnected || lines.length === 0 || !isLive()) {
+    if (!node.isConnected || (lines.length === 0 && !plain) || !isLive()) {
       following = false;
       return;
     }
@@ -258,7 +278,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
   }
 
   function tick() {
-    if (lines.length === 0 || following) return;
+    if ((lines.length === 0 && !plain) || following) return;
     following = true;
     frame();
   }
@@ -275,7 +295,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
   }
 
   function render(result, retry) {
-    const credit = compact ? null : el('p', { class: 'lyrics-credit', text: TEXTS.source });
+    const credit = compact ? null : el('p', { class: 'lyrics-credit', text: TEXTS.source(result.source, result.kind === 'plain') });
     if (result.kind === 'synced') {
       reset([]);
       lines = result.lines;
@@ -286,7 +306,11 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
       tick();
     } else if (result.kind === 'plain') {
       const text = result.lines.map((line) => el('p', { class: line ? 'lyrics-plain-line' : 'lyrics-plain-line is-break', text: line }));
-      reset([el('p', { class: 'lyrics-note', text: TEXTS.unsynced }), el('div', { class: 'lyrics-plain' }, text), credit]);
+      const block = el('div', { class: 'lyrics-plain' }, text);
+      reset([block, credit]);
+      plain = block;
+      manualScrollAt = 0;
+      tick();
     } else if (result.kind === 'instrumental') {
       reset([message(TEXTS.instrumentalTitle, TEXTS.instrumentalText, null, compact)]);
     } else if (result.kind === 'none') {

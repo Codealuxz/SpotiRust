@@ -1,7 +1,9 @@
+import { openCoverViewer } from './cover-viewer.js';
 import { get, put } from './api.js';
 import { REWIND_SOURCE_URI } from './library.js';
 import { outputChanged } from './output-eq.js';
 import { log, send, request } from './bridge.js';
+import { createScale } from './scale.js';
 import { el, cover, fuse, pickImage, blurredCover, formatDuration, artistNames, artistLinks } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
@@ -45,8 +47,8 @@ const PEEK_FOCUS_RATIO = 0.5;
 const STAGE_FOCUS_RATIO = 0.42;
 
 const COVER_NOW = 288;
-const COVER_STAGE = 480;
-const BACKDROP_SIZE = 300;
+const COVER_STAGE = 640;
+const BACKDROP_SIZE = 640;
 const COVER_ROW = 36;
 const ICON_CONTROL = 17;
 const ICON_SMALL = 15;
@@ -114,6 +116,9 @@ const ABOUT_PHOTO = 288;
 const ABOUT_GENRES = 3;
 const STAGE_PREVIOUS_LABEL = 'Titre précédent';
 const STAGE_NEXT_LABEL = 'Titre suivant';
+const STAGE_VOLUME_LABEL = 'Volume';
+const STAGE_VOLUME_ICON = 18;
+const STAGE_VOLUME_STEP = 0.05;
 const STAGE_PLAY_LABEL = 'Lecture';
 const STAGE_PAUSE_LABEL = 'Pause';
 const ICON_STAGE_PLAY = 30;
@@ -175,12 +180,24 @@ function toggleButton(iconName, label, onClick) {
 }
 
 
-function largeCover(images) {
+function largeCover(images, label) {
   const frame = cover(images, COVER_NOW, 'cover side-now-cover');
   if (!frame.firstChild) {
     frame.classList.add('is-placeholder');
     frame.append(icon('disc', ICON_PLACEHOLDER));
+    return frame;
   }
+  const open = () => openCoverViewer(images, label, frame);
+  frame.classList.add('is-zoomable');
+  frame.setAttribute('role', 'button');
+  frame.setAttribute('tabindex', '0');
+  frame.setAttribute('aria-label', 'Agrandir la pochette');
+  frame.addEventListener('click', open);
+  frame.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    open();
+  });
   return frame;
 }
 
@@ -209,7 +226,7 @@ function trackCard(track, router) {
   const card = el('article', { class: 'side-now-card' }, [
     el('div', { class: 'side-now-art' }, [
       el('div', { class: 'side-now-glow', attrs: { 'aria-hidden': 'true' } }, backdropImage(track.album?.images)),
-      largeCover(track.album?.images),
+      largeCover(track.album?.images, track.album?.name ?? track.name),
       more,
     ]),
     el('div', { class: 'side-now-head' }, [
@@ -794,6 +811,32 @@ function stageControls() {
   ]);
 }
 
+// Volume posé en bas à gauche de la pochette, visible au survol comme les commandes de lecture.
+function stageVolume() {
+  const scale = createScale({ onChange: (ratio) => player.setVolume(ratio).catch(report) });
+  const glyph = el('span', { class: 'lyrics-stage-volume-icon', attrs: { 'aria-hidden': 'true' } });
+  const node = el('div', { class: 'lyrics-stage-volume', attrs: { role: 'group', 'aria-label': STAGE_VOLUME_LABEL, title: STAGE_VOLUME_LABEL } }, [glyph, scale.node]);
+  node.paint = (volume) => {
+    scale.set(volume);
+    const name = volume === 0 ? 'volumeMuted' : 'volume';
+    if (glyph.dataset.shown === name) return;
+    glyph.dataset.shown = name;
+    glyph.replaceChildren(icon(name, STAGE_VOLUME_ICON));
+  };
+  node.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const next = Math.min(1, Math.max(0, player.getState().volume - Math.sign(event.deltaY) * STAGE_VOLUME_STEP));
+    node.paint(next);
+    player.setVolume(next).catch(report);
+  }, { passive: false });
+  node.paint(player.getState().volume);
+  return node;
+}
+
+function syncStageVolume(root, volume) {
+  for (const node of root.querySelectorAll('.lyrics-stage-volume')) node.paint?.(volume);
+}
+
 function syncStageToggle(root, paused) {
   const name = paused ? 'play' : 'pause';
   const label = paused ? STAGE_PLAY_LABEL : STAGE_PAUSE_LABEL;
@@ -812,7 +855,7 @@ function stageInfo(track) {
     frame.classList.add('is-placeholder');
     frame.append(icon('disc', ICON_PLACEHOLDER));
   }
-  if (track) frame.append(stageControls());
+  if (track) frame.append(stageControls(), stageVolume());
   return [
     frame,
     el('h2', { class: 'lyrics-stage-title', text: track?.name ?? IDLE_TITLE }),
@@ -920,7 +963,9 @@ function createLyricsStage({ later, onToggle }) {
 
   function tick() {
     lyrics.tick();
-    syncStageToggle(info, player.getState().paused);
+    const { paused, volume } = player.getState();
+    syncStageToggle(info, paused);
+    syncStageVolume(info, volume);
   }
 
   function onKey(event) {
@@ -1044,7 +1089,7 @@ export function createSidePanel({ router, toast }) {
     devices: toggleButton('devices', DEVICES_BUTTON_LABEL, () => toggle('devices')),
   };
 
-  const handle = el('button', { class: 'side-handle', attrs: { type: 'button', title: HANDLE_LABEL, 'aria-label': HANDLE_LABEL }, on: { click: () => commit({ open: true }) } }, [icon('chevron', ICON_SMALL)]);
+  const handle = el('button', { class: 'side-handle', attrs: { type: 'button', title: HANDLE_LABEL, 'aria-label': HANDLE_LABEL }, on: { click: () => reveal(tab) } }, [icon('chevron', ICON_SMALL)]);
 
   function checkLyrics(uri) {
     const { track, duration } = lyricsTarget();
@@ -1153,8 +1198,20 @@ export function createSidePanel({ router, toast }) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ open, tab }));
   }
 
+  // Réglages, rétrospective et statistiques prennent toute la largeur et cachent le panneau : on les quitte pour l'afficher.
+  const coveredByPage = () => document.documentElement.classList.contains('in-settings') || document.body.classList.contains('is-retro');
+
+  function reveal(name) {
+    if (coveredByPage()) {
+      if (router.canGoBack()) router.back();
+      else router.navigate({ name: 'home' });
+    }
+    commit({ open: true, tab: name });
+  }
+
   function toggle(name) {
-    commit(open && tab === name ? { open: false } : { open: true, tab: name });
+    if (open && tab === name && !coveredByPage()) commit({ open: false });
+    else reveal(name);
   }
 
   function close() {
@@ -1281,5 +1338,5 @@ export function createSidePanel({ router, toast }) {
   // Le panneau n'est rattaché à .shell qu'une fois rendu à l'appelant : l'état mémorisé s'applique au tour suivant.
   if (stored.open) later(() => update({ open: true }), 0);
 
-  return { node, handle, buttons: [toggles.queue, toggles.lyrics, toggles.devices], dispose };
+  return { node, handle, buttons: [toggles.queue, toggles.lyrics, toggles.devices], showNow: () => reveal(HOME_TAB), dispose };
 }

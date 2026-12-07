@@ -5,6 +5,7 @@ import { outputPauseEnabled, setOutputPause } from './output-pause.js';
 import { mediaPauseEnabled, setMediaPause } from './media-pause.js';
 import { outputEqEnabled, setOutputEq, knownOutputs, outputCurve, setOutputCurve, onOutputEq, refreshOutputs } from './output-eq.js';
 import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, openDownload } from './update.js';
+import { exportSettings, importSettings } from './settings-backup.js';
 import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset, eqPresetCurve, NORMALIZE_LEVELS, getNormalize, setNormalize } from './fx.js';
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
 import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
@@ -58,8 +59,8 @@ const PROCESSING_HINT = 'Coupé, le moteur ne capte plus rien : graves, réverb,
 const BLOCKED_FLAG = 'Indisponible';
 const BLOCKED_TEXTS = {
   denied: {
-    short: 'macOS n’a pas autorisé la capture du son : seule la vitesse agit.',
-    notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son. Autorise-le dans Réglages Système > Confidentialité et sécurité > Enregistrement de l’écran et de l’audio système, puis réessaie.',
+    short: 'macOS n’a pas autorisé la capture du son : la musique joue normalement, seule la vitesse agit.',
+    notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son : la musique joue normalement, sans effets. Clique sur Autoriser pour que macOS te repose la question.',
   },
   unsupported: IS_MAC
     ? {
@@ -90,6 +91,7 @@ const formatRate = (value) => `${value.toFixed(2).replace('.', ',')}×`;
 const formatDecibels = (value) => `${signed(value)}${NBSP}dB`;
 const formatPercent = (value) => `${Math.round(value * PERCENT)}${NBSP}%`;
 const formatWidth = (value) => (value === 0 ? 'Normal' : value <= -1 ? 'Mono' : `${value > 0 ? '+' : '−'}${Math.round(Math.abs(value) * PERCENT)}${NBSP}%`);
+const formatBalance = (value) => (value === 0 ? 'Centre' : `${Math.round(Math.abs(value) * PERCENT)}${NBSP}% ${value < 0 ? 'à gauche' : 'à droite'}`);
 const formatSeconds = (value) => `${compact(value, 1)}${NBSP}s`;
 const formatMilliseconds = (value) => `${Math.round(value * MS_PER_SECOND)}${NBSP}ms`;
 const formatFrequency = (hertz) => (hertz >= KILO ? `${compact(hertz / KILO, 1)}${NBSP}kHz` : `${hertz}${NBSP}Hz`);
@@ -120,6 +122,7 @@ const KNOBS = {
   lofi: { label: 'Écrasement', ariaLabel: 'Lo-fi', step: 0.01, format: formatPercent, tag: 'lo-fi' },
   width: { label: 'Largeur', ariaLabel: 'Largeur stéréo', step: 0.01, format: formatWidth, tag: 'largeur' },
   vinyl: { label: 'Grain', ariaLabel: 'Grain du vinyle', step: 0.01, format: formatPercent, tag: 'vinyle' },
+  balance: { label: 'Balance', ariaLabel: 'Balance gauche-droite', step: 0.01, format: formatBalance },
 };
 
 function pressable(className, children, onPress, attrs = {}) {
@@ -672,7 +675,13 @@ function playbackPage() {
     hint: 'Ramène chaque titre vers un même volume moyen, mesuré sur quelques secondes : les nuances d’un morceau restent intactes, seul l’écart d’un titre à l’autre se resserre. Passe par le moteur audio, qui doit être activé dans les options.',
   });
   const normalize = { sync: () => levels.show(getNormalize()) };
-  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, outputCard]), [speed, processing, pitch, meters, quick, fade, normalize]);
+  const mono = settingSwitch('mono', 'Son mono');
+  const balance = sliderControl('balance');
+  const listeningCard = section('Écoute', [switchRow(mono, 'Les deux oreilles reçoivent tout le morceau : rien ne se perd avec un seul écouteur.'), balance.node], {
+    audio: true,
+    hint: 'Pour un seul écouteur ou une oreille qui entend moins bien. Ces réglages ne font partie d’aucun mix et passent par le moteur audio, qui doit être activé dans les options.',
+  });
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, listeningCard, outputCard]), [speed, processing, pitch, meters, quick, fade, normalize, mono, balance]);
 }
 
 const sameCurve = (first, second) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
@@ -1233,7 +1242,7 @@ function enginePage() {
   const text = el('span');
   const line = el('p', { class: 'settings-status', attrs: { role: 'status' } }, [el('span', { class: 'settings-status-dot' }), text]);
   const noticeText = el('p', { class: 'settings-notice-text' });
-  const retry = pressable('fx-ghost', [icon('reset', 15), el('span', { text: 'Réessayer' })], retryAudio);
+  const retry = pressable('fx-ghost', [icon('reset', 15), el('span', { text: IS_MAC ? 'Autoriser' : 'Réessayer' })], retryAudio);
   const notice = el('div', { class: 'notice', attrs: { role: 'note' } }, [icon('alert', 18), el('div', { class: 'settings-notice-body' }, [noticeText, retry])]);
   const linked = factRow('Lecteur');
   const rate = factRow('Vitesse appliquée');
@@ -1738,6 +1747,42 @@ function updatePage() {
   return { node, onShow: () => { if (!looked) look(); } };
 }
 
+// Réglages emportés d'un ordinateur à l'autre : un fichier JSON dans Téléchargements, relu à l'import.
+function backupPage() {
+  const exportButton = pressable('fx-chip', [icon('download', 14), el('span', { text: 'Exporter les réglages' })], async () => {
+    try {
+      const { file, count } = await exportSettings();
+      notify(`${count} réglages enregistrés dans Téléchargements : ${file}`);
+    } catch (error) {
+      notify(error.message);
+    }
+  });
+  const importButton = pressable('fx-chip', [icon('plus', 14), el('span', { text: 'Importer un fichier…' })], async () => {
+    const confirmed = await openDialog({
+      title: 'Remplacer les réglages ?',
+      message: 'Les réglages du fichier remplacent ceux de cet ordinateur, puis l’interface redémarre : la lecture s’arrête un instant.',
+      confirmLabel: 'Choisir le fichier',
+    });
+    if (!confirmed) return;
+    try {
+      const count = await importSettings();
+      if (count === null) return;
+      if (count === 0) {
+        notify('Aucun réglage reconnu dans ce fichier.');
+        return;
+      }
+      notify(`${count} réglages importés, redémarrage…`);
+      location.reload();
+    } catch (error) {
+      notify(error.message);
+    }
+  });
+  const card = section('Sauvegarde des réglages', [el('div', { class: 'fx-chips' }, [exportButton, importButton])], {
+    hint: 'Effets, mix, courbes d’égaliseur, thème, raccourcis, préférences, dossiers et archives, dans un seul fichier, pour passer du Mac au PC. Aucun jeton ni identifiant n’y est écrit : la connexion Spotify et ListenBrainz se refait sur l’autre ordinateur.',
+  });
+  return { node: el('div', { class: 'settings-stack' }, [card]), sync() {} };
+}
+
 function storagePage() {
   const totalValue = el('span', { class: 'disk-total-value', text: '…' });
   const totalLabel = el('span', { class: 'disk-total-label', text: 'mesure en cours' });
@@ -2187,6 +2232,7 @@ function settingsPages(onLogout, profile) {
     ],
     storage: [
       { title: 'Stockage', intro: `Ce que SpotiRust garde sur ${THIS_DEVICE}, et de quoi le vider.`, ...storagePage() },
+      { title: 'Sauvegarde', intro: 'Exporter tes réglages dans un fichier, et les reprendre sur un autre ordinateur.', ...backupPage() },
       { title: 'Mise à jour', intro: 'La version installée et la dernière publiée.', ...updatePage() },
       { title: 'Ressources', intro: `Ce que SpotiRust consomme en ce moment : mémoire${IS_MAC ? ', processeur et carte graphique' : ' et processeur'}.`, ...resourcesPage() },
     ],

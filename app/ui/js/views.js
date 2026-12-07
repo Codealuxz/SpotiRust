@@ -8,7 +8,7 @@ import { STYLES, stylesOf, hasGenres, fetchGenres } from './genres.js';
 import * as player from './player.js';
 import { renderSettings } from './fx-ui.js';
 import { closeMenus, openMenu, isMenuAnchoredTo } from './menu.js';
-import { createMenus, shufflePlay, loadSaved, showSaved, onLikedChange } from './actions.js';
+import { createMenus, shufflePlay, shuffleFrom, shuffledAfter, loadSaved, showSaved, onLikedChange } from './actions.js';
 import { discoverSpotifyPlaylists } from './discover.js';
 import { playlistCover, isSpotifyGenerated } from './thumbs.js';
 import { recommend, currentRadio } from './recommend.js';
@@ -20,7 +20,7 @@ import { MONTHS, readPeriod, writePeriod, periodLabel, rewindTracks } from './re
 import { cycleShuffle, isSmartShuffle, onSmartShuffle, shuffleLabel } from './smart-shuffle.js';
 import { MIXES, mixOf, moreSuggestions, shownSuggestions } from './mixes.js';
 import {
-  loadPlaylists, loadProfile, findPlaylist, loadTopArtists, loadTopTracks, isDenied,
+  loadPlaylists, readArchives, loadProfile, findPlaylist, loadTopArtists, loadTopTracks, isDenied,
   parsePlaylistLink, playlistIdFromUri, readPinned, findPinned, pinPlaylist, unpinPlaylist, renamePinned, loadPinnedDetails,
   isEditablePlaylist, isOwnPlaylist, readPeek, writePeek, readSort, writeSort, SORT_KEYS, DEFAULT_SORT, LIKED_ID,
   markRecent, routeKey, contextKey, REWIND_SOURCE_URI, readRecent, patchPlaylist,
@@ -963,7 +963,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   }
 
   const queueFrom = (tracks, position) => tracks.slice(position, position + QUEUE_WINDOW).map((track) => track.uri);
-  const playQueue = (track, position, tracks) => player.play({ uris: queueFrom(tracks, position) });
+  // En aléatoire, le titre choisi part d'abord puis toute la liste est mélangée, pas seulement ses voisins.
+  const playQueue = (track, position, tracks) => player.play({ uris: player.shuffleFor(null) ? shuffledAfter(track.uri, tracks.map((entry) => entry.uri)) : queueFrom(tracks, position) });
 
   // Toute la bibliothèque locale des likes est mélangée, pas seulement quelques pages tirées au sort.
   async function shuffleLiked(total) {
@@ -997,17 +998,27 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     }, [icon(name, BAR_ICON)]);
   }
 
-  function shuffleToggle() {
-    const button = barButton('shuffle', 'Lecture aléatoire', cycleShuffle, 'has-dot');
-    button.append(el('span', { class: 'control-spark', attrs: { 'aria-hidden': 'true' } }, [icon('sparkle', 9)]));
-    const paint = () => {
-      const { shuffle } = player.getState();
-      button.classList.toggle('is-on', shuffle);
-      button.classList.toggle('is-smart', isSmartShuffle());
-      button.setAttribute('aria-pressed', String(shuffle));
-      button.title = shuffleLabel();
-      button.setAttribute('aria-label', shuffleLabel());
+  // Sur une page, le bouton montre l'aléatoire retenu pour cette source ; il ne pilote le lecteur que si elle joue.
+  function shuffleToggle(source = null) {
+    const playingHere = () => !source || player.isPlayingSource(source);
+    const toggle = () => {
+      if (playingHere()) return cycleShuffle();
+      player.setShuffleFor(source, !player.shuffleFor(source));
+      paint();
+      return null;
     };
+    const button = barButton('shuffle', 'Lecture aléatoire', toggle, 'has-dot');
+    button.append(el('span', { class: 'control-spark', attrs: { 'aria-hidden': 'true' } }, [icon('sparkle', 9)]));
+    function paint() {
+      const here = playingHere();
+      const shuffle = here ? player.getState().shuffle : player.shuffleFor(source);
+      const label = here ? shuffleLabel() : shuffle ? 'Lecture aléatoire' : 'Lecture aléatoire coupée';
+      button.classList.toggle('is-on', shuffle);
+      button.classList.toggle('is-smart', here && isSmartShuffle());
+      button.setAttribute('aria-pressed', String(shuffle));
+      button.title = label;
+      button.setAttribute('aria-label', label);
+    }
     watchPlayer(paint);
     onLeave(onSmartShuffle(paint));
     return button;
@@ -1045,12 +1056,12 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     return button;
   }
 
-  function actionBar({ onPlay, contextUri = null, entity = null, library = false, mix = false, tools = [] }) {
+  function actionBar({ onPlay, contextUri = null, source = contextUri, entity = null, library = false, mix = false, tools = [] }) {
     const more = entity && barButton('more', 'Plus d’actions', () => menus.openFor(more, entity.kind, entity.value));
     more?.setAttribute('aria-haspopup', 'menu');
     return el('div', { class: 'view-bar' }, [
       playToggle(onPlay, contextUri),
-      shuffleToggle(),
+      shuffleToggle(source),
       mix ? mixToggle() : null,
       library ? menus.libraryButton(entity.kind, entity.value, 'bar-button') : null,
       more,
@@ -1498,7 +1509,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const play = el('button', {
       class: 'quick-play',
       attrs: { title: 'Lire', 'aria-label': 'Lire' },
-      on: { click: () => playLiked(player.getState().shuffle).catch(report) },
+      on: { click: () => playLiked(player.shuffleFor(LIKED_SOURCE.uri)).catch(report) },
     }, [icon('play', 16)]);
     return el('div', { class: 'quick-card' }, [open, play]);
   }
@@ -1913,6 +1924,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         art: { id: LIKED_ID, name: 'Titres likés' },
         backdrop: first.items.find((entry) => entry.track?.album?.images?.length)?.track.album.images,
         bar: first.total > 0 ? actionBar({
+          source: LIKED_SOURCE.uri,
           mix: true,
           tools: [
             filterTool((text) => tracks?.setQuery(text)),
@@ -1922,7 +1934,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
             }),
           ],
           onPlay: async () => {
-            const { shuffle } = player.getState();
+            const shuffle = player.shuffleFor(LIKED_SOURCE.uri);
             // Toute la liste, dans l'ordre affiché : la première page vient de Spotify et passe devant l'index local,
             // qui date du démarrage et ignore les derniers likes. Un style choisi ne joue que ses titres.
             const pool = styles.picked() ? tracks.shown() : await tracks.whole();
@@ -1961,7 +1973,11 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           const page = offset === 0 ? first : await peek('/v1/me/tracks', { limit: PAGE_SIZE, offset });
           return page ? toPage(page) : null;
         },
-        playTrack: (track, position, list) => player.play({ uris: queueFrom(list, position), source: LIKED_SOURCE }),
+        playTrack: async (track, position, list) => {
+          if (!player.shuffleFor(LIKED_SOURCE.uri)) return player.play({ uris: queueFrom(list, position), source: LIKED_SOURCE });
+          const pool = styles.picked() ? tracks.shown() : await tracks.whole();
+          return player.play({ uris: shuffledAfter(track.uri, (pool.length ? pool : list).map((entry) => entry.uri)), source: LIKED_SOURCE });
+        },
       });
       await tracks.ready;
     },
@@ -1974,6 +1990,16 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       const lastPlayed = (playlist) => recent[`playlist:${playlist.id}`] ?? 0;
       const ordered = playlists.filter(Boolean).map((playlist, index) => ({ playlist, index })).sort((first, second) => lastPlayed(second.playlist) - lastPlayed(first.playlist) || first.index - second.index);
       searchableCards(view, 'Rechercher une playlist', ordered.map(({ playlist }) => ({ item: playlistCard(playlist), text: `${playlist.name} ${playlist.owner?.display_name ?? ''}` })), 'Aucune playlist.', { kind: 'Bibliothèque', title: 'Playlists', meta: `${playlists.length} playlists` });
+    },
+
+    // Playlists archivées : cachées de la barre latérale, toujours dans la bibliothèque Spotify.
+    async archives(view, route, token) {
+      const archived = readArchives();
+      const playlists = archived.length ? await loadPlaylists() : [];
+      if (isStale(token)) return;
+      const byId = new Map(playlists.filter(Boolean).map((playlist) => [playlist.id, playlist]));
+      const entries = archived.map(({ id, name }) => byId.get(id) ?? { id, name, images: [] });
+      searchableCards(view, 'Rechercher une archive', entries.map((playlist) => ({ item: playlistCard(playlist), text: playlist.name })), 'Aucune playlist archivée. Clic droit sur une playlist, puis Archiver, pour la ranger ici.', { kind: 'Bibliothèque', title: 'Archives', meta: `${archived.length} playlist${archived.length > 1 ? 's' : ''} archivée${archived.length > 1 ? 's' : ''}` });
     },
 
     async albums(view, route, token) {
@@ -2070,7 +2096,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           mix: true,
           tools,
           contextUri: playlist.uri,
-          onPlay: () => (player.getState().shuffle ? shufflePlay(playlist.uri, total) : player.play({ contextUri: playlist.uri })),
+          onPlay: () => (player.shuffleFor(playlist.uri) ? shufflePlay(playlist.uri, total) : player.play({ contextUri: playlist.uri })),
         }),
       });
       if (listable) showRuntime(view, token, playlistRuntime(route.id, playlist.snapshot_id, total));
@@ -2099,7 +2125,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           const page = await peek(itemsPath, { limit: PAGE_SIZE, offset });
           return page ? toPage(page) : null;
         },
-        playTrack: (track) => player.play({ contextUri: playlist.uri, offsetUri: track.uri }),
+        playTrack: (track) => (player.shuffleFor(playlist.uri) ? shuffleFrom(playlist.uri, track.uri) : player.play({ contextUri: playlist.uri, offsetUri: track.uri })),
       });
       try {
         await tracks.ready;
@@ -2153,7 +2179,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         images: [],
         art: { id: 'rewind', name: 'Rewind Machine' },
         backdrop: tracks.find((track) => track.album?.images?.length)?.album.images,
-        bar: actionBar({ mix: true, tools: [picker], onPlay: () => uris.length && player.play({ uris: queueFrom(player.getState().shuffle ? shuffled(tracks) : tracks, 0), source: REWIND_SOURCE }) }),
+        bar: actionBar({ mix: true, source: REWIND_SOURCE.uri, tools: [picker], onPlay: () => uris.length && player.play({ uris: queueFrom(player.shuffleFor(REWIND_SOURCE.uri) ? shuffled(tracks) : tracks, 0), source: REWIND_SOURCE }) }),
       });
       if (tracks.length === 0) {
         view.append(notice('Rien de liké ni ajouté à tes playlists ce mois-là. Essaie un autre mois.'));
@@ -2203,7 +2229,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           mix: true,
           tools: [filterTool((text) => tracks?.setQuery(text)), artist ? link(`Voir ${artist.name}`, { name: 'artist', id: artist.id }) : null],
           contextUri: album.uri,
-          onPlay: () => (player.getState().shuffle ? shufflePlay(album.uri, album.total_tracks) : player.play({ contextUri: album.uri })),
+          onPlay: () => (player.shuffleFor(album.uri) ? shufflePlay(album.uri, album.total_tracks) : player.play({ contextUri: album.uri })),
         }),
       });
       const tracks = trackList(view, token, {

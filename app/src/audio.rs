@@ -126,8 +126,19 @@ const IDLE_DELAY: Duration = Duration::from_secs(3600);
 const PROCESS_CHECK_DELAY: Duration = Duration::from_secs(2);
 /// Un tap sans autorisation ne renvoie que du silence : passé ce délai en lecture, on relance.
 const SILENCE_LIMIT: Duration = Duration::from_secs(5);
-/// Laisse le temps de répondre à la demande d'autorisation de macOS avant d'abandonner.
-const SILENT_STARTS_LIMIT: u32 = 8;
+/// Laisse le temps de répondre à la demande d'autorisation de macOS avant d'abandonner. Chaque relance coupe le son
+/// un instant (le tap rend la source muette) : au-delà de trois, la musique hacherait pendant une minute.
+const SILENT_STARTS_LIMIT: u32 = 3;
+#[cfg(target_os = "macos")]
+fn access_denied() -> bool {
+    crate::capture_access::access() == crate::capture_access::Access::Denied
+}
+
+#[cfg(not(target_os = "macos"))]
+fn access_denied() -> bool {
+    false
+}
+
 const SILENCE_PEAK: f32 = 1e-5;
 const LEVEL_FLOOR: f32 = 1e-3;
 
@@ -180,6 +191,10 @@ pub struct FxRequest {
     vinyl_volume: f32,
     #[serde(default)]
     normalize: f32,
+    #[serde(default)]
+    mono: bool,
+    #[serde(default)]
+    balance: f32,
     bands: Vec<FxBand>,
 }
 
@@ -203,6 +218,8 @@ impl FxRequest {
             vinyl_speed: self.vinyl_speed,
             vinyl_volume: self.vinyl_volume,
             normalize: self.normalize,
+            mono: if self.mono { 1.0 } else { 0.0 },
+            balance: self.balance,
             bands: self
                 .bands
                 .iter()
@@ -247,6 +264,7 @@ enum Command {
     DeleteModel,
     ModelProgress(f32),
     ModelDownloaded(Result<PathBuf, String>),
+    AskAccess,
 }
 
 /// Où en est le modèle du karaoké, de son téléchargement jusqu'au moteur.
@@ -387,6 +405,11 @@ impl AudioFx {
         self.send(Command::Spin(if up { Spin::Up } else { Spin::Down }, seconds));
     }
 
+    /// Fait reposer à macOS la question de l'autorisation, puis relance la capture.
+    pub fn ask_access(&self) {
+        self.send(Command::AskAccess);
+    }
+
     fn send(&self, command: Command) {
         if self.commands.send(command).is_err() {
             eprintln!("[fx] pilote du moteur audio arrêté");
@@ -501,6 +524,14 @@ impl<N: Fn(FxEvent)> Pilot<N> {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Configure(request) => self.apply(request),
+            Command::AskAccess => {
+                #[cfg(target_os = "macos")]
+                crate::capture_access::ask_again();
+                self.stop();
+                self.gave_up = false;
+                self.silent_starts = 0;
+                self.set_state(FxState::Off);
+            }
             Command::SourceGain(gain) => {
                 if let Some(running) = &self.running {
                     running.engine.set_source_gain(gain);
@@ -656,6 +687,11 @@ impl<N: Fn(FxEvent)> Pilot<N> {
     }
 
     fn start(&mut self) {
+        // Refusée, l'autorisation donnerait un tap muet qui coupe aussi le son de l'app : on joue sans traitement.
+        if access_denied() {
+            self.give_up(FxState::Denied);
+            return;
+        }
         let Some(request) = &self.request else { return };
         let pids = find_audio_pids(self.app_pid);
         if pids.is_empty() {
@@ -724,6 +760,9 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         if let Some(error) = failure {
             eprintln!("[fx] {error}");
             self.give_up(FxState::Failed);
+        } else if (check_due || silent_too_long) && access_denied() {
+            println!("[fx] autorisation refusée : lecture sans traitement");
+            self.give_up(FxState::Denied);
         } else if silent_too_long {
             self.silent_starts += 1;
             if self.silent_starts >= SILENT_STARTS_LIMIT {

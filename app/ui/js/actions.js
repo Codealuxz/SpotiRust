@@ -1,12 +1,12 @@
 import { get, post, put, del } from './api.js';
 import { log, request, send } from './bridge.js';
-import { forgetLikedLibrary } from './liked-library.js';
+import { forgetLikedLibrary, likedLibrary } from './liked-library.js';
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { openMenu, closeMenus, isMenuAnchoredTo, notify, notifyUndo, openDialog } from './menu.js';
 import {
-  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, changeFollowed, EPISODES_ID, REWIND_ID, knownPlaylist, isOwnPlaylist, isEditablePlaylist,
+  loadPlaylists, loadEditablePlaylists, isLibraryPlaylist, isSidebarPinned, toggleSidebarPin, changeFollowed, EPISODES_ID, REWIND_ID, isArchived, setArchived, knownPlaylist, isOwnPlaylist, isEditablePlaylist,
   rememberPlaylist, forgetPlaylist, patchPlaylist, readFolders, folderOf, createFolder, renameFolder, deleteFolder, moveToFolder, setFolderIcon, FOLDER_ICONS, pinPlaylist, unpinPlaylist, renamePinned, writeThumbStyle, LIKED_ID,
 } from './library.js';
 import { pickThumbStyle } from './thumb-picker.js';
@@ -17,10 +17,10 @@ import { sleepTimerItem } from './sleep-timer.js';
 import { buildMix, mixKindOf } from './mixes.js';
 import { isExcluded, setExcluded } from './excluded.js';
 import { loadSmart, smartOf, forgetSmart, fillSmart, rulesForm, forgottenRules, SMART_DESCRIPTION, FORGOTTEN_NAME } from './smart.js';
+import { describePlaylist, unavailableTracks, playableVersion, replaceTrack } from './playlist-insights.js';
 import { exportPlaylist, snapshotBefore, readVersions, restoreVersion, versionLabel, tracksInText, importTracks, IMPORT_MAX_BYTES } from './playlist-tools.js';
 
 // Laisse au lecteur le temps d'annoncer son vrai mode après un lancement.
-const SHUFFLE_CHECK_MS = 5000;
 const STATUS_NETWORK = 0;
 const STATUS_BAD_REQUEST = 400;
 const STATUS_UNAUTHORIZED = 401;
@@ -332,6 +332,65 @@ async function wholePlaylist(playlistId) {
   return [...new Set(entries.map(([uri]) => uri).filter(isTrackUri))];
 }
 
+// Le titre choisi d'abord, puis tout le reste mélangé : la file envoyée à Spotify ne contient que SHUFFLE_QUEUE titres,
+// son propre aléatoire ne tirerait que dans ceux-là.
+export function shuffledAfter(firstUri, uris) {
+  return [firstUri, ...mixedUp(uris.filter((uri) => uri !== firstUri))].filter(Boolean).slice(0, SHUFFLE_QUEUE);
+}
+
+function sourceName(contextUri, known) {
+  if (known) return known;
+  if (contextUri.endsWith(':collection')) return 'Titres likés';
+  return knownPlaylist(PLAYLIST_URI.exec(contextUri)?.[1])?.name ?? 'Playlist';
+}
+
+async function wholeSource(contextUri) {
+  if (contextUri?.endsWith(':collection')) return ((await likedLibrary()) ?? []).map((track) => track.uri).filter(isTrackUri);
+  const playlistId = PLAYLIST_URI.exec(contextUri ?? '')?.[1];
+  return playlistId ? wholePlaylist(playlistId) : [];
+}
+
+// Aléatoire activé en pleine lecture : le titre en cours continue, la suite est retirée dans toute la liste.
+export async function reshuffleAround() {
+  const state = player.getState();
+  const contextUri = state.context?.uri;
+  if (!state.track || state.paused || !contextUri) return;
+  const uris = await wholeSource(contextUri).catch((error) => {
+    log(`aléatoire : liste complète illisible (${statusOf(error)})`);
+    return [];
+  });
+  const now = player.getState();
+  if (uris.length < 2 || now.track?.uri !== state.track.uri || now.paused) return;
+  log(`aléatoire : ${uris.length} titres mélangés`);
+  await player.play({ uris: shuffledAfter(now.track.uri, uris), positionMs: Math.round(player.currentPosition()), source: { uri: contextUri, name: sourceName(contextUri, state.context.name) } });
+}
+
+// Aléatoire coupé en pleine lecture d'une liste mélangée par l'app : la suite reprend dans l'ordre, après le titre en cours.
+export async function unshuffleAround() {
+  const state = player.getState();
+  const contextUri = state.context?.uri;
+  if (!state.track || !state.context?.virtual || !contextUri) return;
+  const uris = await wholeSource(contextUri).catch((error) => {
+    log(`aléatoire : liste complète illisible (${statusOf(error)})`);
+    return [];
+  });
+  const now = player.getState();
+  const index = uris.indexOf(now.track?.uri);
+  if (index < 0 || now.track?.uri !== state.track.uri || now.shuffle) return;
+  log('aléatoire coupé : suite remise dans l’ordre');
+  await player.play({ uris: uris.slice(index, index + SHUFFLE_QUEUE), positionMs: Math.round(player.currentPosition()), source: { uri: contextUri, name: sourceName(contextUri, state.context.name) } });
+}
+
+// Titre choisi dans une source en aléatoire : il part d'abord, puis toute la source est tirée au sort.
+export async function shuffleFrom(contextUri, firstUri) {
+  const uris = await wholeSource(contextUri).catch((error) => {
+    log(`aléatoire : liste complète illisible (${statusOf(error)})`);
+    return [];
+  });
+  if (uris.length < 2) return player.play({ contextUri, offsetUri: firstUri });
+  return player.play({ uris: shuffledAfter(firstUri, uris), source: { uri: contextUri, name: sourceName(contextUri, null) } });
+}
+
 // Départ sur un titre tiré au sort, puis mode aléatoire : sinon la lecture commence toujours par le premier.
 export async function shufflePlay(contextUri, total = null) {
   const playlistId = PLAYLIST_URI.exec(contextUri ?? '')?.[1];
@@ -342,27 +401,18 @@ export async function shufflePlay(contextUri, total = null) {
     });
     if (uris.length > 1) {
       log(`aléatoire : ${uris.length} titres mélangés`);
-      if (!player.getState().shuffle) player.setShuffle(true).catch((error) => log(`aléatoire : réglage refusé (${statusOf(error)})`));
+      player.setShuffleFor(contextUri, true);
       const name = knownPlaylist(playlistId)?.name ?? 'Playlist';
       await player.play({ uris: mixedUp(uris).slice(0, SHUFFLE_QUEUE), source: { uri: contextUri, name } });
       return;
     }
   }
   const offsetIndex = Number.isFinite(total) && total > 1 ? Math.floor(Math.random() * total) : null;
-  // Le mode est réglé avant le lancement : réglé après, Spotify garde parfois la suite du contexte dans l'ordre.
-  const early = await player.setShuffle(true).then(() => true, (error) => {
-    log(`aléatoire : réglage avant lecture refusé (${statusOf(error)})`);
-    return false;
-  });
+  player.setShuffleFor(contextUri, true);
+  // Le mode de Spotify est réglé avant le lancement : réglé après, il garde parfois la suite du contexte dans l'ordre.
+  // S'il le perd ensuite, le lecteur le lui renvoie de lui-même.
+  await player.sendSpotifyShuffle(true).catch((error) => log(`aléatoire : réglage avant lecture refusé (${statusOf(error)})`));
   await player.play({ contextUri, offsetIndex });
-  if (!early) await player.setShuffle(true);
-  // Si le lecteur annonce encore l'ordre normal une fois lancé, le mode est renvoyé une fois.
-  setTimeout(() => {
-    const state = player.getState();
-    if (state.context?.uri !== contextUri || state.shuffle) return;
-    log('aléatoire : mode perdu au lancement, renvoyé');
-    player.setShuffle(true).catch((error) => log(`aléatoire : renvoi refusé (${statusOf(error)})`));
-  }, SHUFFLE_CHECK_MS);
 }
 
 function paintSave(button, liked) {
@@ -474,6 +524,69 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
   }
 
   const report = (error) => toast(error.message ?? String(error));
+
+  function reloadIfShown(playlistId) {
+    const route = currentRoute();
+    if (route?.name === 'playlist' && route.id === playlistId) reload();
+  }
+
+  // Chaque titre grisé, avec la version jouable trouvée : remplacement un par un, ou tous d'un coup.
+  async function repairDialog(playlist, found) {
+    let changed = false;
+    let saved = false;
+    async function swap(item, status) {
+      if (item.done || !item.replacement) return;
+      if (!saved) {
+        await snapshotBefore(playlist.id, playlist.name ?? '');
+        saved = true;
+      }
+      await replaceTrack(playlist.id, item.entry, item.replacement);
+      item.done = true;
+      changed = true;
+      status.replaceChildren(document.createTextNode('Remplacé'));
+    }
+    const rows = found.map((item) => {
+      const { track } = item.entry;
+      const status = el('span', { class: 'repair-status' });
+      if (item.replacement) {
+        const year = item.replacement.album?.release_date?.slice(0, 4);
+        const button = el('button', { class: 'dialog-button', text: 'Remplacer', attrs: { type: 'button' } });
+        button.addEventListener('click', () => {
+          button.disabled = true;
+          swap(item, status).catch((error) => {
+            button.disabled = false;
+            fail('remplacement de titre', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, 'Remplacement refusé par Spotify.'));
+          });
+        });
+        status.append(el('span', { class: 'repair-version', text: [item.replacement.album?.name, year].filter(Boolean).join(' · ') }), button);
+      } else {
+        status.append(document.createTextNode('Aucune autre version'));
+      }
+      return el('li', { class: 'repair-row' }, [
+        el('span', { class: 'repair-track' }, [el('strong', { text: track.name ?? '' }), el('span', { text: (track.artists ?? []).map((artist) => artist.name).join(', ') })]),
+        status,
+      ]);
+    });
+    const available = found.filter((item) => item.replacement).length;
+    const all = await openDialog({
+      title: `${countTitles(found.length)} indisponible${found.length > 1 ? 's' : ''}`,
+      message: available ? `Une version jouable a été trouvée pour ${available} d’entre eux. Elle prend la place de l’ancienne, au même endroit.` : 'Aucune version jouable trouvée sous le même nom et le même artiste.',
+      body: el('ul', { class: 'repair-list' }, rows),
+      confirmLabel: available ? 'Tout remplacer' : 'OK',
+      cancelLabel: available ? 'Fermer' : 'Annuler',
+    });
+    if (all && available) {
+      let failed = 0;
+      for (const [index, item] of found.entries()) {
+        await swap(item, rows[index].lastChild).catch((error) => {
+          failed += 1;
+          log(`remplacement de titre en échec : ${statusOf(error)}`);
+        });
+      }
+      notify(failed ? `${failed} remplacement${failed > 1 ? 's' : ''} refusé${failed > 1 ? 's' : ''} par Spotify` : 'Titres remplacés');
+    }
+    if (changed) reloadIfShown(playlist.id);
+  }
 
   // Un seul ajout en nombre à la fois : deux boucles en parallèle doubleraient la cadence des appels.
   async function bulk(run) {
@@ -690,8 +803,8 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
       navigate({ name: 'playlist', id: playlist.id });
     },
 
-    async editPlaylist(playlist) {
-      const details = await askPlaylistDetails('Modifier la playlist', 'Enregistrer', { name: playlist.name ?? '', description: playlist.description ?? '' });
+    async editPlaylist(playlist, { title = 'Modifier la playlist', description = playlist.description ?? '' } = {}) {
+      const details = await askPlaylistDetails(title, 'Enregistrer', { name: playlist.name ?? '', description });
       if (!details) return;
       try {
         // Une description vide est refusée par Spotify : elle n'est envoyée que remplie.
@@ -703,6 +816,43 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
         if (route?.name === 'playlist' && route.id === playlist.id) reload();
       } catch (error) {
         fail('modification de playlist', error, explain(error, { [STATUS_FORBIDDEN]: PLAYLIST_FORBIDDEN }, EDIT_ERROR));
+      }
+    },
+
+    archivePlaylist(playlist, archived) {
+      setArchived(playlist, archived);
+      notify(archived ? `${quoted(playlistLabel(playlist))} archivée : elle reste dans Archives` : `${quoted(playlistLabel(playlist))} revient dans la barre latérale`);
+      if (currentRoute()?.name === 'archives') reload();
+    },
+
+    // Rien n'est écrit sans validation : la description proposée s'ouvre dans la fenêtre de modification.
+    async describePlaylist(playlist) {
+      notify('Analyse de la playlist…');
+      try {
+        const description = await describePlaylist(playlist.id);
+        if (!description) {
+          notify('Playlist vide : rien à décrire');
+          return;
+        }
+        await actions.editPlaylist(playlist, { title: 'Description proposée', description });
+      } catch (error) {
+        fail('description de playlist', error, 'Impossible d’analyser cette playlist.');
+      }
+    },
+
+    async repairPlaylist(playlist) {
+      notify('Recherche des titres indisponibles…');
+      try {
+        const missing = await unavailableTracks(playlist.id);
+        if (!missing.length) {
+          notify('Tous les titres de cette playlist sont jouables');
+          return;
+        }
+        const found = [];
+        for (const entry of missing) found.push({ entry, replacement: await playableVersion(entry.track).catch(() => null) });
+        await repairDialog(playlist, found);
+      } catch (error) {
+        fail('titres indisponibles', error, 'Impossible de lire cette playlist.');
       }
     },
 
@@ -1124,6 +1274,8 @@ function playlistItems(entity, actions) {
     SEPARATOR,
     ...(isOwnPlaylist(playlist) ? [
       { label: 'Modifier les détails', icon: 'edit', onSelect: () => actions.editPlaylist(playlist) },
+      { label: 'Écrire la description', icon: 'sparkle', onSelect: () => actions.describePlaylist(playlist) },
+      { label: 'Titres indisponibles…', icon: 'refresh', onSelect: () => actions.repairPlaylist(playlist) },
       ...visibilityItems(playlist, actions),
     ] : []),
     ...(mixKindOf(id) ? [{ label: 'Refaire maintenant', icon: 'refresh', onSelect: () => actions.buildMix(mixKindOf(id)) }] : []),
@@ -1134,6 +1286,9 @@ function playlistItems(entity, actions) {
     ] : []),
     thumbItem({ id, name: playlist.name, images: playlist.images }, actions),
     libraryItem(playlist, inLibrary, actions),
+    isArchived(id)
+      ? { label: 'Désarchiver', icon: 'archive', onSelect: () => actions.archivePlaylist(playlist, false) }
+      : { label: 'Archiver', icon: 'archive', onSelect: () => actions.archivePlaylist(playlist, true) },
     pinItem(id, actions, playlist.name ?? ''),
     // Les dossiers ne rangent que la bibliothèque.
     ...(inLibrary ? [folderItem(id, actions)] : []),

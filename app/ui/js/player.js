@@ -14,7 +14,12 @@ const TICK_INTERVAL_MS = 500;
 const VOLUME_CURVE = 3;
 const REPEAT_MODES = ['off', 'context', 'track'];
 const MODE_HOLD_MS = 4000;
-const held = { shuffle: null, repeat: null };
+const held = { repeat: null };
+// L'aléatoire est retenu par source (playlist, likés, album…) : Spotify le remet à zéro à chaque liste lancée par l'app.
+const SHUFFLE_STORAGE_KEY = 'spotirust.shuffle-sources';
+const SHUFFLE_SOURCES_MAX = 500;
+const LOOSE_SOURCE = 'loose';
+const LIKED_KEY = 'spotify:collection';
 const MIX_STORAGE_KEY = 'spotirust.mix';
 const MIX_ON = '1';
 const MIX_OFF = '0';
@@ -681,6 +686,50 @@ function followTrail(sdkState, uri) {
   trail.before = (around.previous_tracks ?? []).map((track) => track.uri);
 }
 
+const shuffleSources = readShuffleSources();
+let spotifyShufflePush = { key: null, value: null, at: -Infinity };
+
+function readShuffleSources() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(SHUFFLE_STORAGE_KEY) ?? '[]');
+    return new Set(Array.isArray(stored) ? stored.filter((uri) => typeof uri === 'string').slice(-SHUFFLE_SOURCES_MAX) : []);
+  } catch {
+    log('aléatoire : mémoire par playlist illisible');
+    return new Set();
+  }
+}
+
+const shuffleKey = (sourceUri) => (!sourceUri ? LOOSE_SOURCE : sourceUri.endsWith(':collection') ? LIKED_KEY : sourceUri);
+
+export const shuffleFor = (sourceUri) => shuffleSources.has(shuffleKey(sourceUri));
+
+export const isPlayingSource = (sourceUri) => Boolean(state.track && state.context?.uri) && shuffleKey(state.context.uri) === shuffleKey(sourceUri);
+
+function rememberShuffle(sourceUri, enabled) {
+  const key = shuffleKey(sourceUri);
+  shuffleSources.delete(key);
+  if (enabled) shuffleSources.add(key);
+  try {
+    localStorage.setItem(SHUFFLE_STORAGE_KEY, JSON.stringify([...shuffleSources].slice(-SHUFFLE_SOURCES_MAX)));
+  } catch (error) {
+    log(`aléatoire : mémoire non enregistrée (${error.name})`);
+  }
+}
+
+state.shuffle = shuffleFor(state.context?.uri);
+
+// Une liste lancée par l'app est déjà mélangée (ou dans l'ordre) : Spotify ne doit pas la remélanger.
+// Un vrai contexte (album, playlist lancée telle quelle) compte sur le mode de Spotify.
+function syncSpotifyShuffle(reported) {
+  const wanted = state.shuffle && !state.context?.virtual;
+  const key = shuffleKey(state.context?.uri);
+  if (reported === wanted || !state.deviceId) return;
+  const same = spotifyShufflePush.key === key && spotifyShufflePush.value === wanted;
+  if (same && performance.now() - spotifyShufflePush.at < MODE_HOLD_MS) return;
+  spotifyShufflePush = { key, value: wanted, at: performance.now() };
+  setShuffleQuietly(wanted).catch((error) => log(`aléatoire : mode de Spotify non réglé (${error.status ?? error.name})`));
+}
+
 function applySdkState(sdkState) {
   // Tant que rien n'a été lancé, le lecteur n'a pas d'état : le titre repris de la dernière session reste affiché.
   if (!sdkState && state.pending) return;
@@ -697,7 +746,6 @@ function applySdkState(sdkState) {
   state.paused = sdkState.paused;
   state.position = sdkState.position;
   state.duration = sdkState.duration;
-  state.shuffle = settled('shuffle', Boolean(sdkState.shuffle));
   state.repeat = settled('repeat', REPEAT_MODES[sdkState.repeat_mode] ?? 'off');
   state.track = current && {
     uri: current.uri,
@@ -720,6 +768,8 @@ function applySdkState(sdkState) {
   if (!CONTEXT_URI_PATTERN.test(contextUri ?? '') && !likedContext) {
     state.context = playedSource && listHolds(state.track) ? { ...playedSource, virtual: true } : null;
   }
+  state.shuffle = shuffleFor(state.context?.uri);
+  if (!peek.active) syncSpotifyShuffle(Boolean(sdkState.shuffle));
   lastSync = performance.now();
   followTrackChange();
   if (state.paused && (mix.fade < 1 || mix.stage) && !changingTrack()) cancelFade();
@@ -1397,7 +1447,19 @@ const settled = (key, reported) => {
 
 export async function setShuffle(enabled) {
   requireDevice();
-  await setMode('shuffle', enabled, () => withDevice((device) => put('/v1/me/player/shuffle', { query: { state: enabled, device_id: device } })));
+  rememberShuffle(state.context?.uri, enabled);
+  state.shuffle = enabled;
+  notify();
+  const wanted = enabled && !state.context?.virtual;
+  spotifyShufflePush = { key: shuffleKey(state.context?.uri), value: wanted, at: performance.now() };
+  await sendSpotifyShuffle(wanted);
+}
+
+export const sendSpotifyShuffle = (enabled) => withDevice((device) => put('/v1/me/player/shuffle', { query: { state: enabled, device_id: device } }));
+
+// Lancement depuis une page : l'aléatoire de cette source est retenu d'avance, avant que le lecteur ne la joue.
+export function setShuffleFor(sourceUri, enabled) {
+  rememberShuffle(sourceUri, enabled);
 }
 
 export async function cycleRepeat() {

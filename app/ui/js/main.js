@@ -7,11 +7,15 @@ import { scheduleMixes } from './mixes.js';
 import { initRoulette } from './roulette.js';
 import { initOutputPause } from './output-pause.js';
 import { initMediaPause } from './media-pause.js';
+import { initCaptureAccess } from './capture-access.js';
 import { initCoverTheme } from './cover-theme.js';
 import { initSmartShuffle, cycleShuffle, isSmartShuffle, isRecommended, onSmartShuffle, shuffleLabel, paintRecoTitle } from './smart-shuffle.js';
 import { loadSmart, scheduleSmartSync } from './smart.js';
 import { request, send, on, log } from './bridge.js';
 import { el, clear, formatDuration, artistNames, cover, fuse } from './dom.js';
+import { createScale } from './scale.js';
+import { windowControls, initWindowFrame } from './window-frame.js';
+import { IS_WINDOWS } from './platform.js';
 import { icon, logo } from './icons.js';
 import * as player from './player.js';
 import { createRouter } from './views.js';
@@ -40,7 +44,7 @@ const MAIN_NAV = [
   { name: 'albums', label: 'Albums', icon: 'disc' },
 ];
 const ROUTE_STORAGE_KEY = 'spotirust.lastRoute';
-const PLAIN_ROUTES = ['home', 'liked', 'episodes', 'playlists', 'albums', 'artists', 'shows', 'settings', 'profile', 'recent', 'retro', 'stats', 'rewind'];
+const PLAIN_ROUTES = ['home', 'liked', 'episodes', 'playlists', 'albums', 'artists', 'shows', 'settings', 'profile', 'recent', 'retro', 'stats', 'rewind', 'archives'];
 const ENTITY_ROUTES = ['playlist', 'album', 'artist', 'show'];
 const ROUTE_ID_PATTERN = /^[0-9A-Za-z]{22}$/;
 const HOME_ROUTE = { name: 'home' };
@@ -143,6 +147,7 @@ function accountButton(router) {
         { label: 'Statistiques d’écoute', icon: 'chart', onSelect: () => router.navigate({ name: 'stats' }) },
         { label: 'Rétrospective', icon: 'sparkle', onSelect: () => router.navigate({ name: 'retro' }) },
         { label: 'Contenu récent', icon: 'queue', onSelect: () => router.navigate({ name: 'recent' }) },
+        { label: 'Archives', icon: 'archive', onSelect: () => router.navigate({ name: 'archives' }) },
         { separator: true },
         { label: 'Préférences', icon: 'sliders', onSelect: () => router.navigate({ name: 'settings' }) },
         { separator: true },
@@ -162,7 +167,7 @@ function accountButton(router) {
 
 function titlebar() {
   // Un double-clic agrandit la fenêtre, comme sur une barre de titre native.
-  return el('div', { class: 'titlebar', on: { mousedown: (event) => send(event.detail === 2 ? 'zoom' : 'drag') } });
+  return el('div', { class: 'titlebar', on: { mousedown: (event) => send(event.detail === 2 ? 'zoom' : 'drag') } }, IS_WINDOWS ? [windowControls()] : []);
 }
 
 // Écran d'attente au lancement : il reste tant que le compte, la bibliothèque et le lecteur ne sont pas prêts,
@@ -282,48 +287,6 @@ function heardPosition(position, state) {
   return Math.max(0, position - karaoke.latency * effectiveRate());
 }
 
-function createScale({ onChange = null, onCommit = null } = {}) {
-  const node = el('div', { class: 'scale' }, [el('div', { class: 'scale-active' }), el('div', { class: 'scale-heard' }), el('div', { class: 'scale-rest' }), el('div', { class: 'scale-handle' })]);
-  let dragging = false;
-  const apply = (ratio) => node.style.setProperty('--progress', ratio);
-  const ratioAt = (event) => {
-    const box = node.getBoundingClientRect();
-    return box.width ? Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) : 0;
-  };
-  new ResizeObserver(([entry]) => node.style.setProperty('--scale-width', `${entry.contentRect.width}px`)).observe(node);
-  node.addEventListener('pointerdown', (event) => {
-    dragging = true;
-    node.classList.add('is-dragging');
-    node.setPointerCapture(event.pointerId);
-    apply(ratioAt(event));
-    onChange?.(ratioAt(event));
-  });
-  node.addEventListener('pointermove', (event) => {
-    if (!dragging) return;
-    apply(ratioAt(event));
-    onChange?.(ratioAt(event));
-  });
-  const finish = (event) => {
-    if (!dragging) return;
-    dragging = false;
-    node.classList.remove('is-dragging');
-    onCommit?.(ratioAt(event));
-  };
-  node.addEventListener('pointerup', finish);
-  node.addEventListener('pointercancel', finish);
-  return {
-    node,
-    set: (ratio) => {
-      if (!dragging) apply(ratio);
-    },
-    // Deuxième repère : ce qui sort vraiment des enceintes, quand un effet retarde le son.
-    setHeard: (ratio) => {
-      node.classList.toggle('has-heard', ratio !== null);
-      if (ratio !== null) node.style.setProperty('--heard', ratio);
-    },
-  };
-}
-
 function controlButton(name, label, onClick, extraClass = '') {
   return el('button', {
     class: `control ${extraClass}`.trim(),
@@ -332,9 +295,9 @@ function controlButton(name, label, onClick, extraClass = '') {
   }, [icon(name, name === 'play' || name === 'pause' ? 18 : 17)]);
 }
 
-function buildPlayerBar(router, extraControls) {
+function buildPlayerBar(router, extraControls, { onOpenNow }) {
   const nowCover = el('div', { class: 'now-cover fuse' });
-  const nowName = el('div', { class: 'now-name' });
+  const nowName = el('div', { class: 'now-name', attrs: { role: 'button', tabindex: '0', title: 'Afficher En cours' }, on: { click: onOpenNow, keydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpenNow(); } } } });
   const nowArtist = el('div', { class: 'now-artist' });
   let shownTrack = null;
   const save = router.menus.saveButton(() => shownTrack, { className: 'control', size: SAVE_ICON });
@@ -588,10 +551,11 @@ function renderShell() {
   initSmartShuffle();
   initOutputPause();
   initMediaPause();
+  initCaptureAccess();
   initCoverTheme();
   initOutputEq();
   const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings', tab: 'sound', page: EFFECTS_PAGE }) });
-  shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons])]);
+  shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons], { onOpenNow: sidePanel.showNow })]);
   app.append(titlebar(), el('div', { class: 'history' }, [goBack, goForward]), shell);
 
   watchShortcuts(router, input);
@@ -630,6 +594,7 @@ function render(loggedIn) {
   log(`interface : ${loggedIn ? 'connecté' : 'déconnecté'}`);
 }
 
+if (IS_WINDOWS) initWindowFrame();
 on('auth', ({ loggedIn }) => render(loggedIn));
 request('auth_state').then(({ loggedIn }) => render(loggedIn));
 

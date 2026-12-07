@@ -693,6 +693,8 @@ pub struct Processor {
     lofi_amount: Smoothed,
     lofi: Lofi,
     width: Smoothed,
+    mono: Smoothed,
+    balance: Smoothed,
     vinyl_amount: Smoothed,
     vinyl: Vinyl,
     leveler: Leveler,
@@ -733,6 +735,8 @@ impl Processor {
             lofi_amount: per_block(0.0),
             lofi: Lofi::new(),
             width: per_block(0.0),
+            mono: per_block(0.0),
+            balance: per_block(0.0),
             vinyl_amount: per_block(0.0),
             vinyl: Vinyl::new(sample_rate),
             leveler: Leveler::new(sample_rate),
@@ -754,6 +758,8 @@ impl Processor {
         self.punch_amount.target = settings.punch;
         self.lofi_amount.target = settings.lofi;
         self.width.target = settings.width;
+        self.mono.target = settings.mono;
+        self.balance.target = settings.balance;
         self.pan_depth.target = settings.pan8d;
         self.reverb_size.target = settings.reverb_size;
         self.reverb_mix.target = settings.reverb;
@@ -820,6 +826,7 @@ impl Processor {
             [mid + side, mid - side]
         };
         let mixed = if self.vinyl_amount.value == 0.0 { mixed } else { self.vinyl.process(mixed, self.vinyl_amount.value, self.target.vinyl_speed, self.target.vinyl_volume) };
+        let mixed = self.place(mixed);
         let [left, right] = self.limiter.process(mixed);
         if left.is_finite() && right.is_finite() {
             (left, right)
@@ -827,6 +834,18 @@ impl Processor {
             self.clear();
             (0.0, 0.0)
         }
+    }
+
+    /// Mono puis balance, après tout le reste : les craquements du vinyle suivent eux aussi.
+    fn place(&self, [left, right]: [f32; 2]) -> [f32; 2] {
+        let mono = self.mono.value;
+        let balance = self.balance.value;
+        if mono == 0.0 && balance == 0.0 {
+            return [left, right];
+        }
+        let mid = (left + right) * 0.5;
+        let (left, right) = (left + (mid - left) * mono, right + (mid - right) * mono);
+        [left * (1.0 - balance).min(1.0), right * (1.0 + balance).min(1.0)]
     }
 
     fn update_block(&mut self) {
@@ -854,6 +873,8 @@ impl Processor {
             self.lofi.clear();
         }
         self.width.advance();
+        self.mono.advance();
+        self.balance.advance();
         if self.punch_amount.advance() && self.punch_amount.value == 0.0 {
             self.punch.clear();
         }
@@ -1013,6 +1034,22 @@ mod tests {
     }
 
     #[test]
+    fn mono_and_balance_place_the_sound() {
+        let settle = |params: &Params| {
+            let mut processor = processor(params);
+            let mut last = (0.0, 0.0);
+            for frame in 0..SAMPLE_RATE as usize {
+                last = processor.process(sine(440.0, 0.5, frame), 0.0);
+            }
+            last
+        };
+        let (left, right) = settle(&Params { mono: 1.0, ..Params::default() });
+        assert!((left - right).abs() < 1e-4, "mono : {left} / {right}");
+        let (left, right) = settle(&Params { mono: 1.0, balance: -1.0, ..Params::default() });
+        assert!(right.abs() < 1e-6 && left.abs() > 0.0, "balance à gauche : {left} / {right}");
+    }
+
+    #[test]
     fn width_goes_from_mono_to_wide() {
         let tone = |index: usize| 0.2 * (index as f32 * std::f32::consts::TAU * 500.0 / 48_000.0).sin();
         let side_level = |width: f32| {
@@ -1088,6 +1125,8 @@ mod tests {
             vinyl_speed: 4.0,
             vinyl_volume: 1.0,
             normalize: 1.0,
+            mono: 1.0,
+            balance: 0.5,
             bands,
         };
         let mut processor = processor(&params);

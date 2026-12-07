@@ -58,6 +58,7 @@ export const RANGES = {
   width: { min: -1, max: 1, neutral: 0 },
   vinyl: { min: 0, max: 1, neutral: 0 },
   gain: { min: -12, max: 12, neutral: 0 },
+  balance: { min: -1, max: 1, neutral: 0 },
 };
 const NUMERIC_KEYS = ['rate', 'bass', 'reverb', 'reverbSize', 'echo', 'echoTime', 'pan8d', 'pan8dPeriod', 'lowpass', 'punch', 'karaoke', 'lofi', 'width', 'vinyl'];
 // Réglages qui passent par le traitement du son ; la vitesse et la hauteur n'en dépendent pas.
@@ -129,7 +130,7 @@ function zeros(count) {
 
 function neutralState() {
   const values = Object.fromEntries(NUMERIC_KEYS.map((key) => [key, RANGES[key].neutral]));
-  return { ...values, preservePitch: false, meters: false, engine: false, normalize: DEFAULT_NORMALIZE, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
+  return { ...values, preservePitch: false, meters: false, engine: false, mono: false, balance: RANGES.balance.neutral, normalize: DEFAULT_NORMALIZE, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
 }
 
 function clamp(value, range) {
@@ -147,6 +148,8 @@ function sanitize(raw) {
   if (typeof raw.meters === 'boolean') clean.meters = raw.meters;
   // Le moteur audio reste coupé tant qu'on ne l'a pas demandé explicitement : aucune capture au repos.
   if (typeof raw.engine === 'boolean') clean.engine = raw.engine;
+  if (typeof raw.mono === 'boolean') clean.mono = raw.mono;
+  if ('balance' in raw) clean.balance = clamp(Number(raw.balance), RANGES.balance);
   if (NORMALIZE_LEVELS.some((level) => level.id === raw.normalize)) clean.normalize = raw.normalize;
   if (BAND_COUNTS.includes(raw.bandCount)) clean.bandCount = raw.bandCount;
   for (const count of BAND_COUNTS) {
@@ -193,6 +196,8 @@ function nativeRequest() {
   request.vinylVolume = vinylVolume;
   request.reverb = state.reverb * REVERB_SCALE;
   request.normalize = normalizeStrength();
+  request.mono = state.mono;
+  request.balance = state.balance;
   return request;
 }
 
@@ -212,6 +217,9 @@ function assign(values) {
   if (typeof values.preservePitch === 'boolean') state.preservePitch = values.preservePitch;
   if (typeof values.meters === 'boolean') state.meters = values.meters;
   if (typeof values.engine === 'boolean') state.engine = values.engine;
+  // Mono et balance ne font partie d'aucun mix : ils dépendent de l'écoute, pas du son voulu.
+  if (typeof values.mono === 'boolean') state.mono = values.mono;
+  if ('balance' in values) state.balance = clamp(Number(values.balance), RANGES.balance);
 }
 
 function curveGain(curve, frequency) {
@@ -312,7 +320,7 @@ export function onTempo(listener) {
 
 export function getSettings() {
   const values = Object.fromEntries(NUMERIC_KEYS.map((key) => [key, state[key]]));
-  return { ...values, preservePitch: state.preservePitch, meters: state.meters, engine: state.engine, bandCount: state.bandCount, frequencies: BAND_LAYOUTS[state.bandCount].slice(), gains: state.gains[state.bandCount].slice() };
+  return { ...values, preservePitch: state.preservePitch, meters: state.meters, engine: state.engine, mono: state.mono, balance: state.balance, bandCount: state.bandCount, frequencies: BAND_LAYOUTS[state.bandCount].slice(), gains: state.gains[state.bandCount].slice() };
 }
 
 function getStatus() {
@@ -551,7 +559,7 @@ export function setEqCurve(curve) {
 
 function usesAudioProcessing() {
   if (!state.engine) return false;
-  if (normalizeStrength() > 0) return true;
+  if (normalizeStrength() > 0 || state.mono || state.balance !== 0) return true;
   return AUDIO_KEYS.some((key) => state[key] !== RANGES[key].neutral) || state.gains[state.bandCount].some((gain) => gain !== 0);
 }
 
@@ -568,6 +576,10 @@ export function setPlaying(value) {
 
 // Après un refus, le moteur n'insiste plus tant qu'il n'a pas été coupé puis redemandé.
 export function retryAudio() {
+  if (IS_MAC) {
+    send('fx_ask_access');
+    return;
+  }
   send('fx', { ...nativeRequest(), enabled: false });
   pushNative();
 }
