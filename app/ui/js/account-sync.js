@@ -11,6 +11,7 @@ const SHUFFLE_SHARED_MAX = 300;
 const SEND_DELAY_MS = 600;
 const RETRY_MIN_MS = 5000;
 const RETRY_MAX_MS = 120000;
+const ENABLED_KEY = 'spotirust.account-sync';
 
 let socket = null;
 let started = false;
@@ -18,6 +19,29 @@ let applying = false;
 let lastShared = null;
 let sendTimer = null;
 let retryMs = RETRY_MIN_MS;
+let retryTimer = null;
+let enabled = localStorage.getItem(ENABLED_KEY) !== '0';
+
+export const accountSyncEnabled = () => enabled;
+
+// Coupée, la synchro ferme sa connexion : plus rien ne part vers le serveur, ni jeton ni réglage.
+export function setAccountSync(value) {
+  enabled = Boolean(value);
+  localStorage.setItem(ENABLED_KEY, enabled ? '1' : '0');
+  log(`synchro entre ordinateurs : ${enabled ? 'activée' : 'coupée'}`);
+  clearTimeout(retryTimer);
+  clearTimeout(sendTimer);
+  retryMs = RETRY_MIN_MS;
+  if (enabled) reconnect();
+  else socket?.close();
+}
+
+function later() {
+  clearTimeout(retryTimer);
+  if (!enabled) return;
+  retryTimer = setTimeout(reconnect, retryMs);
+  retryMs = Math.min(RETRY_MAX_MS, retryMs * 2);
+}
 
 function snapshot() {
   const effects = getSettings();
@@ -86,7 +110,9 @@ function onMessage(event) {
 }
 
 async function connect() {
+  if (!enabled || socket) return;
   const { token } = await request('token');
+  if (!enabled) return;
   if (!token) throw new Error('jeton indisponible');
   lastShared = null;
   socket = new WebSocket(ENDPOINT);
@@ -94,16 +120,15 @@ async function connect() {
   socket.addEventListener('message', onMessage);
   socket.addEventListener('close', () => {
     socket = null;
-    setTimeout(reconnect, retryMs);
-    retryMs = Math.min(RETRY_MAX_MS, retryMs * 2);
+    lastShared = null;
+    later();
   });
 }
 
 function reconnect() {
   connect().catch((error) => {
     log(`synchro : connexion impossible (${error.message})`);
-    setTimeout(reconnect, retryMs);
-    retryMs = Math.min(RETRY_MAX_MS, retryMs * 2);
+    later();
   });
 }
 

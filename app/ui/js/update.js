@@ -1,12 +1,10 @@
 import { log, request, send } from './bridge.js';
-import { el } from './dom.js';
-import { icon } from './icons.js';
+import { openDialog, closeMenus } from './menu.js';
 
 const PREFS_KEY = 'spotirust.update';
-const CHECK_EVERY_MS = 24 * 60 * 60 * 1000;
+const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 // Le lancement n'attend pas ce contrôle : il part une fois l'app installée à l'écran.
 const FIRST_CHECK_DELAY_MS = 20000;
-const BANNER_LEAVE_MS = 260;
 const VERSION_PATTERN = /^\d+(\.\d+){0,3}$/;
 
 function readPrefs() {
@@ -53,32 +51,39 @@ async function prepareUpdate() {
   return reply.version;
 }
 
-// ready : la version est déjà téléchargée, elle s'installera à la fermeture ; sinon on propose la page de téléchargement.
-function showBanner(latest, ready = false) {
-  document.querySelector('.update-banner')?.remove();
-  const leave = () => {
-    node.classList.add('is-leaving');
-    setTimeout(() => node.remove(), BANNER_LEAVE_MS);
-  };
-  const action = ready
-    ? el('button', { class: 'update-banner-get', text: 'Redémarrer', attrs: { type: 'button' }, on: { click: () => send('update_restart') } })
-    : el('button', { class: 'update-banner-get', text: 'Télécharger', attrs: { type: 'button' }, on: { click: () => { openDownload(); leave(); } } });
-  const text = ready ? `SpotiRust ${latest} est prête, elle s’installe à la fermeture` : `SpotiRust ${latest} est disponible`;
-  const node = el('div', { class: 'update-banner', attrs: { role: 'status' } }, [
-    icon('download', 16),
-    el('span', { class: 'update-banner-text', text }),
-    action,
-    el('button', { class: 'update-banner-close', attrs: { type: 'button', title: 'Ignorer cette version', 'aria-label': 'Ignorer cette version' }, on: { click: () => { prefs.skipped = latest; savePrefs(); leave(); } } }, [icon('close', 14)]),
-  ]);
-  document.body.append(node);
+let offered = null;
+
+// Une seule fenêtre par version et par session : « Plus tard » laisse la mise à jour s'installer à la fermeture.
+async function offer(latest, ready) {
+  if (offered === latest || document.querySelector('dialog[open]')) return;
+  offered = latest;
+  closeMenus({ refocus: false });
+  const accepted = await openDialog(ready
+    ? { title: `SpotiRust ${latest} est prête`, message: 'La mise à jour est téléchargée et vérifiée. Redémarre pour l’installer maintenant, sinon elle s’installera quand tu fermeras l’app.', confirmLabel: 'Redémarrer', cancelLabel: 'Plus tard' }
+    : { title: `SpotiRust ${latest} est disponible`, message: 'Cette version de l’app ne peut pas se mettre à jour toute seule : la page de téléchargement s’ouvre dans ton navigateur.', confirmLabel: 'Télécharger', cancelLabel: 'Plus tard' });
+  if (!accepted) return;
+  if (ready) send('update_restart');
+  else openDownload();
+}
+
+// Depuis les réglages : télécharge si besoin, puis redémarre sur la nouvelle version.
+export async function installUpdate() {
+  const ready = await prepareUpdate();
+  if (ready) send('update_restart');
+  else openDownload();
+}
+
+async function lookForUpdate() {
+  const found = await checkForUpdate();
+  if (!found.newer || found.latest === prefs.skipped) return;
+  const ready = found.auto ? await prepareUpdate() : null;
+  await offer(found.latest, ready === found.latest);
 }
 
 export function initUpdates() {
-  if (!prefs.auto || Date.now() - prefs.checkedAt < CHECK_EVERY_MS) return;
-  setTimeout(async () => {
-    const found = await checkForUpdate();
-    if (!found.newer || found.latest === prefs.skipped) return;
-    const ready = found.auto ? await prepareUpdate() : null;
-    showBanner(found.latest, ready === found.latest);
-  }, FIRST_CHECK_DELAY_MS);
+  const run = () => {
+    if (prefs.auto) lookForUpdate().catch((error) => log(`mise à jour : ${error.message}`));
+  };
+  setTimeout(run, FIRST_CHECK_DELAY_MS);
+  setInterval(run, CHECK_EVERY_MS);
 }

@@ -4,7 +4,8 @@ import * as player from './player.js';
 import { outputPauseEnabled, setOutputPause } from './output-pause.js';
 import { mediaPauseEnabled, setMediaPause } from './media-pause.js';
 import { outputEqEnabled, setOutputEq, knownOutputs, outputCurve, setOutputCurve, onOutputEq, refreshOutputs } from './output-eq.js';
-import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, openDownload } from './update.js';
+import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, installUpdate } from './update.js';
+import { accountSyncEnabled, setAccountSync } from './account-sync.js';
 import { exportSettings, importSettings } from './settings-backup.js';
 import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset, eqPresetCurve, NORMALIZE_LEVELS, getNormalize, setNormalize } from './fx.js';
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
@@ -669,6 +670,14 @@ function playbackPage() {
     switchRow({ node: outputPause }, 'Quand le volume de la sortie choisie tombe à zéro, la musique se met en pause, et elle reprend dès que tu remontes le son. Une pause faite à la main n’est jamais relancée.'),
     switchRow({ node: mediaPause }, 'Quand une vidéo ou un audio se lance dans un navigateur, un lecteur vidéo ou une messagerie (message vocal), la musique se met en pause, et elle reprend quelques secondes après la fin. Elle se coupe aussi pendant que tu parles au mode vocal de l’app Claude ou ChatGPT. Les appels et salons vocaux (Discord, Zoom) ne la coupent pas. Sur Mac, il faut macOS 14.4 ou plus récent.'),
   ]);
+  const accountSync = switchNode('Synchroniser entre mes ordinateurs', () => {
+    setAccountSync(!accountSyncEnabled());
+    accountSync.setAttribute('aria-checked', String(accountSyncEnabled()));
+  });
+  accountSync.setAttribute('aria-checked', String(accountSyncEnabled()));
+  const syncCard = section('Entre ordinateurs', [
+    switchRow({ node: accountSync }, 'Sur chaque ordinateur relié au même compte Spotify, SpotiRust garde les mêmes réglages : vitesse, effets, aléatoire de chaque playlist, Mix et fondu. L’égaliseur, le mono et la balance restent propres à chaque machine. Les réglages passent par le serveur de SpotiRust, qui vérifie ton compte auprès de Spotify sans garder ton jeton.'),
+  ]);
   const levels = choiceRow('Normalisation du volume', NORMALIZE_LEVELS, setNormalize);
   const normalizeCard = section('Normaliser le volume', [levels.node], {
     audio: true,
@@ -681,7 +690,7 @@ function playbackPage() {
     audio: true,
     hint: 'Pour un seul écouteur ou une oreille qui entend moins bien. Ces réglages ne font partie d’aucun mix et passent par le moteur audio, qui doit être activé dans les options.',
   });
-  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, listeningCard, outputCard]), [speed, processing, pitch, meters, quick, fade, normalize, mono, balance]);
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, listeningCard, outputCard, syncCard]), [speed, processing, pitch, meters, quick, fade, normalize, mono, balance]);
 }
 
 const sameCurve = (first, second) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
@@ -1712,7 +1721,10 @@ function svg(tag, attrs = {}, children = []) {
 
 function updatePage() {
   const state = el('p', { class: 'update-state', attrs: { role: 'status' } });
-  const get = pressable('button', [icon('download', 16), el('span', { text: 'Télécharger la nouvelle version' })], openDownload);
+  const get = pressable('button', [icon('download', 16), el('span', { text: 'Installer la nouvelle version' })], () => {
+    state.textContent = 'Téléchargement et vérification…';
+    installUpdate().catch((error) => { state.textContent = `Mise à jour impossible : ${error.message}`; });
+  });
   const refresh = icon('refresh', 15);
   const check = pressable('fx-ghost', [refresh, el('span', { text: 'Vérifier maintenant' })], () => look());
   const auto = pressable('fx-switch', [
@@ -1742,7 +1754,7 @@ function updatePage() {
 
   const node = el('div', { class: 'settings-stack' }, [
     section('Version', [state, el('div', { class: 'fx-mix' }, [get, check])]),
-    section('Automatique', [switchRow({ node: auto }, 'Une fois par jour, SpotiRust regarde s’il existe une version plus récente et te prévient. Le téléchargement s’ouvre dans ton navigateur : l’app n’est pas signée, elle ne se remplace donc pas toute seule.')]),
+    section('Automatique', [switchRow({ node: auto }, 'Au lancement puis toutes les 6 heures, SpotiRust regarde s’il existe une version plus récente. Il la télécharge, vérifie son empreinte et te propose de redémarrer ; si tu refuses, elle s’installe à la fermeture. La version portable de Windows ouvre la page de téléchargement à la place.')]),
   ]);
   return { node, onShow: () => { if (!looked) look(); } };
 }
