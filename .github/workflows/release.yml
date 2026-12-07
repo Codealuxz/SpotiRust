@@ -95,8 +95,8 @@ jobs:
 
   linux:
     needs: version
-    # Glibc d'Ubuntu 22.04 : le binaire tourne aussi sur les distributions un peu plus anciennes.
-    runs-on: ubuntu-22.04
+    # 24.04 au minimum : le moteur ONNX précompilé (karaoké) demande la glibc 2.38.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
