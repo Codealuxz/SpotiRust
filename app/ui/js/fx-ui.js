@@ -15,7 +15,7 @@ import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHap
 import { openDialog, openMenu, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
-import { IS_MAC, THIS_DEVICE } from './platform.js';
+import { IS_LINUX, IS_MAC, THIS_DEVICE } from './platform.js';
 import { listenbrainzState, askListenbrainzLink, logoutListenbrainz, readListenbrainzPrefs, writeListenbrainzPrefs, syncListenbrainz, forgetListenbrainzHistory, listenbrainzHistorySize, listenbrainzSyncedAt, problemText, lovedStats, listenbrainzRecommendations, openListenbrainzPlaylist } from './listenbrainz.js';
 import { readDeskPrefs, writeDeskPrefs, GLOBAL_SHORTCUTS, GLOBAL_PREFIX } from './desk.js';
 import { SHORTCUTS, FIXED_SHORTCUTS, comboOf, comboFor, keysOf, assign, clear as clearShortcut, resetAll, isCustom } from './shortcuts.js';
@@ -63,7 +63,12 @@ const BLOCKED_TEXTS = {
     short: 'macOS n’a pas autorisé la capture du son : la musique joue normalement, seule la vitesse agit.',
     notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son : la musique joue normalement, sans effets. Clique sur Autoriser pour que macOS te repose la question.',
   },
-  unsupported: IS_MAC
+  unsupported: IS_LINUX
+    ? {
+        short: 'Sous Linux, les effets sonores et la vitesse ne sont pas encore disponibles : la musique joue normalement.',
+        notice: 'Sous Linux, SpotiRust ne capte pas encore son propre son : la musique joue normalement, sans graves, réverb, écho, 8D, filtre, égaliseur ni changement de vitesse.',
+      }
+    : IS_MAC
     ? {
         short: 'Les effets sonores demandent macOS 14.2 ou plus récent : seule la vitesse agit.',
         notice: 'Les effets sonores demandent macOS 14.2 ou plus récent. La vitesse et la hauteur fonctionnent, pas les graves, la réverb, l’écho, le 8D, le filtre ni l’égaliseur.',
@@ -2235,12 +2240,12 @@ function settingsPages(onLogout, profile) {
     look: [
       { title: 'Couleurs', intro: 'L’accent et l’ambiance de toute l’interface.', ...appearancePage() },
       { title: 'Plein écran', intro: 'L’affichage plein écran de la pochette et des paroles : fond, pulsation, taille du texte.', ...stagePage() },
-      { title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() },
+      ...(IS_LINUX ? [] : [{ title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() }]),
       ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface.', ...hapticPage() }] : []),
     ],
     keys: [
       { title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() },
-      { title: 'Hors de la fenêtre', intro: 'Piloter la lecture sans revenir dans SpotiRust.', ...deskPage() },
+      ...(IS_LINUX ? [] : [{ title: 'Hors de la fenêtre', intro: 'Piloter la lecture sans revenir dans SpotiRust.', ...deskPage() }]),
     ],
     storage: [
       { title: 'Stockage', intro: `Ce que SpotiRust garde sur ${THIS_DEVICE}, et de quoi le vider.`, ...storagePage() },

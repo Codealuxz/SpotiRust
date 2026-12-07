@@ -17,7 +17,7 @@ import { snapshotBefore } from './playlist-tools.js';
 import { buildOf, buildPanel } from './building.js';
 import { openJackpot } from './roulette.js';
 import { MONTHS, readPeriod, writePeriod, periodLabel, rewindTracks } from './rewind.js';
-import { cycleShuffle, isSmartShuffle, onSmartShuffle, shuffleLabel } from './smart-shuffle.js';
+import { cycleShuffle, isSmartEnabled, isSmartShuffle, onSmartShuffle, setSmart, shuffleLabel } from './smart-shuffle.js';
 import { MIXES, mixOf, moreSuggestions, shownSuggestions } from './mixes.js';
 import {
   loadPlaylists, readArchives, loadProfile, findPlaylist, loadTopArtists, loadTopTracks, isDenied,
@@ -1003,7 +1003,16 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const playingHere = () => !source || player.isPlayingSource(source);
     const toggle = () => {
       if (playingHere()) return cycleShuffle();
-      player.setShuffleFor(source, !player.shuffleFor(source));
+      // Mêmes trois états que dans la barre : coupé, aléatoire, aléatoire avec recommandations.
+      if (!player.shuffleFor(source)) {
+        setSmart(false);
+        player.setShuffleFor(source, true);
+      } else if (!isSmartEnabled()) {
+        setSmart(true);
+      } else {
+        setSmart(false);
+        player.setShuffleFor(source, false);
+      }
       paint();
       return null;
     };
@@ -1012,9 +1021,10 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     function paint() {
       const here = playingHere();
       const shuffle = here ? player.getState().shuffle : player.shuffleFor(source);
-      const label = here ? shuffleLabel() : shuffle ? 'Lecture aléatoire' : 'Lecture aléatoire coupée';
+      const smart = here ? isSmartShuffle() : shuffle && isSmartEnabled();
+      const label = here ? shuffleLabel() : smart ? 'Aléatoire avec recommandations' : shuffle ? 'Lecture aléatoire' : 'Lecture aléatoire coupée';
       button.classList.toggle('is-on', shuffle);
-      button.classList.toggle('is-smart', here && isSmartShuffle());
+      button.classList.toggle('is-smart', smart);
       button.setAttribute('aria-pressed', String(shuffle));
       button.title = label;
       button.setAttribute('aria-label', label);

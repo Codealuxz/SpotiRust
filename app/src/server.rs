@@ -202,7 +202,8 @@ fn handle_callback(request: Request, url: &Url, auth: &Auth, on_auth_change: &dy
     }
 }
 
-pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn()) {
+/// `route` reçoit d'abord chaque requête vérifiée et la rend si elle ne la concerne pas.
+pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn(), route: impl Fn(Request, &Url) -> Option<Request>) {
     for request in server.incoming_requests() {
         if !has_expected_host(&request) {
             respond_notice(request, 400, NOT_FOUND);
@@ -216,6 +217,7 @@ pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn()) {
             handle_callback(request, &url, &auth, &on_auth_change);
             continue;
         }
+        let Some(request) = route(request, &url) else { continue };
         match ASSETS.iter().find(|asset| asset.path == url.path()) {
             Some(asset) => serve_asset(request, asset),
             None => respond_notice(request, 404, NOT_FOUND),

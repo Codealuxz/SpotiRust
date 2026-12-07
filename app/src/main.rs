@@ -22,7 +22,10 @@ mod lyrics;
 mod mini;
 mod mixes;
 mod probe;
+#[cfg(any(target_os = "macos", windows))]
 mod radio_view;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux_shell;
 mod paths;
 mod secrets;
 mod shelf;
@@ -33,6 +36,9 @@ mod usage;
 mod webcache;
 #[cfg(windows)]
 #[path = "usage_win.rs"]
+mod usage;
+#[cfg(not(any(target_os = "macos", windows)))]
+#[path = "usage_linux.rs"]
 mod usage;
 mod server;
 mod toast;
@@ -47,6 +53,7 @@ use muda::{Menu, PredefinedMenuItem, Submenu};
 use oauth2::reqwest;
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(any(target_os = "macos", windows))]
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -56,6 +63,7 @@ use tao::{
 #[cfg(target_os = "macos")]
 use tao::{dpi::LogicalPosition, event::StartCause, platform::macos::WindowBuilderExtMacOS};
 use tiny_http::Server;
+#[cfg(any(target_os = "macos", windows))]
 use wry::{NewWindowResponse, WebViewBuilder};
 
 use crate::api::ApiRequest;
@@ -64,26 +72,36 @@ use crate::audio::{AudioFx, FxEvent, FxRequest, FxTransition, KaraokeState, OFFE
 use crate::auth::{Auth, AuthError};
 use crate::genres::GenresRequest;
 use crate::lyrics::LyricsRequest;
+#[cfg(any(target_os = "macos", windows))]
 use crate::radio_view::ProbeMessage;
-use crate::toast::{Toast, ToastConfig, ToastContent, ToastEvent};
-use crate::config::{
-    APP_NAME, BUNDLED_CLIENT_ID, CLIENT_ID_VARIABLE, LOOPBACK_ADDRESS, ORIGIN,
-};
+#[cfg(any(target_os = "macos", windows))]
+use crate::toast::Toast;
+use crate::toast::{ToastConfig, ToastContent, ToastEvent};
+use crate::config::{BUNDLED_CLIENT_ID, CLIENT_ID_VARIABLE, LOOPBACK_ADDRESS};
+#[cfg(any(target_os = "macos", windows))]
+use crate::config::{APP_NAME, ORIGIN};
 
+#[cfg(any(target_os = "macos", windows))]
 const WINDOW_SIZE: (f64, f64) = (1180.0, 760.0);
+#[cfg(any(target_os = "macos", windows))]
 const WINDOW_MIN_SIZE: (f64, f64) = (900.0, 560.0);
 /// Place les boutons de fenêtre dans le coin de l'îlot latéral. La seconde valeur n'est pas la marge haute :
 /// tao l'ajoute à la hauteur de la barre de titre, dont AppKit garde les boutons à 10 px du bas.
 #[cfg(target_os = "macos")]
 const TRAFFIC_LIGHT_INSET: (f64, f64) = (24.0, 34.0);
+#[cfg(any(target_os = "macos", windows))]
 const BACKGROUND_COLOR: (u8, u8, u8, u8) = (13, 15, 17, 255);
 const PROBE_FLAG: &str = "--probe-api";
 const SPIN_WAIT_MAX_SECONDS: f32 = 2.0;
 const UI_LOG_LIMIT: usize = 500;
+#[cfg(any(target_os = "macos", windows))]
 const FRAME_SCRIPT_FILE: &str = "js/frame.js";
+#[cfg(any(target_os = "macos", windows))]
 const FRAME_SCRIPT: &str = include_str!("../ui/js/frame.js");
+#[cfg(any(target_os = "macos", windows))]
 const ORIGIN_PLACEHOLDER: &str = "__APP_ORIGIN__";
 /// Numérote les pastilles demandées : leur pochette arrive par le réseau, donc dans le désordre.
+#[cfg(any(target_os = "macos", windows))]
 fn resize_direction(edge: &str) -> Option<tao::window::ResizeDirection> {
     use tao::window::ResizeDirection;
     Some(match edge {
@@ -101,6 +119,8 @@ fn resize_direction(edge: &str) -> Option<tao::window::ResizeDirection> {
 
 static TOAST_ORDER: AtomicU64 = AtomicU64::new(0);
 
+// Sous Linux, Chrome garde sa propre fenêtre : les demandes de fenêtre arrivent mais restent sans effet.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 enum AppEvent {
     AuthChanged,
     Reply { id: u64, payload: String },
@@ -113,6 +133,7 @@ enum AppEvent {
     Fullscreen(bool),
     RadioFind { id: u64, track_id: String },
     RadioLogin(bool),
+    #[cfg(any(target_os = "macos", windows))]
     Radio(ProbeMessage),
     Fx(FxEvent),
     Toast(ToastEvent),
@@ -187,6 +208,10 @@ enum IpcMessage {
     Desk(desk::DeskConfig),
     #[cfg(any(target_os = "macos", windows))]
     Tray(desk::TrayState),
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Desk(serde::de::IgnoredAny),
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Tray(serde::de::IgnoredAny),
     ListenbrainzState { id: u64 },
     ListenbrainzLink { id: u64, token: String },
     ListenbrainzLogout,
@@ -201,12 +226,17 @@ enum IpcMessage {
     ListenbrainzRecent { id: u64, before: u64 },
 }
 
+#[cfg(any(target_os = "macos", windows))]
+type Proxy = EventLoopProxy<AppEvent>;
+#[cfg(not(any(target_os = "macos", windows)))]
+type Proxy = linux_shell::Proxy;
+
 #[derive(Clone)]
 struct Bridge {
     auth: Arc<Auth>,
     apps: Arc<AppStore>,
     http: reqwest::blocking::Client,
-    proxy: EventLoopProxy<AppEvent>,
+    proxy: Proxy,
     fx: AudioFx,
 }
 
@@ -244,6 +274,13 @@ impl Bridge {
         api::lift_block();
         liked::forget();
         Ok(())
+    }
+
+    fn dispatch_text(&self, text: &str) {
+        match serde_json::from_str::<IpcMessage>(text) {
+            Ok(message) => self.dispatch(message),
+            Err(error) => eprintln!("[ipc] message illisible : {error}"),
+        }
     }
 
     fn dispatch(&self, message: IpcMessage) {
@@ -343,6 +380,8 @@ impl Bridge {
             IpcMessage::Desk(config) => self.send(AppEvent::DeskConfig(config)),
             #[cfg(any(target_os = "macos", windows))]
             IpcMessage::Tray(state) => self.send(AppEvent::TrayState(state)),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            IpcMessage::Desk(_) | IpcMessage::Tray(_) => {}
             IpcMessage::ListenbrainzState { id } => {
                 thread::spawn(move || bridge.reply(id, listenbrainz::state()));
             }
@@ -540,6 +579,48 @@ fn other_audio() -> Value {
     Value::Null
 }
 
+/// Ce que Rust a à dire à la page : la réponse à une demande, ou un événement.
+enum Native {
+    Resolve(u64, String),
+    Emit(&'static str, String),
+}
+
+impl Native {
+    #[cfg(any(target_os = "macos", windows))]
+    fn script(&self) -> String {
+        match self {
+            Self::Resolve(id, payload) => format!("window.__native.resolve({id},{payload})"),
+            Self::Emit(name, payload) => format!("window.__native.emit('{name}',{payload})"),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn json(&self) -> String {
+        match self {
+            Self::Resolve(id, payload) => format!("{{\"r\":{id},\"p\":{payload}}}"),
+            Self::Emit(name, payload) => format!("{{\"e\":\"{name}\",\"p\":{payload}}}"),
+        }
+    }
+}
+
+fn native_message(event: AppEvent, auth: &Auth) -> Option<Native> {
+    Some(match event {
+        AppEvent::Reply { id, payload } => Native::Resolve(id, payload),
+        AppEvent::Fx(FxEvent::State(state)) => {
+            Native::Emit("fx_state", json!({ "state": state.name(), "sourceGain": OFFERED_SOURCE_GAIN }).to_string())
+        }
+        AppEvent::Fx(FxEvent::Levels(levels)) => Native::Emit("fx_levels", json!(levels).to_string()),
+        AppEvent::Fx(FxEvent::Tempo(tempo)) => {
+            Native::Emit("fx_tempo", json!({ "bpm": tempo.bpm, "confidence": tempo.confidence }).to_string())
+        }
+        AppEvent::Fx(FxEvent::SourceTrip) => Native::Emit("fx_source_trip", "{}".to_string()),
+        AppEvent::Fx(FxEvent::Karaoke(state)) => Native::Emit("fx_karaoke", karaoke_json(state).to_string()),
+        AppEvent::AuthChanged => Native::Emit("auth", json!({ "loggedIn": auth.is_logged_in() }).to_string()),
+        AppEvent::DeskAction(action) => Native::Emit("desk", json!({ "action": action }).to_string()),
+        _ => return None,
+    })
+}
+
 fn karaoke_json(state: KaraokeState) -> Value {
     json!({ "state": state.name(), "progress": state.progress(), "latency": state.latency_ms() })
 }
@@ -585,6 +666,7 @@ fn build_menu() -> muda::Result<Menu> {
     Ok(menu)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn ensure_radio<'a>(
     radio: &'a mut Option<wry::WebView>,
     window: &tao::window::Window,
@@ -603,6 +685,7 @@ fn ensure_radio<'a>(
     radio.as_ref()
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn frame_script() -> String {
     let source = server::ui_source(FRAME_SCRIPT_FILE, FRAME_SCRIPT);
     String::from_utf8_lossy(&source).replace(ORIGIN_PLACEHOLDER, ORIGIN)
@@ -617,8 +700,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::http(LOOPBACK_ADDRESS)
         .map_err(|e| format!("port local indisponible ({LOOPBACK_ADDRESS}) : {e}"))?;
 
+    #[cfg(any(target_os = "macos", windows))]
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    let fx_proxy = event_loop.create_proxy();
+    #[cfg(any(target_os = "macos", windows))]
+    let proxy = event_loop.create_proxy();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (proxy, inbox) = linux_shell::channel();
+    let fx_proxy = proxy.clone();
     let fx = AudioFx::spawn(move |event| {
         // La boucle d'événements arrêtée, l'app se ferme : l'événement n'a plus de destinataire.
         let _ = fx_proxy.send_event(AppEvent::Fx(event));
@@ -627,17 +715,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth: auth.clone(),
         apps,
         http: http.clone(),
-        proxy: event_loop.create_proxy(),
+        proxy: proxy.clone(),
         fx,
     };
 
+    #[cfg(any(target_os = "macos", windows))]
+    let route = |request: tiny_http::Request, _: &oauth2::url::Url| Some(request);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let hub = linux_shell::Hub::new()?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let route = {
+        let hub = hub.clone();
+        let bridge = bridge.clone();
+        move |request: tiny_http::Request, url: &oauth2::url::Url| hub.route(request, url, &|text| bridge.dispatch_text(text))
+    };
     let server_bridge = bridge.clone();
     thread::spawn(move || {
         server::serve(server, server_bridge.auth.clone(), || {
             api::clear_cache();
             liked::forget();
             server_bridge.send(AppEvent::AuthChanged)
-        })
+        }, route)
     });
 
     if std::env::args().any(|argument| argument == PROBE_FLAG) {
@@ -653,6 +751,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return linux_shell::run(inbox, hub, proxy, auth);
+    #[cfg(any(target_os = "macos", windows))]
+    run_window(event_loop, bridge, auth)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, auth: Arc<Auth>) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     desktop_shortcut::spawn();
     let builder = WindowBuilder::new()
@@ -697,10 +803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !request.uri().to_string().starts_with(&allowed_prefix) {
                 return;
             }
-            match serde_json::from_str::<IpcMessage>(request.body()) {
-                Ok(message) => ipc_bridge.dispatch(message),
-                Err(error) => eprintln!("[ipc] message illisible : {error}"),
-            }
+            ipc_bridge.dispatch_text(request.body());
         })
         .build(&window)?;
 
@@ -946,27 +1049,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
                 return;
             }
-            Event::UserEvent(AppEvent::Reply { id, payload }) => {
-                format!("window.__native.resolve({id},{payload})")
-            }
-            Event::UserEvent(AppEvent::Fx(FxEvent::State(state))) => {
-                format!("window.__native.emit('fx_state',{})", json!({ "state": state.name(), "sourceGain": OFFERED_SOURCE_GAIN }))
-            }
-            Event::UserEvent(AppEvent::Fx(FxEvent::Levels(levels))) => {
-                format!("window.__native.emit('fx_levels',{})", json!(levels))
-            }
-            Event::UserEvent(AppEvent::Fx(FxEvent::Tempo(tempo))) => {
-                format!("window.__native.emit('fx_tempo',{})", json!({ "bpm": tempo.bpm, "confidence": tempo.confidence }))
-            }
-            Event::UserEvent(AppEvent::Fx(FxEvent::SourceTrip)) => "window.__native.emit('fx_source_trip',{})".to_string(),
-            Event::UserEvent(AppEvent::Fx(FxEvent::Karaoke(state))) => {
-                format!("window.__native.emit('fx_karaoke',{})", karaoke_json(state))
-            }
             Event::UserEvent(AppEvent::AuthChanged) => {
                 window.set_focus();
-                let state = json!({ "loggedIn": auth.is_logged_in() });
-                format!("window.__native.emit('auth',{state})")
+                native_message(AppEvent::AuthChanged, &auth).map_or_else(String::new, |message| message.script())
             }
+            Event::UserEvent(other) => match native_message(other, &auth) {
+                Some(message) => message.script(),
+                None => return,
+            },
             _ => return,
         };
         if let Err(error) = webview.evaluate_script(&script) {

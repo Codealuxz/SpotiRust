@@ -95,7 +95,7 @@ fn reveal(path: &std::path::Path) {
     #[cfg(windows)]
     let status = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).status();
     #[cfg(not(any(target_os = "macos", windows)))]
-    let status: std::io::Result<std::process::ExitStatus> = Ok(std::process::ExitStatus::default());
+    let status = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).status();
     if let Err(error) = status {
         eprintln!("[store] fichier non montré : {error}");
     }

@@ -130,9 +130,13 @@ export function cover(images, size, className = 'cover') {
 // sur un fond de la taille de la fenêtre alloue plusieurs textures de cette taille et les recalcule à chaque image.
 // Agrandie d'un coup depuis trop peu de pixels, elle tourne aux pavés et aux bandes : d'où trois fois plus de détail
 // et un agrandissement en deux temps.
-const BLUR_SMALL = 36;
-const BLUR_STEP = 72;
-const BLUR_CANVAS = 160;
+const BLUR_SMALL = 24;
+const BLUR_STEP = 64;
+const BLUR_CANVAS = 192;
+// Flou fait par le canvas quand il sait le faire, puis agrandi : un simple rétrécissement laisse des pavés visibles.
+const BLUR_RADIUS = 14;
+// Le flou assombrit les bords (il mélange avec le vide) : la pochette déborde un peu pour qu'ils restent pleins.
+const BLUR_OVERSCAN = 1.35;
 
 export function blurredCover(url, { onReady = null, onError = null } = {}) {
   const canvas = document.createElement('canvas');
@@ -155,7 +159,10 @@ export function blurredCover(url, { onReady = null, onError = null } = {}) {
     middle.drawImage(small, 0, 0, BLUR_STEP, BLUR_STEP);
     const grow = canvas.getContext('2d');
     grow.imageSmoothingQuality = 'high';
-    grow.drawImage(step, 0, 0, BLUR_CANVAS, BLUR_CANVAS);
+    const side = BLUR_CANVAS * BLUR_OVERSCAN;
+    const offset = (BLUR_CANVAS - side) / 2;
+    if ('filter' in grow) grow.filter = `blur(${BLUR_RADIUS}px)`;
+    grow.drawImage(step, offset, offset, side, side);
     onReady?.();
   }, { once: true });
   image.addEventListener('error', () => onError?.(), { once: true });

@@ -3,6 +3,9 @@
 //! Le son des processus visés est capté (« process tap » Core Audio sur macOS 14.2+, « process loopback »
 //! WASAPI sur Windows), traité en mémoire puis rejoué aussitôt sur la sortie par défaut. Rien n'est enregistré.
 
+// Sans capture sous Linux, la chaîne de traitement ne sert pas encore : elle reste compilée pour le jour où elle servira.
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+
 pub mod dsp;
 mod engine;
 #[cfg(target_os = "macos")]
@@ -19,6 +22,8 @@ mod turntable;
 mod separator;
 #[cfg(windows)]
 mod win;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
 
 use std::error::Error;
 use std::fmt;
@@ -29,6 +34,8 @@ pub use params::{Band, MAX_BANDS, Params, Settings};
 pub use process::{find_audio_pids, list_audio_processes, other_audio_playing};
 #[cfg(windows)]
 pub use win::{find_audio_pids, other_audio_playing, restore_app_volume};
+#[cfg(not(any(target_os = "macos", windows)))]
+pub use linux::{find_audio_pids, restore_app_volume};
 
 /// Sur macOS, le tap disparaît avec le processus : il n'y a jamais rien à réparer après un arrêt brutal.
 #[cfg(target_os = "macos")]

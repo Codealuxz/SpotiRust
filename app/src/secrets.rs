@@ -1,4 +1,5 @@
-//! Jeton de session gardé par le système : trousseau sur macOS, Gestionnaire d'identification sur Windows.
+//! Jeton de session gardé par le système : trousseau sur macOS, Gestionnaire d'identification sur Windows,
+//! Secret Service (GNOME Trousseau, KWallet) sous Linux.
 
 use crate::config::KEYCHAIN_SERVICE;
 
@@ -29,7 +30,7 @@ mod store {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod store {
     use std::sync::Once;
 
@@ -37,7 +38,11 @@ mod store {
 
     fn entry(service: &str, account: &str) -> Result<Entry, String> {
         static READY: Once = Once::new();
-        READY.call_once(|| match windows_native_keyring_store::Store::new() {
+        #[cfg(windows)]
+        let native = windows_native_keyring_store::Store::new;
+        #[cfg(target_os = "linux")]
+        let native = zbus_secret_service_keyring_store::Store::new;
+        READY.call_once(|| match native() {
             Ok(store) => keyring_core::set_default_store(store),
             Err(error) => eprintln!("[secrets] magasin d'identifiants indisponible : {error}"),
         });

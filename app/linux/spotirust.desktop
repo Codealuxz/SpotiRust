@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SpotiRust
+Comment=Client Spotify léger
+Exec=spotirust
+Icon=spotirust
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=SpotiRust

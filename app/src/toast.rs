@@ -1,6 +1,9 @@
 //! Étiquette « titre en cours » collée au bord droit de l'écran : une petite fenêtre native, sans vue web,
 //! donc sans processus ni mémoire supplémentaires. Ce fichier décide quand elle paraît ; le dessin est propre à chaque système.
 
+// Sous Linux la surface est vide : la logique reste compilée sans jamais rien afficher.
+#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -13,6 +16,9 @@ use serde::Deserialize;
 mod surface;
 #[cfg(windows)]
 #[path = "toast_win.rs"]
+mod surface;
+#[cfg(not(any(target_os = "macos", windows)))]
+#[path = "toast_none.rs"]
 mod surface;
 
 use surface::Surface;

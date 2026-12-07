@@ -1,6 +1,6 @@
 name: Release
 
-# Pousser un tag V1.2.0 compile Mac et Windows puis prépare la release en brouillon.
+# Pousser un tag V1.2.0 compile Mac, Windows et Linux puis prépare la release en brouillon.
 # Lancé à la main (onglet Actions), il compile seulement : les fichiers sont dans les artefacts du run.
 # Windows sort en deux versions : un installeur (setup.exe) et une version portable (zip à décompresser).
 on:
@@ -93,9 +93,39 @@ jobs:
             app/dist-windows/SpotiRust-${{ needs.version.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
 
+  linux:
+    needs: version
+    # Glibc d'Ubuntu 22.04 : le binaire tourne aussi sur les distributions un peu plus anciennes.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app -> target
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config
+      - run: cargo build --release
+        working-directory: app
+      - name: Test du pont avec la page
+        run: node scripts/linux-bridge-test.mjs target/release/spotirust
+        working-directory: app
+      - name: Archive
+        working-directory: app
+        run: |
+          stage="dist-linux/SpotiRust-${{ needs.version.outputs.version }}"
+          mkdir -p "$stage"
+          cp target/release/spotirust linux/spotirust.desktop linux/spotirust.png linux/install.sh "$stage/"
+          tar -C dist-linux -czf "dist-linux/SpotiRust-${{ needs.version.outputs.version }}-linux-x64.tar.gz" "SpotiRust-${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: app/dist-linux/SpotiRust-${{ needs.version.outputs.version }}-linux-x64.tar.gz
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [version, macos, windows]
+    needs: [version, macos, windows, linux]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}

@@ -14,6 +14,8 @@ use crate::separator::{Control, Ports, Separator};
 use crate::turntable::{Spin, Turntable};
 #[cfg(windows)]
 use crate::win::Backend;
+#[cfg(not(any(target_os = "macos", windows)))]
+use crate::linux::Backend;
 use crate::{EngineError, Stats};
 
 const PEAK_MEMORY_SECONDS: f32 = 1.0;

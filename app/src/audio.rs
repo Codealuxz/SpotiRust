@@ -713,6 +713,7 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                 eprintln!("[fx] {reason}");
                 self.give_up(FxState::Unsupported);
             }
+            #[cfg_attr(not(any(target_os = "macos", windows)), allow(unreachable_patterns))]
             Err(error) => {
                 eprintln!("[fx] {error}");
                 self.give_up(FxState::Failed);
