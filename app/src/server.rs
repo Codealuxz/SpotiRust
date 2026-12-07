@@ -26,7 +26,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 69] = [
+const ASSETS: [Asset; 70] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -54,6 +54,7 @@ const ASSETS: [Asset; 69] = [
     Asset { path: "/js/capture-access.js", file: "js/capture-access.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/capture-access.js") },
     Asset { path: "/js/scale.js", file: "js/scale.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/scale.js") },
     Asset { path: "/js/window-frame.js", file: "js/window-frame.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/window-frame.js") },
+    Asset { path: "/js/account-sync.js", file: "js/account-sync.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/account-sync.js") },
     Asset { path: "/js/cover-viewer.js", file: "js/cover-viewer.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/cover-viewer.js") },
     Asset { path: "/js/mixes.js", file: "js/mixes.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/mixes.js") },
     Asset { path: "/js/roulette.js", file: "js/roulette.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/roulette.js") },

@@ -70,7 +70,9 @@ export function onSmartShuffle(listener) {
   return () => listeners.delete(listener);
 }
 
-function setSmart(enabled) {
+export const isSmartEnabled = () => smart;
+
+export function setSmart(enabled) {
   if (smart === enabled) return;
   smart = enabled;
   localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0');

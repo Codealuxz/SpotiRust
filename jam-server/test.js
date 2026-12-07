@@ -25,3 +25,35 @@ check('invité promu hôte', guest.inbox.filter((m) => m.t === 'members').at(-1)
 const stranger = await open('https://evil.example').catch(() => null);
 check('origine étrangère refusée', stranger === null);
 guest.close();
+
+// Comptes : lancer le serveur avec SPOTIFY_ME pointant sur le faux Spotify ci-dessous (port 3901).
+if (process.argv[3] === 'accounts') {
+  const { createServer } = await import('node:http');
+  const fake = createServer((request, response) => {
+    const token = request.headers.authorization?.replace('Bearer ', '');
+    const id = { 'jeton-compte-a-0000000000': 'alice', 'jeton-compte-b-0000000000': 'bob' }[token];
+    response.writeHead(id ? 200 : 401, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify(id ? { id } : { error: 'invalid' }));
+  }).listen(3901);
+  const prefs = { fx: { rate: 1.1, preservePitch: true }, mix: true, mixFade: 'auto', crossfade: false, crossfadeLength: '1.5', smart: false, shuffle: ['spotify:collection'] };
+  const pcA = await open(); const pcB = await open(); const other = await open(); const liar = await open();
+  say(pcA, { t: 'account', token: 'jeton-compte-a-0000000000' });
+  say(pcB, { t: 'account', token: 'jeton-compte-a-0000000000' });
+  say(other, { t: 'account', token: 'jeton-compte-b-0000000000' });
+  say(liar, { t: 'account', token: 'faux-jeton-000000000000000' });
+  await wait(500);
+  check('compte vérifié', pcA.inbox.some((m) => m.t === 'account' && m.prefs === null));
+  check('jeton refusé', liar.inbox.some((m) => m.t === 'error' && m.code === 'account_refused'));
+  say(pcA, { t: 'prefs', prefs }); await wait(300);
+  check('réglages relayés au même compte', pcB.inbox.some((m) => m.t === 'prefs' && m.prefs.fx.rate === 1.1));
+  check('autre compte non prévenu', !other.inbox.some((m) => m.t === 'prefs'));
+  check('émetteur non renvoyé', !pcA.inbox.some((m) => m.t === 'prefs'));
+  say(liar, { t: 'prefs', prefs }); await wait(200);
+  check('réglages refusés sans compte', liar.inbox.some((m) => m.t === 'error' && m.code === 'not_in'));
+  const late = await open(); say(late, { t: 'account', token: 'jeton-compte-a-0000000000' }); await wait(400);
+  check('nouveau PC reçoit les derniers réglages', late.inbox.some((m) => m.t === 'account' && m.prefs?.mix === true));
+  say(pcB, { t: 'prefs', prefs: { ...prefs, shuffle: ['<script>'] } }); await wait(200);
+  check('source invalide refusée', pcB.inbox.some((m) => m.t === 'error' && m.code === 'invalid'));
+  for (const s of [pcA, pcB, other, liar, late]) s.close();
+  fake.close();
+}

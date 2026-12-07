@@ -90,14 +90,15 @@ input { font: inherit; color: inherit; }
 .login-card .logo:hover .logo-gear, .brand:hover .logo-gear { transform: rotate(45deg); }
 @keyframes logo-turn { to { transform: rotate(360deg); } }
 .history { position: fixed; z-index: 21; top: 19px; left: 96px; display: flex; gap: 2px; }
-:root[data-platform="windows"] .history { top: 6px; left: 128px; }
-.window-controls { position: absolute; top: 6px; left: 12px; display: flex; gap: 2px; }
-.window-button { width: 34px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--muted); background: none; transition: color 160ms var(--ease), background-color 160ms var(--ease), transform 160ms var(--ease); }
-.window-button:hover { color: var(--text); background: var(--raised); }
-.window-button.is-close:hover { color: #fff; background: #c42b1c; }
-.window-button:active { transform: scale(0.94); }
-.window-button svg { transition: transform 200ms var(--ease); }
-.window-button.is-close:hover svg { transform: rotate(90deg); }
+.window-controls { position: absolute; top: 24px; left: 24px; display: flex; gap: 9px; }
+.window-button { width: 14px; height: 14px; display: grid; place-items: center; border-radius: 50%; color: rgba(0, 0, 0, 0.6); background: var(--light); box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.25); transition: transform 160ms var(--ease), filter 160ms var(--ease); }
+.window-button.is-close { --light: #ff5f57; }
+.window-button.is-minimize { --light: #febc2e; }
+.window-button.is-zoom { --light: #28c840; }
+.window-button svg { opacity: 0; transition: opacity 120ms var(--ease); }
+.window-controls:hover .window-button svg, .window-button:focus-visible svg { opacity: 1; }
+.window-button:active { filter: brightness(0.82); transform: scale(0.92); }
+:root.is-blurred .window-controls:not(:hover) .window-button { --light: #3d3f43; box-shadow: none; }
 .window-edge { position: fixed; z-index: 100; }
 .window-edge.is-n, .window-edge.is-s { left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
 .window-edge.is-e, .window-edge.is-w { top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }

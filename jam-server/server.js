@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
 
@@ -11,7 +11,14 @@ const CODE_LENGTH = 6;
 const MAX_ROOMS = 300;
 const MAX_MEMBERS = 12;
 const MAX_SOCKETS_PER_ADDRESS = 8;
-const MAX_MESSAGE_BYTES = 1024;
+const MAX_MESSAGE_BYTES = 24 * 1024;
+const MAX_ACCOUNTS = 2000;
+const MAX_ACCOUNT_SOCKETS = 10;
+// Remplaçable pour les tests : le serveur demande à Spotify à quel compte appartient le jeton.
+const SPOTIFY_ME = process.env.SPOTIFY_ME ?? 'https://api.spotify.com/v1/me';
+const VERIFY_TIMEOUT_MS = 6000;
+const MAX_SHUFFLE_SOURCES = 300;
+const SOURCE_KEY = /^[\w:.-]{1,96}$/;
 const BURST = 30;
 const REFILL_PER_SECOND = 6;
 const HEARTBEAT_MS = 30000;
@@ -27,6 +34,19 @@ const messages = z.discriminatedUnion('t', [
   z.object({ t: z.literal('leave') }),
   z.object({ t: z.literal('open'), open: z.boolean() }),
   z.object({ t: z.literal('ping'), at: z.number().finite() }),
+  z.object({ t: z.literal('account'), token: z.string().min(20).max(1024) }),
+  z.object({
+    t: z.literal('prefs'),
+    prefs: z.object({
+      fx: z.record(z.string().max(24), z.union([z.number().finite(), z.boolean()])).refine((value) => Object.keys(value).length <= 24),
+      mix: z.boolean(),
+      mixFade: z.string().max(8),
+      crossfade: z.boolean(),
+      crossfadeLength: z.string().max(8),
+      smart: z.boolean(),
+      shuffle: z.array(z.string().regex(SOURCE_KEY)).max(MAX_SHUFFLE_SOURCES),
+    }),
+  }),
   z.object({
     t: z.literal('state'),
     uri: z.string().regex(/^spotify:track:[A-Za-z0-9]{22}$/),
@@ -38,6 +58,9 @@ const messages = z.discriminatedUnion('t', [
 ]);
 
 const rooms = new Map();
+// Appareils d'un même compte Spotify : ils partagent leurs réglages de lecture. La clé est une empreinte de
+// l'identifiant du compte, jamais le jeton, qui ne sert qu'à prouver le compte et n'est pas gardé.
+const accounts = new Map();
 const perAddress = new Map();
 
 function newCode() {
@@ -82,7 +105,58 @@ function leave(socket) {
   broadcast(room, { t: 'members', ...roster(room) });
 }
 
+async function verifyAccount(token) {
+  const response = await fetch(SPOTIFY_ME, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
+  if (!response.ok) return null;
+  const me = await response.json();
+  return typeof me?.id === 'string' && me.id ? createHash('sha256').update(me.id).digest('hex') : null;
+}
+
+function leaveAccount(socket) {
+  const key = socket.account;
+  if (!key) return;
+  socket.account = null;
+  const account = accounts.get(key);
+  if (!account) return;
+  account.sockets.delete(socket);
+  account.touched = Date.now();
+}
+
 const handlers = {
+  async account(socket, message) {
+    if (socket.account || socket.verifying) return fail(socket, 'already_in');
+    socket.verifying = true;
+    let key = null;
+    try {
+      key = await verifyAccount(message.token);
+    } catch {
+      key = null;
+    } finally {
+      socket.verifying = false;
+    }
+    if (!key) return fail(socket, 'account_refused');
+    if (socket.readyState !== socket.OPEN) return undefined;
+    let account = accounts.get(key);
+    if (!account) {
+      if (accounts.size >= MAX_ACCOUNTS) return fail(socket, 'full_server');
+      account = { sockets: new Set(), prefs: null, at: 0, touched: Date.now() };
+      accounts.set(key, account);
+    }
+    if (account.sockets.size >= MAX_ACCOUNT_SOCKETS) return fail(socket, 'full_account');
+    account.sockets.add(socket);
+    account.touched = Date.now();
+    socket.account = key;
+    return send(socket, { t: 'account', prefs: account.prefs, at: account.at });
+  },
+  prefs(socket, message) {
+    const account = socket.account && accounts.get(socket.account);
+    if (!account) return fail(socket, 'not_in');
+    account.prefs = message.prefs;
+    account.at = Date.now();
+    account.touched = account.at;
+    for (const other of account.sockets) if (other !== socket) send(other, { t: 'prefs', prefs: account.prefs, at: account.at });
+    return undefined;
+  },
   create(socket, message) {
     if (socket.session) return fail(socket, 'already_in');
     if (rooms.size >= MAX_ROOMS) return fail(socket, 'full_server');
@@ -164,7 +238,7 @@ http.on('upgrade', (request, socket, head) => {
 });
 
 wss.on('connection', (socket) => {
-  Object.assign(socket, { session: null, alive: true, tokens: BURST, refilled: Date.now() });
+  Object.assign(socket, { session: null, account: null, verifying: false, alive: true, tokens: BURST, refilled: Date.now() });
   socket.on('pong', () => {
     socket.alive = true;
   });
@@ -177,11 +251,12 @@ wss.on('connection', (socket) => {
       return fail(socket, 'invalid');
     }
     if (!parsed.success) return fail(socket, 'invalid');
-    return handlers[parsed.data.t](socket, parsed.data);
+    return Promise.resolve(handlers[parsed.data.t](socket, parsed.data)).catch(() => fail(socket, 'invalid'));
   });
   socket.on('error', () => socket.terminate());
   socket.on('close', () => {
     leave(socket);
+    leaveAccount(socket);
     const left = (perAddress.get(socket.address) ?? 1) - 1;
     if (left > 0) perAddress.set(socket.address, left);
     else perAddress.delete(socket.address);
@@ -209,6 +284,7 @@ setInterval(() => {
 
 setInterval(() => {
   const limit = Date.now() - ROOM_IDLE_MS;
+  for (const [key, account] of accounts) if (account.sockets.size === 0 && account.touched < limit) accounts.delete(key);
   for (const room of rooms.values()) {
     if (room.touched > limit) continue;
     for (const member of room.members.values()) {

@@ -610,6 +610,7 @@ export function setMixFade(id) {
   mixFade = id;
   localStorage.setItem(MIX_FADE_KEY, id);
   if (!mix.stage) mix.reserveMs = reserveFor();
+  notify();
 }
 
 export function setMix(enabled) {
@@ -635,6 +636,7 @@ export function setCrossfadeLength(id) {
   crossfadeLength = id;
   localStorage.setItem(CROSSFADE_LENGTH_KEY, id);
   if (!mix.stage) mix.reserveMs = reserveFor();
+  notify();
 }
 
 function notify() {
@@ -713,6 +715,24 @@ const shuffleKey = (sourceUri) => (!sourceUri ? LOOSE_SOURCE : sourceUri.endsWit
 export const shuffleFor = (sourceUri) => shuffleSources.has(shuffleKey(sourceUri));
 
 export const isPlayingSource = (sourceUri) => Boolean(state.track && state.context?.uri) && shuffleKey(state.context.uri) === shuffleKey(sourceUri);
+
+export const getShuffleSources = () => [...shuffleSources];
+
+// Sources en aléatoire reçues d'un autre ordinateur du compte : elles remplacent celles d'ici.
+export function replaceShuffleSources(keys) {
+  shuffleSources.clear();
+  for (const key of keys.slice(-SHUFFLE_SOURCES_MAX)) shuffleSources.add(key);
+  try {
+    localStorage.setItem(SHUFFLE_STORAGE_KEY, JSON.stringify([...shuffleSources]));
+  } catch (error) {
+    log(`aléatoire : mémoire non enregistrée (${error.name})`);
+  }
+  const wanted = shuffleFor(state.context?.uri);
+  if (wanted === state.shuffle) return;
+  state.shuffle = wanted;
+  notify();
+  if (state.track && !state.pending && !state.remote) syncSpotifyShuffle(!wanted);
+}
 
 function rememberShuffle(sourceUri, enabled) {
   const key = shuffleKey(sourceUri);

@@ -3,6 +3,7 @@ import { initOutputEq } from './output-eq.js';
 import { initDesk } from './desk.js';
 import { openPalette } from './palette.js';
 import { initListenbrainz } from './listenbrainz.js';
+import { initAccountSync } from './account-sync.js';
 import { scheduleMixes } from './mixes.js';
 import { initRoulette } from './roulette.js';
 import { initOutputPause } from './output-pause.js';
@@ -559,6 +560,7 @@ function renderShell() {
   scheduleMixes();
   initRoulette();
   initSmartShuffle();
+  initAccountSync();
   initOutputPause();
   initMediaPause();
   initCaptureAccess();
