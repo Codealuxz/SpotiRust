@@ -12,6 +12,10 @@
 </p>
 
 <p align="center">
+  Sur iPhone et Apple Watch : <a href="https://github.com/Codealuxz/SpotiRust-iPhone"><b>SpotiRust iPhone</b></a>
+</p>
+
+<p align="center">
   <img src="docs/screens/accueil.png" alt="L'accueil de SpotiRust" width="100%"><br>
   <sub>Accueil : raccourcis et écoutes récentes</sub>
 </p>
@@ -36,6 +40,7 @@
 | **Retour haptique** (macOS) | Le trackpad répond aux boutons et aux curseurs, et vibre avec la musique : grosse caisse, caisse claire, charleston, graves tenus |
 | **Hors ligne partiel** | Les playlists déjà ouvertes s'affichent depuis le disque, puis se mettent à jour en glissant |
 | **Ressources** | Une page qui montre ce que l'app consomme réellement |
+| **iPhone et Apple Watch** | Dans un dépôt à part : [SpotiRust iPhone](https://github.com/Codealuxz/SpotiRust-iPhone), avec la reprise de la session du PC |
 
 ## Comment c'est construit
 
