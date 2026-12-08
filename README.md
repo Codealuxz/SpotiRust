@@ -169,11 +169,14 @@ cargo check --target x86_64-pc-windows-msvc
 
 ## État
 
+Testé sur les versions 1.5.0 et 1.6.0.
+
 | Partie | macOS | Windows |
 |---|---|---|
-| Lecture, bibliothèque, paroles, Jam | Testé | Compile, à tester |
-| Effets sonores | Testé | Compile, à tester |
-| Pastille de titre | Testé | Compile, à tester |
+| Lecture, bibliothèque, paroles, Jam | Testé | Testé |
+| Effets sonores | Testé | Testé |
+| Pastille de titre | Testé | Testé |
+| SB'Music en secours (1.6.0) | À tester | À tester |
 
 ## Licence
 
