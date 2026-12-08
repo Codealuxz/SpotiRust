@@ -1,4 +1,5 @@
 import { request, log } from './bridge.js';
+import { noteTracks } from './sbm.js';
 
 const STATUS_OK_MIN = 200;
 const STATUS_OK_MAX = 299;
@@ -82,7 +83,10 @@ async function call(method, path, options = {}) {
 async function send(method, path, { query = {}, body = null, cachedOnly = false }) {
   if (!cachedOnly && Date.now() < cooldownUntil) throw new ApiError(STATUS_RATE_LIMITED, rateLimitedMessage());
   const response = await request('api', { method, path, query, body, cachedOnly });
-  if (response.status >= STATUS_OK_MIN && response.status <= STATUS_OK_MAX) return response.body;
+  if (response.status >= STATUS_OK_MIN && response.status <= STATUS_OK_MAX) {
+    if (method === 'GET') noteTracks(response.body);
+    return response.body;
+  }
   const message = response.body?.error?.message ?? `Erreur ${response.status}`;
   if (response.status === STATUS_UNAUTHORIZED && message === LOGGED_OUT) window.__native.emit('auth', { loggedIn: false });
   // Une copie locale absente n'est pas un refus de Spotify : elle ne doit ni lancer ni raccourcir une pause.

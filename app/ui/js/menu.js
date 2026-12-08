@@ -383,7 +383,7 @@ export function notifyUndo(text, onUndo) {
 function dialogField(field) {
   const input = el(field.multiline ? 'textarea' : 'input', {
     class: 'dialog-input',
-    attrs: { name: field.name, maxlength: field.maxLength, rows: field.multiline ? '3' : null, type: field.multiline ? null : 'text', spellcheck: 'false', autocomplete: 'off', required: field.required },
+    attrs: { name: field.name, maxlength: field.maxLength, rows: field.multiline ? '3' : null, type: field.multiline ? null : field.secret ? 'password' : 'text', spellcheck: 'false', autocomplete: 'off', required: field.required },
   });
   input.value = field.value ?? '';
   return el('label', { class: 'dialog-field' }, [el('span', { class: 'dialog-label', text: field.label }), input]);

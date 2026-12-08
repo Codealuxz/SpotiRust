@@ -1,5 +1,6 @@
 import { request, log, send, on } from './bridge.js';
 import { get, put, post } from './api.js';
+import { backupAvailable, onBackup, playBackup, stopBackup, toggleBackup, nextBackup, previousBackup, seekBackup, setBackupVolume } from './sbm.js';
 import { recordListening } from './history.js';
 import { deviceName } from './device-name.js';
 import { effectiveRate, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
@@ -149,6 +150,8 @@ const state = {
   error: null,
   // Lecture en cours sur un autre appareil du compte : { id, name }. L'état affiché est alors le sien.
   remote: null,
+  // Titre lu par SB'Music, faute de Spotify.
+  backup: false,
 };
 // Enchaînements du Mix : « fade » multiplie le volume réglé sans jamais y toucher, ni l'enregistrer.
 let mixFade = MIX_FADES.some((fade) => fade.id === localStorage.getItem(MIX_FADE_KEY)) ? localStorage.getItem(MIX_FADE_KEY) : MIX_FADE_AUTO;
@@ -668,7 +671,7 @@ export function getState() {
 // Entre deux événements du SDK, la position est extrapolée localement.
 function mediaPosition() {
   if (state.paused || peek.active) return state.position;
-  const rate = state.remote ? 1 : effectiveRate();
+  const rate = state.remote || state.backup ? 1 : effectiveRate();
   return Math.min(state.duration, state.position + (performance.now() - lastSync) * rate);
 }
 
@@ -819,6 +822,8 @@ function applySdkState(sdkState) {
 
 function onSdkState(sdkState) {
   lastSdk = sdkState;
+  if (state.backup && !sdkState?.paused && sdkState) leaveBackup();
+  if (state.backup) return;
   for (const waiter of [...stateWaiters]) waiter(sdkState);
   if (peek.active) return;
   if (peek.ghostUri) {
@@ -1152,6 +1157,61 @@ export function onPlayRequest(listener) {
   return () => playRequests.delete(listener);
 }
 
+const STATUS_RATE_LIMITED = 429;
+const STATUS_SERVER_ERROR = 500;
+
+// Spotify bloque l'app ou ne joint plus son lecteur : SB'Music prend le relais, s'il est relié et autorisé.
+function backupWorthy(error) {
+  const status = Number(error?.status);
+  return !status || status === STATUS_RATE_LIMITED || status >= STATUS_SERVER_ERROR || error?.message === RECONNECT_FAILED;
+}
+
+async function spotifyBlocked() {
+  const usage = await request('api_usage').catch(() => null);
+  return Boolean(usage?.blockedSeconds);
+}
+
+// La liste affichée sert de file : c'est d'elle que le titre a été lancé.
+function visibleUris() {
+  return [...new Set([...document.querySelectorAll('.track[data-uri]')].map((row) => row.dataset.uri))];
+}
+
+async function startBackup({ uris, offsetUri, offsetIndex, positionMs }) {
+  if (!(await backupAvailable())) return false;
+  let list = uris ?? visibleUris();
+  let index = offsetUri ? list.indexOf(offsetUri) : offsetIndex ?? 0;
+  if (offsetUri && index < 0) {
+    list = [offsetUri];
+    index = 0;
+  }
+  setBackupVolume(toGain(state.volume));
+  if (sdkPlayer && lastSdk && !lastSdk.paused) sdkPlayer.pause().catch(() => {});
+  const started = await playBackup(list, index, positionMs ?? 0);
+  if (started) {
+    state.backup = true;
+    state.pending = false;
+    log('lecture de secours via SB’Music');
+  }
+  return started;
+}
+
+function leaveBackup() {
+  if (!state.backup) return;
+  state.backup = false;
+  stopBackup();
+}
+
+onBackup(({ track, paused, position, duration }) => {
+  if (!state.backup) return;
+  state.track = track && { uri: track.uri, linkedUri: null, name: track.name, artists: track.artists, album: track.album };
+  state.nextTrack = null;
+  state.paused = paused;
+  state.position = position;
+  state.duration = duration;
+  lastSync = performance.now();
+  notify();
+});
+
 export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
   // Un autre appareil joue : le titre choisi part sur lui, comme depuis l'app Spotify.
   const target = state.remote;
@@ -1172,10 +1232,13 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
   if (offsetUri) body.offset = { uri: offsetUri };
   else if (offsetIndex !== null) body.offset = { position: offsetIndex };
   if (positionMs !== null) body.position_ms = positionMs;
+  if (!target && (await spotifyBlocked()) && (await startBackup({ uris, offsetUri, offsetIndex, positionMs }))) return;
   try {
     await send(body);
+    if (!target) leaveBackup();
   } catch (error) {
     log(`lecture refusée : ${error.status ?? error.name} ${error.message ?? ''}`.trim());
+    if (!target && backupWorthy(error) && (await startBackup({ uris, offsetUri, offsetIndex, positionMs }))) return;
     // L'autre appareil n'est plus joignable : le titre est joué ici.
     if (target && error.status === STATUS_NOT_FOUND) {
       leaveRemote();
@@ -1547,6 +1610,10 @@ export async function toggle() {
     await remoteToggle();
     return;
   }
+  if (state.backup) {
+    await toggleBackup();
+    return;
+  }
   activateIfNeeded();
   if (mix.stage) cancelFade();
   if (state.pending && state.track) {
@@ -1602,6 +1669,10 @@ export function wentBack() {
 
 export async function next() {
   if (peek.active) return;
+  if (state.backup) {
+    await nextBackup();
+    return;
+  }
   if (state.remote) {
     await remoteCommand(() => post('/v1/me/player/next'));
     return;
@@ -1622,6 +1693,10 @@ export function interceptPrevious(handler) {
 
 export async function previous() {
   if (peek.active) return;
+  if (state.backup) {
+    await previousBackup();
+    return;
+  }
   if (state.remote) {
     await remoteCommand(() => post('/v1/me/player/previous'));
     return;
@@ -1648,6 +1723,10 @@ export async function seek(milliseconds) {
     await remoteCommand(() => put('/v1/me/player/seek', { query: { position_ms: Math.round(milliseconds) } }));
     return;
   }
+  if (state.backup) {
+    seekBackup(milliseconds);
+    return;
+  }
   if (!sdkPlayer || peek.active) return;
   state.position = milliseconds;
   lastSync = performance.now();
@@ -1666,6 +1745,7 @@ export async function setVolume(volume) {
   localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
   notify();
   if (mix.fade < 1) cancelFade();
+  setBackupVolume(toGain(state.volume));
   if (mix.muted) return;
   mix.sentGain = toGain(state.volume);
   if (sdkPlayer) await sdkVolume(mix.sentGain);

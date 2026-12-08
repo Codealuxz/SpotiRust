@@ -389,8 +389,13 @@ pub fn clear_responses() {
     shelf::clear();
 }
 
-// Au changement de compte, rien d'une session ne doit resservir à la suivante.
-pub fn clear_cache() {
+/// Au changement de compte : la mémoire vive repart vide, le disque du nouveau compte prend le relais.
+pub fn forget_memory() {
+    *store() = Store::default();
+}
+
+#[cfg(test)]
+fn clear_cache() {
     *store() = Store::default();
     shelf::clear();
     let (lock, _) = gate();

@@ -15,6 +15,7 @@ import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHap
 import { openDialog, openMenu, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
+import { sbmState, setSbmApp, setSbmBackup, loginSbm, logoutSbm, exportSbm } from './sbm.js';
 import { IS_LINUX, IS_MAC, THIS_DEVICE } from './platform.js';
 import { listenbrainzState, askListenbrainzLink, logoutListenbrainz, readListenbrainzPrefs, writeListenbrainzPrefs, syncListenbrainz, forgetListenbrainzHistory, listenbrainzHistorySize, listenbrainzSyncedAt, problemText, lovedStats, listenbrainzRecommendations, openListenbrainzPlaylist } from './listenbrainz.js';
 import { readDeskPrefs, writeDeskPrefs, GLOBAL_SHORTCUTS, GLOBAL_PREFIX } from './desk.js';
@@ -1307,6 +1308,7 @@ function accountPage(onLogout, profile) {
   const mail = el('span', { class: 'profile-mail', text: 'Chargement…' });
   const facts = el('div', { class: 'fact-list' });
   const logout = pressable('fx-ghost is-danger', [icon('logout', 16), el('span', { text: 'Se déconnecter' })], () => onLogout?.());
+  const exporter = pressable('fx-ghost', [icon('copy', 16), el('span', { text: 'Exporter vers le téléphone' })], exportSession);
 
   function fill(user) {
     name.textContent = user.display_name || user.id || 'Compte Spotify';
@@ -1339,9 +1341,140 @@ function accountPage(onLogout, profile) {
   return {
     node: el('div', { class: 'settings-stack' }, [
       section('Compte Spotify', [el('div', { class: 'profile' }, [avatar, el('div', { class: 'profile-text' }, [name, mail])]), facts], { className: 'is-profile' }),
+      section('Exporter la session', [exporter], { hint: 'Copie de quoi connecter SpotiRust sur iPhone sans repasser par Spotify : colle-le dans l’app du téléphone, à la connexion.' }),
+      sbmSection(),
       section('Déconnexion', [logout], { hint: `Efface la session de ${THIS_DEVICE}. Tes playlists, tes mix et tes réglages restent en place.` }),
     ]),
   };
+}
+
+const SBM_DASHBOARD = 'sb-music.com';
+const SBM_POLL_MS = 2000;
+const SBM_POLL_LIMIT_MS = 180000;
+
+// SB'Music reste facultatif : sans lui, rien ne change. Relié, il prend le relais quand Spotify refuse de lancer un titre.
+function sbmSection() {
+  const status = el('p', { class: 'settings-hint', text: 'Chargement…' });
+  const body = el('div', { class: 'sbm-body' });
+  let polling = null;
+
+  async function render(fresh = true) {
+    const state = await sbmState(fresh).catch(() => null);
+    if (!state) {
+      status.textContent = 'État de SB’Music illisible.';
+      return;
+    }
+    if (!state.clientId || !state.hasSecret) {
+      status.textContent = `Facultatif. Crée une app sur ${SBM_DASHBOARD} (ou reprends celle de l’iPhone), ajoute l’adresse de retour ci-dessous, puis colle son Client ID et son secret.`;
+      const redirect = pressable('fx-ghost', [icon('copy', 16), el('span', { text: state.redirectUri })], () => {
+        writeClipboard(state.redirectUri).then(() => notify('Adresse de retour copiée'), () => notify('Copie impossible'));
+      });
+      body.replaceChildren(redirect, pressable('fx-ghost', [icon('link', 16), el('span', { text: 'Renseigner l’app SB’Music' })], () => askApp(state)));
+      return;
+    }
+    if (!state.connected) {
+      status.textContent = 'App renseignée. Connecte ton compte SB’Music : la page s’ouvre dans ton navigateur.';
+      body.replaceChildren(
+        pressable('fx-ghost', [icon('link', 16), el('span', { text: 'Se connecter à SB’Music' })], connect),
+        pressable('fx-ghost', [icon('edit', 16), el('span', { text: 'Changer d’app' })], () => askApp(state)),
+      );
+      return;
+    }
+    status.textContent = 'Connecté. Quand Spotify bloque l’app ou ne joint plus son lecteur, le titre lancé est cherché et lu sur SB’Music.';
+    const backupSwitch = switchNode('Prendre le relais quand Spotify ne répond plus', async () => {
+      const reply = await setSbmBackup(!state.backup);
+      if (reply?.error) notify(reply.error);
+      render(false);
+    });
+    backupSwitch.setAttribute('aria-checked', String(state.backup));
+    body.replaceChildren(
+      backupSwitch,
+      pressable('fx-ghost', [icon('copy', 16), el('span', { text: 'Copier vers le téléphone' })], copyToPhone),
+      pressable('fx-ghost is-danger', [icon('logout', 16), el('span', { text: 'Déconnecter SB’Music' })], async () => {
+        await logoutSbm();
+        render(false);
+      }),
+    );
+  }
+
+  async function askApp(state) {
+    const values = await openDialog({
+      title: 'App SB’Music',
+      message: `Dans le tableau de bord de ${SBM_DASHBOARD}, l’adresse de retour ${state.redirectUri} doit être ajoutée à l’app. Le secret reste dans le coffre à mots de passe de cet appareil.`,
+      confirmLabel: 'Enregistrer',
+      fields: [
+        { name: 'clientId', label: 'Client ID', value: state.clientId ?? '', maxLength: CLIENT_ID_LENGTH, required: true },
+        { name: 'secret', label: state.hasSecret ? 'Client secret (vide : garder l’actuel)' : 'Client secret', value: '', maxLength: 200, required: !state.hasSecret, secret: true },
+      ],
+    });
+    if (!values) return;
+    const reply = await setSbmApp(values.clientId, values.secret);
+    if (reply?.error) notify(reply.error);
+    render(false);
+  }
+
+  async function connect() {
+    const reply = await loginSbm();
+    if (reply?.error) {
+      notify(reply.error);
+      return;
+    }
+    status.textContent = 'Termine la connexion dans ton navigateur…';
+    clearInterval(polling);
+    const startedAt = Date.now();
+    polling = setInterval(async () => {
+      const state = await sbmState(true).catch(() => null);
+      if (state?.connected || Date.now() - startedAt > SBM_POLL_LIMIT_MS || !status.isConnected) {
+        clearInterval(polling);
+        if (status.isConnected) render(false);
+        if (state?.connected) notify('SB’Music connecté');
+      }
+    }, SBM_POLL_MS);
+  }
+
+  async function copyToPhone() {
+    const confirmed = await openDialog({
+      title: 'Copier SB’Music vers le téléphone ?',
+      message: 'Le texte copié donne accès à ton compte SB’Music et contient le secret de l’app : ne le colle que dans SpotiRust sur ton téléphone, à la connexion.',
+      confirmLabel: 'Copier',
+    });
+    if (!confirmed) return;
+    const reply = await exportSbm();
+    if (reply?.error || !reply?.sbm?.refreshToken) {
+      notify(reply?.error ?? 'Export impossible');
+      return;
+    }
+    try {
+      await writeClipboard(JSON.stringify(reply));
+      notify('SB’Music copié : colle-le dans SpotiRust sur ton téléphone');
+    } catch {
+      notify('Copie impossible');
+    }
+  }
+
+  render(false);
+  return section('SB’Music en secours', [status, body]);
+}
+
+async function exportSession() {
+  const confirmed = await openDialog({
+    title: 'Exporter la session ?',
+    message: 'Le texte copié donne accès à ton compte Spotify : ne le colle que dans SpotiRust sur ton téléphone, et nulle part ailleurs. Si Spotify renouvelle la connexion sur un appareil, l’autre peut devoir se reconnecter.',
+    confirmLabel: 'Copier',
+  });
+  if (!confirmed) return;
+  const reply = await request('session_export');
+  if (reply?.error || !reply?.spotify?.refreshToken) {
+    notify(reply?.error ?? 'Export impossible');
+    return;
+  }
+  try {
+    // Le JSON que l'app iPhone attend à la connexion.
+    await writeClipboard(JSON.stringify({ spotify: reply.spotify }));
+    notify('Session copiée : colle-la dans SpotiRust sur ton téléphone');
+  } catch {
+    notify('Copie impossible');
+  }
 }
 
 const CLIENT_ID_LENGTH = 32;

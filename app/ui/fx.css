@@ -602,3 +602,10 @@ html.in-settings .main { scrollbar-gutter: stable; }
 .output-eq-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .output-eq-curve { color: var(--muted); font-size: 12px; }
 @media (prefers-reduced-motion: reduce) { .output-eq-row { animation: none; transition: none; } }
+
+.sbm-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}

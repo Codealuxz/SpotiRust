@@ -49,11 +49,9 @@ static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static SAVE_PLANNED: AtomicBool = AtomicBool::new(false);
 
+// Un dossier par compte Spotify (cf. `profile`) : aucun tant que le compte n'est pas reconnu.
 fn folder() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
-    Some(crate::paths::data_dir()?.join(FOLDER))
+    Some(crate::profile::dir()?.join(FOLDER))
 }
 
 fn file_of(folder: &PathBuf, file: u64) -> PathBuf {
@@ -101,6 +99,13 @@ fn plan_save() {
         SAVE_PLANNED.store(false, Ordering::Release);
         save_index();
     });
+}
+
+/// Au changement de compte : l'index du nouveau remplace celui en mémoire, déjà écrit sur le disque.
+pub fn reload() {
+    let fresh = load();
+    *index() = fresh;
+    DIRTY.store(false, Ordering::Release);
 }
 
 /// À la fermeture : l'index en attente part sur le disque.

@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use oauth2::url::Url;
 use tiny_http::{Header, Request, Response, Server};
@@ -17,6 +18,7 @@ const NOTICE_PAGE_START: &str = "<!doctype html><html lang=\"fr\"><meta charset=
 const NOTICE_PAGE_END: &str = "</h1></body></html>";
 const LOGIN_SUCCESS: &str = "Connexion réussie. Tu peux fermer cet onglet et revenir à SpotiRust.";
 const LOGIN_FAILURE: &str = "Connexion refusée ou invalide. Relance-la depuis SpotiRust.";
+const SBM_LOGIN_SUCCESS: &str = "SB'Music est connecté. Tu peux fermer cet onglet et revenir à SpotiRust.";
 const NOT_FOUND: &str = "Page introuvable.";
 
 struct Asset {
@@ -26,12 +28,13 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 71] = [
+const ASSETS: [Asset; 72] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
     Asset { path: "/js/bridge.js", file: "js/bridge.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/bridge.js") },
     Asset { path: "/js/api.js", file: "js/api.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/api.js") },
+    Asset { path: "/js/sbm.js", file: "js/sbm.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/sbm.js") },
     Asset { path: "/js/trame-loader.js", file: "js/trame-loader.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/trame-loader.js") },
     Asset { path: "/js/shortcuts.js", file: "js/shortcuts.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/shortcuts.js") },
     Asset { path: "/js/history.js", file: "js/history.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/history.js") },
@@ -203,6 +206,21 @@ fn handle_callback(request: Request, url: &Url, auth: &Auth, on_auth_change: &dy
     }
 }
 
+fn handle_sbm_callback(request: Request, url: &Url) {
+    let parameter = |name: &str| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
+    let result = match (parameter("code"), parameter("state")) {
+        (Some(code), Some(state)) => crate::sbm::finish_login(&code, &state),
+        _ => Err(format!("autorisation refusée : {}", parameter("error").unwrap_or_else(|| "code absent".to_string()))),
+    };
+    match result {
+        Ok(()) => respond_notice(request, 200, SBM_LOGIN_SUCCESS),
+        Err(error) => {
+            eprintln!("[sbm] {error}");
+            respond_notice(request, 400, LOGIN_FAILURE);
+        }
+    }
+}
+
 /// `route` reçoit d'abord chaque requête vérifiée et la rend si elle ne la concerne pas.
 pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn(), route: impl Fn(Request, &Url) -> Option<Request>) {
     for request in server.incoming_requests() {
@@ -216,6 +234,15 @@ pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn(), route: 
         };
         if url.path() == CALLBACK_PATH {
             handle_callback(request, &url, &auth, &on_auth_change);
+            continue;
+        }
+        if url.path() == crate::sbm::CALLBACK_PATH {
+            handle_sbm_callback(request, &url);
+            continue;
+        }
+        if let Some(id) = url.path().strip_prefix(crate::sbm::STREAM_PREFIX) {
+            let id = id.to_string();
+            thread::spawn(move || crate::sbm::serve_stream(request, &id, &url));
             continue;
         }
         let Some(request) = route(request, &url) else { continue };

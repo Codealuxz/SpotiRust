@@ -89,15 +89,16 @@ static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
 static REFRESH: Mutex<()> = Mutex::new(());
 
 fn index_path() -> Option<PathBuf> {
-    Some(crate::paths::data_dir()?.join(INDEX_FILE))
+    Some(crate::profile::dir()?.join(INDEX_FILE))
+}
+
+fn stored_index() -> Index {
+    index_path().and_then(|path| fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 fn index() -> MutexGuard<'static, Index> {
     INDEX
-        .get_or_init(|| {
-            let stored = index_path().and_then(|path| fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok());
-            Mutex::new(stored.unwrap_or_default())
-        })
+        .get_or_init(|| Mutex::new(stored_index()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -112,7 +113,13 @@ fn save(index: &Index) {
     }
 }
 
-/// Au changement de compte, l'index de l'ancien ne doit pas resservir.
+/// Au changement de compte : l'index du nouveau, tel qu'il a été laissé.
+pub fn reload() {
+    let fresh = stored_index();
+    *index() = fresh;
+}
+
+/// Mémoire effacée à la demande : l'index du compte en cours repart de zéro.
 pub fn forget() {
     *index() = Index::default();
     if let Some(path) = index_path() {

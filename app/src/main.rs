@@ -27,6 +27,8 @@ mod radio_view;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux_shell;
 mod paths;
+mod profile;
+mod sbm;
 mod secrets;
 mod shelf;
 mod store;
@@ -192,6 +194,14 @@ enum IpcMessage {
     Discover { id: u64, seeds: Vec<String>, known: Vec<String> },
     Apps { id: u64 },
     ApiUsage { id: u64 },
+    SessionExport { id: u64 },
+    SbmState { id: u64 },
+    SbmSetApp { id: u64, client_id: String, secret: Option<String> },
+    SbmBackup { id: u64, enabled: bool },
+    SbmLogin { id: u64 },
+    SbmLogout { id: u64 },
+    SbmSearch { id: u64, query: String, limit: u32 },
+    SbmExport { id: u64 },
     AppAdd { id: u64, client_id: String, name: String },
     AppUse { id: u64, client_id: String },
     AppRemove { id: u64, client_id: String },
@@ -272,9 +282,9 @@ impl Bridge {
     fn use_app(&self, client_id: &str) -> Result<(), String> {
         let active = self.apps.select(client_id)?;
         self.auth.use_client(&active)?;
-        api::clear_cache();
         api::lift_block();
-        liked::forget();
+        // Avant de répondre : la page rechargée ne doit pas lire le cache d'un autre compte.
+        profile::identify(&self.auth, &self.http);
         Ok(())
     }
 
@@ -327,8 +337,7 @@ impl Bridge {
             IpcMessage::Logout => {
                 thread::spawn(move || {
                     bridge.auth.logout();
-                    api::clear_cache();
-                    liked::forget();
+                    profile::switch(None);
                     bridge.send(AppEvent::AuthChanged);
                 });
             }
@@ -425,6 +434,48 @@ impl Bridge {
             }
             IpcMessage::Apps { id } => self.reply_apps(id, Ok(())),
             IpcMessage::ApiUsage { id } => self.reply(id, api::usage()),
+            IpcMessage::SessionExport { id } => {
+                let value = match self.auth.export() {
+                    // Format attendu par l'app iPhone pour une session Spotify collée.
+                    Some((client_id, access, refresh, expires_at)) => json!({
+                        "spotify": { "accessToken": access, "refreshToken": refresh, "expiresAt": expires_at, "clientId": client_id },
+                    }),
+                    None => json!({ "error": "Aucune session à exporter : connecte-toi d’abord." }),
+                };
+                self.reply(id, value);
+            }
+            // SB'Music passe par le trousseau et le réseau : jamais sur le fil de l'interface.
+            IpcMessage::SbmState { id } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::state()));
+            }
+            IpcMessage::SbmSetApp { id, client_id, secret } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::set_app(&client_id, secret.as_deref()).unwrap_or_else(|error| json!({ "error": error }))));
+            }
+            IpcMessage::SbmBackup { id, enabled } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::set_backup(enabled).unwrap_or_else(|error| json!({ "error": error }))));
+            }
+            IpcMessage::SbmLogin { id } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::begin_login().map_or_else(|error| json!({ "error": error }), |()| json!({ "ok": true }))));
+            }
+            IpcMessage::SbmLogout { id } => {
+                let bridge = self.clone();
+                thread::spawn(move || {
+                    sbm::logout();
+                    bridge.reply(id, sbm::state());
+                });
+            }
+            IpcMessage::SbmSearch { id, query, limit } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::search(&query, limit)));
+            }
+            IpcMessage::SbmExport { id } => {
+                let bridge = self.clone();
+                thread::spawn(move || bridge.reply(id, sbm::export()));
+            }
             // Le trousseau peut faire attendre : rien de tout ça sur le fil de l'interface.
             IpcMessage::AppAdd { id, client_id, name } => {
                 thread::spawn(move || {
@@ -735,6 +786,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fx,
     };
 
+    // Le dernier compte connu sert dès l'ouverture ; Spotify confirme ensuite que c'est bien lui.
+    {
+        let (auth, http) = (auth.clone(), http.clone());
+        thread::spawn(move || {
+            if auth.is_logged_in() {
+                profile::identify(&auth, &http);
+            }
+        });
+    }
+
     #[cfg(any(target_os = "macos", windows))]
     let route = |request: tiny_http::Request, _: &oauth2::url::Url| Some(request);
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -748,8 +809,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server_bridge = bridge.clone();
     thread::spawn(move || {
         server::serve(server, server_bridge.auth.clone(), || {
-            api::clear_cache();
-            liked::forget();
+            profile::identify(&server_bridge.auth, &server_bridge.http);
             server_bridge.send(AppEvent::AuthChanged)
         }, route)
     });

@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oauth2::basic::{BasicClient, BasicErrorResponseType};
 use oauth2::reqwest;
@@ -120,6 +120,16 @@ impl Auth {
 
     fn session(&self) -> std::sync::MutexGuard<'_, Session> {
         self.session.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Session en cours (app, jetons, fin de validité en ms depuis 1970), pour connecter un autre appareil sans repasser par Spotify.
+    pub fn export(&self) -> Option<(String, String, String, u64)> {
+        let access = self.access_token().ok()?;
+        let session = self.session();
+        let refresh = session.refresh.clone()?;
+        let left = session.access.as_ref().map_or(Duration::ZERO, |(_, expiry)| expiry.saturating_duration_since(Instant::now()));
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        Some((session.client_id.clone(), access, refresh, (now + left).as_millis() as u64))
     }
 
     pub fn is_logged_in(&self) -> bool {
