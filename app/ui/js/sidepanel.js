@@ -5,7 +5,8 @@ import { outputChanged } from './output-eq.js';
 import { log, send, request } from './bridge.js';
 import { createScale } from './scale.js';
 import { el, cover, fuse, pickImage, blurredCover, formatDuration, artistNames, artistLinks } from './dom.js';
-import { icon } from './icons.js';
+import { icon, logo } from './icons.js';
+import { spotiRustDevices, onSpotiRustDevices } from './account-sync.js';
 import * as player from './player.js';
 import { onQueueChange, isLiked, showSaved, onLikedChange } from './actions.js';
 import { createLyricsPane, lyricsAvailable } from './lyrics.js';
@@ -98,6 +99,9 @@ const STATUS_CONNECTING = 'Connexion…';
 const STATUS_RESTRICTED = 'Non pilotable depuis cette app';
 const STATUS_ACTIVE = 'Lecture sur cet appareil';
 const STATUS_PLAYING = 'En lecture';
+const STATUS_PAUSED = 'En pause';
+const STATUS_OPEN = 'SpotiRust ouvert';
+const SPOTIRUST_LABEL = 'Appareil SpotiRust';
 const TRANSFER_ERROR = 'Impossible de basculer la lecture sur cet appareil.';
 const PEEK_LABEL = 'Paroles';
 const EXPAND_LABEL = 'Paroles en plein écran';
@@ -632,23 +636,33 @@ function deviceStatus(device, { isLocal, pending, kind }) {
   return isLocal ? device.name : kind.label;
 }
 
+// Ce que joue un appareil SpotiRust (iPhone, autre ordinateur), annoncé par la synchro du compte.
+function spotiRustStatus(info) {
+  if (!info.track) return STATUS_OPEN;
+  const what = [info.track.name, info.track.artists].filter(Boolean).join(' · ');
+  return `${info.paused ? STATUS_PAUSED : STATUS_PLAYING} · ${what}`;
+}
+
 function deviceRow(device, index, { localId, pendingId, onPick }) {
   const isLocal = Boolean(device.id) && device.id === localId;
   const pending = Boolean(device.id) && device.id === pendingId;
+  const info = device.spotiRust;
+  const playing = Boolean(device.is_active) || Boolean(info?.track && !info.paused);
   const selectable = Boolean(device.id) && !device.is_restricted && !device.is_active && !pendingId;
   const kind = deviceKind(device.type);
-  const classes = ['side-row', 'side-device', device.is_active && 'is-active', device.is_restricted && 'is-restricted', pending && 'is-pending'];
+  const classes = ['side-row', 'side-device', playing && 'is-active', device.is_restricted && 'is-restricted', pending && 'is-pending', (info || isLocal) && 'is-spotirust'];
+  const sub = pending || isLocal || !info ? deviceStatus(device, { isLocal, pending, kind }) : spotiRustStatus(info);
   const row = el(selectable ? 'button' : 'div', {
     class: classes.filter(Boolean).join(' '),
-    attrs: { 'aria-current': device.is_active ? 'true' : null },
+    attrs: { 'aria-current': playing ? 'true' : null, title: info ? SPOTIRUST_LABEL : null },
     on: selectable ? { click: () => onPick(device.id) } : {},
   }, [
-    el('span', { class: 'side-device-icon' }, [icon(kind.icon, ICON_DEVICE)]),
+    el('span', { class: 'side-device-icon' }, [info || isLocal ? logo(ICON_DEVICE) : icon(kind.icon, ICON_DEVICE)]),
     el('span', { class: 'side-row-text' }, [
-      el('span', { class: 'side-row-name', text: isLocal ? THIS_COMPUTER : device.name }),
-      el('span', { class: 'side-row-sub', text: deviceStatus(device, { isLocal, pending, kind }) }),
+      el('span', { class: 'side-row-name', text: isLocal ? THIS_COMPUTER : info?.name ?? device.name }),
+      el('span', { class: 'side-row-sub', text: sub }),
     ]),
-    device.is_active && !pending ? bars() : null,
+    playing && !pending ? bars() : null,
   ]);
   row.style.setProperty('--i', index);
   return row;
@@ -727,9 +741,21 @@ function createDevicesPane({ getPendingId, onPick }) {
   let signature = null;
   let shownIds = null;
 
+  // Un appareil à la fois Spotify Connect et SpotiRust (l'ordinateur) n'a qu'une ligne ; l'iPhone, qui joue hors de Spotify, a la sienne.
+  function merged() {
+    const extra = spotiRustDevices();
+    const byConnect = new Map(extra.filter((info) => info.connectId).map((info) => [info.connectId, info]));
+    const connect = (devices ?? []).map((device) => (byConnect.has(device.id) ? { ...device, spotiRust: byConnect.get(device.id) } : device));
+    const known = new Set(connect.map((device) => device.id));
+    const alone = extra.filter((info) => !info.connectId || !known.has(info.connectId)).map((info) => ({ id: null, name: info.name, type: info.kind, is_active: false, spotiRust: info }));
+    return [...connect, ...alone];
+  }
+
+  const isPlaying = (device) => Boolean(device.is_active) || Boolean(device.spotiRust?.track && !device.spotiRust.paused);
+
   function list(localId, pendingId) {
-    const ordered = [...devices].sort((a, b) => Number(Boolean(b.is_active)) - Number(Boolean(a.is_active)));
-    const ids = ordered.map((device) => device.id).join(' ');
+    const ordered = merged().sort((a, b) => Number(isPlaying(b)) - Number(isPlaying(a)));
+    const ids = ordered.map((device) => device.spotiRust?.id ?? device.id).join(' ');
     // Même liste qu'avant (seul un état a changé) : on ne rejoue pas l'entrée en cascade.
     const settled = ids === shownIds;
     shownIds = ids;
@@ -738,18 +764,18 @@ function createDevicesPane({ getPendingId, onPick }) {
 
   function parts(localId, pendingId) {
     const warning = failed ? [note(DEVICES_ERROR)] : [];
-    if (devices === null) return failed ? warning : [skeleton()];
-    if (devices.length === 0) return [...warning, emptyState(icon('devices', ICON_EMPTY), DEVICES_EMPTY_TITLE, DEVICES_EMPTY_TEXT)];
+    if (devices === null && spotiRustDevices().length === 0) return failed ? warning : [skeleton()];
+    if (merged().length === 0) return [...warning, emptyState(icon('devices', ICON_EMPTY), DEVICES_EMPTY_TITLE, DEVICES_EMPTY_TEXT)];
     return [...warning, list(localId, pendingId)];
   }
 
   function render() {
     const localId = player.getState().deviceId;
     const pendingId = getPendingId();
-    const nextSignature = JSON.stringify([failed, localId, pendingId, devices]);
+    const nextSignature = JSON.stringify([failed, localId, pendingId, devices, spotiRustDevices().map(({ seenAt, at, position, ...rest }) => rest)]);
     if (nextSignature === signature) return;
     signature = nextSignature;
-    count.textContent = countLabel(devices);
+    count.textContent = countLabel(devices === null && spotiRustDevices().length === 0 ? null : merged());
     content.replaceChildren(...parts(localId, pendingId));
   }
 
@@ -771,6 +797,8 @@ function createDevicesPane({ getPendingId, onPick }) {
     refreshButton.classList.remove('is-loading');
     render();
   }
+
+  onSpotiRustDevices(() => render());
 
   return { node: el('div', { class: 'side-devices' }, [output.node, el('div', { class: 'side-toolbar' }, [count, refreshButton]), content]), refresh, render };
 }

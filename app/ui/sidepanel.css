@@ -106,6 +106,10 @@ button.side-device:hover .side-device-icon .icon { transform: translateY(-1px) s
 .side-device.is-active .side-device-icon { color: var(--accent-ink); background: var(--accent); }
 .side-device.is-active::before { opacity: 1; }
 .side-device.is-restricted { opacity: 0.45; }
+.side-device.is-spotirust .side-device-icon { color: var(--accent); }
+.side-device.is-spotirust.is-active .side-device-icon { color: var(--accent-ink); }
+.side-device-icon .logo { color: inherit; }
+button.side-device:hover .side-device-icon .logo-gear { transform: rotate(45deg); }
 .side-device.is-pending .side-device-icon { color: var(--accent); animation: list-pulse 640ms ease-in-out infinite alternate; }
 
 .side-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }

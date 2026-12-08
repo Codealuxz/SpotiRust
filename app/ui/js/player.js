@@ -1,10 +1,10 @@
 import { request, log, send, on } from './bridge.js';
 import { get, put, post } from './api.js';
 import { recordListening } from './history.js';
+import { deviceName } from './device-name.js';
 import { effectiveRate, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
 
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
-const DEVICE_NAME = 'SpotiRust';
 const INITIAL_VOLUME = 0.7;
 const VOLUME_STORAGE_KEY = 'spotirust.volume';
 const VINYL_BRAKE_SECONDS = 0.9;
@@ -104,6 +104,11 @@ const STATUS_NOT_FOUND = 404;
 const RECONNECT_TIMEOUT_MS = 8000;
 const RECONNECT_POLL_MS = 100;
 const RECONNECT_FAILED = 'Le lecteur a perdu la connexion à Spotify. Réessaie dans un instant.';
+const RECONNECT_ATTEMPTS = 4;
+const RECONNECT_BACKOFF_MS = 1500;
+const WATCHDOG_MS = 30000;
+const DEVICE_CHECK_MS = 120000;
+const SLEEP_GAP_MS = 60000;
 const PAUSE_RETRY_MS = 500;
 const PAUSE_ATTEMPTS = 8;
 const BACK_WINDOW_MS = 6000;
@@ -833,73 +838,97 @@ async function provideToken(callback) {
   notify();
 }
 
-function createPlayer() {
-  sdkPlayer = new window.Spotify.Player({
-    name: DEVICE_NAME,
+// Le lecteur est recréé de zéro quand une simple reconnexion ne suffit plus : chaque écouteur ignore donc une instance remplacée.
+let playerName = null;
+let playerWanted = true;
+function attachPlayer() {
+  const player = new window.Spotify.Player({
+    name: playerName,
     getOAuthToken: provideToken,
     volume: toGain(state.volume) * source.gain,
     enableMediaSession: true,
   });
+  const listen = (event, handler) => player.addListener(event, (payload) => {
+    if (player === sdkPlayer) handler(payload);
+  });
   for (const name of ERROR_EVENTS) {
-    sdkPlayer.addListener(name, ({ message }) => {
+    listen(name, ({ message }) => {
       log(`sdk ${name}: ${message}`);
       state.error = name;
       notify();
     });
   }
-  sdkPlayer.addListener('ready', ({ device_id: deviceId }) => {
+  listen('ready', ({ device_id: deviceId }) => {
     state.ready = true;
     state.deviceId = deviceId;
     state.error = null;
     log('sdk ready');
     notify();
-    prewarm();
+    // Après une reconnexion, rien ne joue en douce : le titre repart au prochain appui sur lecture.
+    if (!reconnecting) prewarm();
   });
-  sdkPlayer.addListener('not_ready', () => {
+  listen('not_ready', () => {
     state.ready = false;
     notify();
+    recover('appareil hors ligne');
   });
-  sdkPlayer.addListener('autoplay_failed', () => {
+  listen('autoplay_failed', () => {
     needsActivation = true;
   });
-  sdkPlayer.addListener('player_state_changed', onSdkState);
+  listen('player_state_changed', onSdkState);
+  sdkPlayer = player;
+  return player;
+}
+
+function createPlayer(name) {
+  playerName = name;
+  attachPlayer();
   watchMix();
   sdkPlayer.connect().then((connected) => {
     if (!connected) log('sdk connect refused');
   });
   let lastTick = performance.now();
+  let lastWall = Date.now();
   setInterval(() => {
     const now = performance.now();
     const elapsed = now - lastTick;
     lastTick = now;
+    // Les minuteries s'arrêtent pendant la veille : un grand saut d'horloge veut dire que le Mac vient de se réveiller.
+    const wall = Date.now();
+    if (wall - lastWall > SLEEP_GAP_MS) checkDevice('réveil');
+    lastWall = wall;
     if (state.paused || peek.active) return;
     if (!state.pending && !excerpts.active && !state.remote) recordListening(state.track, elapsed);
     if (!document.hidden) for (const listener of tickListeners) listener(state);
     if (!state.remote && performance.now() - lastResumeSave > RESUME_SAVE_INTERVAL_MS) saveResume();
   }, TICK_INTERVAL_MS);
   window.addEventListener('pagehide', saveResume);
-  // Au réveil du Mac ou au retour du réseau, un lecteur resté déconnecté se rebranche sans attendre un clic.
-  const wake = () => {
-    if (document.visibilityState === 'visible' && !state.ready && !reconnecting) sdkPlayer.connect();
-  };
-  document.addEventListener('visibilitychange', wake);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    checkDevice('retour sur la fenêtre');
+    followRemote();
+  });
+  window.addEventListener('online', () => checkDevice('réseau revenu'));
+  setInterval(() => {
+    if (!state.ready) recover('lecteur toujours absent');
+  }, WATCHDOG_MS);
+  setInterval(() => {
+    if (!document.hidden) checkDevice('contrôle régulier');
+  }, DEVICE_CHECK_MS);
   setInterval(() => {
     if (!document.hidden) followRemote();
   }, REMOTE_POLL_MS);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) followRemote();
-  });
   followRemote();
-  window.addEventListener('online', wake);
 }
 
 export function start() {
+  playerWanted = true;
   if (sdkPlayer) {
     sdkPlayer.connect();
     return;
   }
   if (document.querySelector(`script[src="${SDK_URL}"]`)) return;
-  window.onSpotifyWebPlaybackSDKReady = createPlayer;
+  window.onSpotifyWebPlaybackSDKReady = () => deviceName().then(createPlayer);
   if (resume) log(`reprise : dernier titre gardé, ${resume.context ? 'avec sa playlist' : resume.uris ? `avec sa liste de ${resume.uris.length} titres` : 'sans liste'}`);
   const script = document.createElement('script');
   script.src = SDK_URL;
@@ -913,6 +942,7 @@ export function start() {
 // Appelé à la déconnexion : le dernier titre mémorisé appartient au compte qui s'en va.
 export function stop() {
   localStorage.removeItem(RESUME_STORAGE_KEY);
+  playerWanted = false;
   state.pending = false;
   sdkPlayer?.disconnect();
   state.ready = false;
@@ -938,31 +968,82 @@ function requireDevice() {
 // Spotify oublie l'appareil sans toujours le dire : « Device not found », mais aussi un « Not found. » tout court.
 const isDeviceLost = (error) => error?.status === STATUS_NOT_FOUND;
 
-// Après une veille ou une longue pause, Spotify oublie l'appareil : on reconnecte le lecteur et on attend son nouvel identifiant.
+async function waitReady(timeoutMs) {
+  const deadline = performance.now() + timeoutMs;
+  while (!state.ready && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
+  return state.ready;
+}
+
+// Après une veille ou une longue pause, Spotify oublie l'appareil sans que le lecteur le remarque toujours.
+// D'abord une reconnexion simple, puis un lecteur neuf à chaque essai : l'ancien reste parfois muet pour de bon.
 let reconnecting = null;
-function reconnect() {
+function reconnect(reason) {
   reconnecting ??= (async () => {
-    log('lecteur : appareil perdu, reconnexion');
-    sdkPlayer.disconnect();
+    log(`lecteur : ${reason}, reconnexion`);
     state.ready = false;
     state.deviceId = null;
+    // Le nouvel appareil n'a rien de chargé : le titre affiché repartira de sa position au prochain appui sur lecture.
+    if (state.track && !state.remote) {
+      state.pending = true;
+      state.paused = true;
+      lastSdk = null;
+    }
     notify();
-    await sdkPlayer.connect();
-    const deadline = performance.now() + RECONNECT_TIMEOUT_MS;
-    while (!state.ready && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
-    if (!state.ready) throw new Error(RECONNECT_FAILED);
+    for (let attempt = 1; attempt <= RECONNECT_ATTEMPTS; attempt += 1) {
+      const stale = sdkPlayer;
+      if (attempt === 1) stale.disconnect();
+      else {
+        stale.disconnect();
+        attachPlayer();
+      }
+      await sdkPlayer.connect();
+      if (await waitReady(RECONNECT_TIMEOUT_MS)) {
+        log(`lecteur : reconnecté (essai ${attempt})`);
+        return;
+      }
+      await sleep(RECONNECT_BACKOFF_MS * attempt);
+    }
+    log('lecteur : reconnexion impossible pour le moment');
+    throw new Error(RECONNECT_FAILED);
   })().finally(() => {
     reconnecting = null;
   });
   return reconnecting;
 }
 
+function recover(reason) {
+  if (!sdkPlayer || !playerWanted || reconnecting) return;
+  reconnect(reason).catch(() => {});
+}
+
+// Spotify garde la liste des appareils vivants : si le nôtre n'y est plus, le lecteur est reconnecté avant le prochain clic.
+let checkingDevice = false;
+async function checkDevice(reason) {
+  if (!sdkPlayer || !playerWanted || reconnecting || checkingDevice) return;
+  if (!state.ready || !state.deviceId) {
+    recover(reason);
+    return;
+  }
+  checkingDevice = true;
+  try {
+    const reply = await get('/v1/me/player/devices');
+    const known = (reply?.devices ?? []).some((device) => device.id === state.deviceId);
+    if (!known) recover(`${reason}, appareil oublié par Spotify`);
+  } catch (error) {
+    log(`lecteur : contrôle de l'appareil impossible (${error.status ?? error.name})`);
+  } finally {
+    checkingDevice = false;
+  }
+}
+
 async function withDevice(run) {
+  if (reconnecting) await reconnecting;
+  else if (sdkPlayer && !state.deviceId && !(await waitReady(RECONNECT_TIMEOUT_MS))) await reconnect('lecteur absent');
   try {
     return await run(requireDevice());
   } catch (error) {
     if (!sdkPlayer || !isDeviceLost(error)) throw error;
-    await reconnect();
+    await reconnect('appareil perdu');
     return run(requireDevice());
   }
 }

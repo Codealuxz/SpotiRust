@@ -1355,6 +1355,36 @@ export const APP_STEPS = [
   'Copie le « Client ID » de l’app et ajoute-le ici. Aucun secret n’est demandé.',
 ];
 
+const QUOTA_REFRESH_MS = 1000;
+// Au-delà, la barre passe à l'orange puis au rouge : l'app retient ses lectures avant que Spotify ne refuse.
+const QUOTA_WARN = 0.6;
+const QUOTA_HIGH = 0.85;
+
+function quotaMeter() {
+  const fill = el('b');
+  const label = el('span', { class: 'app-quota-label' });
+  const node = el('div', { class: 'app-quota' }, [el('span', { class: 'keys-meter app-quota-bar', attrs: { 'aria-hidden': 'true' } }, [fill]), label]);
+  function show(usage, active) {
+    if (!active) {
+      node.dataset.level = 'idle';
+      node.style.setProperty('--share', 0);
+      label.textContent = 'Pas utilisée en ce moment';
+      return;
+    }
+    if (usage?.blockedSeconds) {
+      node.dataset.level = 'blocked';
+      node.style.setProperty('--share', 1);
+      label.textContent = `Limite atteinte : Spotify bloque encore ${usage.blockedSeconds} s`;
+      return;
+    }
+    const share = usage ? Math.min(1, usage.sent / usage.budget) : 0;
+    node.dataset.level = share >= QUOTA_HIGH ? 'high' : share >= QUOTA_WARN ? 'warn' : 'ok';
+    node.style.setProperty('--share', share);
+    label.textContent = usage ? `${usage.sent} requêtes sur ${usage.budget} permises en ${usage.windowSeconds} s` : 'Mesure en cours…';
+  }
+  return { node, show };
+}
+
 const shortClientId = (id) => `${id.slice(0, APP_ID_EDGE[0])}…${id.slice(-APP_ID_EDGE[1])}`;
 
 // Le lecteur et les jetons appartiennent à l'app Spotify en cours : en changer repart d'une page neuve.
@@ -1401,9 +1431,12 @@ function spotifyAppRow(app, index) {
       else request('app_remove', { client_id: app.clientId }).then((state) => (state.error ? notify(state.error) : app.onRemoved(state)));
     }, { title: 'Retirer', 'aria-label': `Retirer ${app.name}` }));
   }
+  const quota = quotaMeter();
+  quota.show(null, app.active);
+  if (app.active) app.onQuota(quota);
   const row = el('div', { class: app.active ? 'app-row is-active' : 'app-row' }, [
     el('span', { class: 'app-mark' }, [icon('link', 16)]),
-    el('div', { class: 'app-text' }, [el('span', { class: 'app-name', text: app.name }), el('span', { class: 'app-id', text: shortClientId(app.clientId) })]),
+    el('div', { class: 'app-text' }, [el('span', { class: 'app-name', text: app.name }), el('span', { class: 'app-id', text: shortClientId(app.clientId) }), quota.node]),
     el('div', { class: 'app-actions' }, actions),
   ]);
   row.style.setProperty('--index', index);
@@ -1425,9 +1458,24 @@ function spotifyAppsPage() {
     }
   }, { title: 'Copier', 'aria-label': 'Copier l’adresse de redirection' });
 
+  let activeQuota = null;
+  const refreshQuota = () => {
+    if (activeQuota) request('api_usage').then((usage) => activeQuota?.show(usage, true));
+  };
+  // La mesure ne tourne que page affichée et fenêtre visible, et s'arrête quand les réglages quittent l'écran.
+  let shown = false;
+  const timer = setInterval(() => {
+    if (list.isConnected) {
+      shown = true;
+      if (!document.hidden) refreshQuota();
+    } else if (shown || !document.querySelector('.settings')) clearInterval(timer);
+  }, QUOTA_REFRESH_MS);
+
   function fill(data) {
     if (!Array.isArray(data?.apps)) return;
-    list.replaceChildren(...data.apps.map((app, index) => spotifyAppRow({ ...app, onRemoved: fill }, index)));
+    activeQuota = null;
+    list.replaceChildren(...data.apps.map((app, index) => spotifyAppRow({ ...app, onRemoved: fill, onQuota: (quota) => { activeQuota = quota; } }, index)));
+    refreshQuota();
     uri.textContent = data.redirectUri;
     login.hidden = data.loggedIn;
     state.textContent = data.loggedIn ? 'L’app utilisée est reliée à ton compte Spotify.' : 'L’app utilisée n’est pas encore reliée à ton compte : connecte-toi pour t’en servir.';
@@ -1446,7 +1494,7 @@ function spotifyAppsPage() {
       section('Créer ta propre app', [
         el('ol', { class: 'app-steps' }, APP_STEPS.map((text) => el('li', { text }))),
         el('div', { class: 'fact-row app-uri' }, [el('span', { class: 'fact-label', text: 'Redirect URI' }), uri, copy]),
-      ], { hint: 'Une app à toi a son propre quota de requêtes : elle ne dépend plus de l’app fournie.' }),
+      ], { hint: 'Une app à toi a son propre quota de requêtes : elle ne dépend plus de l’app fournie. Spotify ne publie pas son quota exact : la barre compte les requêtes envoyées sur 30 s face au plafond que SpotiRust s’impose, sous celui de Spotify.' }),
     ]),
   };
 }

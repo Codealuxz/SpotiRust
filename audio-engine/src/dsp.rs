@@ -63,6 +63,10 @@ const VINYL_GATE_SECONDS: f32 = 0.08;
 
 const LIMITER_LOOKAHEAD_SECONDS: f32 = 0.002;
 const LIMITER_RELEASE_SECONDS: f32 = 0.25;
+// Le grave est limité seul sous cette fréquence : un kick trop fort ne fait plus baisser la voix et les aigus.
+const LIMITER_BASS_HZ: f32 = 150.0;
+const LIMITER_BASS_RELEASE_SECONDS: f32 = 0.12;
+const LIMITER_BASS_FLOOR: f32 = 0.1;
 
 // Normalisation : niveau moyen visé, mesuré sur quelques secondes, et écart rattrapé au plus fort réglage.
 // La hausse est bornée plus bas que la baisse : remonter un titre doux fait travailler le limiteur sur ses crêtes.
@@ -390,10 +394,9 @@ impl Reverb {
     }
 }
 
-/// Limiteur à anticipation : le gain nécessaire est tenu pendant la fenêtre puis moyenné sur elle,
+/// Gain d'un limiteur à anticipation : le gain nécessaire est tenu pendant la fenêtre puis moyenné sur elle,
 /// de sorte qu'il est déjà atteint quand la crête sort de la ligne à retard.
-struct Limiter {
-    delayed: Box<[[f32; 2]]>,
+struct GainRider {
     window: Box<[f32]>,
     window_sum: f64,
     position: usize,
@@ -402,55 +405,163 @@ struct Limiter {
     release_rate: f32,
 }
 
-impl Limiter {
-    fn new(sample_rate: f32) -> Self {
-        let lookahead = ((LIMITER_LOOKAHEAD_SECONDS * sample_rate).round() as usize).max(1);
+impl GainRider {
+    fn new(lookahead: usize, release_seconds: f32, sample_rate: f32) -> Self {
         Self {
-            delayed: vec![[0.0; 2]; lookahead].into_boxed_slice(),
             window: vec![1.0; lookahead].into_boxed_slice(),
             window_sum: lookahead as f64,
             position: 0,
             held: 1.0,
             hold_frames: 0,
-            release_rate: 1.0 - (-1.0 / (LIMITER_RELEASE_SECONDS * sample_rate)).exp(),
+            release_rate: 1.0 - (-1.0 / (release_seconds * sample_rate)).exp(),
         }
     }
 
-    fn lookahead(&self) -> usize {
-        self.delayed.len()
-    }
-
-    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
-        let peak = frame[0].abs().max(frame[1].abs());
-        let required = if peak > CEILING { CEILING / peak } else { 1.0 };
+    fn follow(&mut self, required: f32) -> f32 {
         if required <= self.held {
             self.held = required;
-            self.hold_frames = self.lookahead();
+            self.hold_frames = self.window.len();
         } else if self.hold_frames > 0 {
             self.hold_frames -= 1;
         } else {
             self.held = (self.held + (1.0 - self.held) * self.release_rate).min(required);
         }
-
         self.window_sum += f64::from(self.held) - f64::from(self.window[self.position]);
         self.window[self.position] = self.held;
-        let gain = (self.window_sum / self.window.len() as f64) as f32;
-        let leaving = std::mem::replace(&mut self.delayed[self.position], frame);
         self.position += 1;
-        if self.position == self.delayed.len() {
+        if self.position == self.window.len() {
             self.position = 0;
         }
-
-        // Garde-fou : une crête plus basse arrivée pendant le relâchement peut dépasser de peu.
-        leaving.map(|sample| (sample * gain).clamp(-CEILING, CEILING))
+        (self.window_sum / self.window.len() as f64) as f32
     }
 
     fn clear(&mut self) {
-        self.delayed.fill([0.0; 2]);
         self.window.fill(1.0);
         self.window_sum = self.window.len() as f64;
         self.held = 1.0;
         self.hold_frames = 0;
+    }
+}
+
+/// Gain à appliquer au grave seul pour que `high + gain × low` tienne sous le plafond.
+/// Rien n'est demandé au grave quand il ne pousse pas dans le sens de la crête.
+fn bass_share(low: f32, high: f32) -> f32 {
+    let sum = low + high;
+    if sum.abs() <= CEILING || low == 0.0 || low.signum() != sum.signum() {
+        return 1.0;
+    }
+    ((CEILING.copysign(sum) - high) / low).clamp(LIMITER_BASS_FLOOR, 1.0)
+}
+
+/// Passe-bas à phase linéaire : trois moyennes glissantes en cascade. Le grave sort calé sur la trame retardée
+/// d'autant, si bien que trame moins grave laisse un complément exact, sans résidu de grave déphasé.
+struct LinearLowpass {
+    stages: [Box<[[f64; 2]]>; 3],
+    sums: [[f64; 2]; 3],
+    position: usize,
+    delayed: Box<[[f32; 2]]>,
+    delayed_position: usize,
+}
+
+impl LinearLowpass {
+    fn new(sample_rate: f32, frequency: f32) -> Self {
+        // Trois moyennes de N points coupent à -3 dB vers 0,26 × taux / N ; N impair garde un retard entier.
+        let length = (((0.26 * sample_rate / frequency).round() as usize) | 1).max(3);
+        Self {
+            stages: array::from_fn(|_| vec![[0.0; 2]; length].into_boxed_slice()),
+            sums: [[0.0; 2]; 3],
+            position: 0,
+            delayed: vec![[0.0; 2]; 3 * (length - 1) / 2].into_boxed_slice(),
+            delayed_position: 0,
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.delayed.len()
+    }
+
+    /// Rend la trame retardée et son grave.
+    fn process(&mut self, frame: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        let length = self.stages[0].len() as f64;
+        let mut value = frame.map(f64::from);
+        for (stage, sum) in self.stages.iter_mut().zip(self.sums.iter_mut()) {
+            let leaving = std::mem::replace(&mut stage[self.position], value);
+            for channel in 0..2 {
+                sum[channel] += value[channel] - leaving[channel];
+                value[channel] = sum[channel] / length;
+            }
+        }
+        self.position = (self.position + 1) % self.stages[0].len();
+        let delayed = std::mem::replace(&mut self.delayed[self.delayed_position], frame);
+        self.delayed_position = (self.delayed_position + 1) % self.delayed.len();
+        (delayed, value.map(|sample| sample as f32))
+    }
+
+    fn clear(&mut self) {
+        self.stages.iter_mut().for_each(|stage| stage.fill([0.0; 2]));
+        self.sums = [[0.0; 2]; 3];
+        self.position = 0;
+        self.delayed.fill([0.0; 2]);
+        self.delayed_position = 0;
+    }
+}
+
+/// Limiteur en deux temps : une crête due au grave ne baisse d'abord que le grave, si bien que le reste du morceau
+/// garde son niveau. Ce que le grave ne rattrape pas seul passe ensuite par le limiteur commun.
+struct Limiter {
+    crossover: LinearLowpass,
+    bass_delayed: Box<[[[f32; 2]; 2]]>,
+    bass_position: usize,
+    bass: GainRider,
+    whole_delayed: Box<[[f32; 2]]>,
+    whole_position: usize,
+    whole: GainRider,
+}
+
+impl Limiter {
+    fn new(sample_rate: f32) -> Self {
+        let lookahead = ((LIMITER_LOOKAHEAD_SECONDS * sample_rate).round() as usize).max(1);
+        Self {
+            crossover: LinearLowpass::new(sample_rate, LIMITER_BASS_HZ),
+            bass_delayed: vec![[[0.0; 2]; 2]; lookahead].into_boxed_slice(),
+            bass_position: 0,
+            bass: GainRider::new(lookahead, LIMITER_BASS_RELEASE_SECONDS, sample_rate),
+            whole_delayed: vec![[0.0; 2]; lookahead].into_boxed_slice(),
+            whole_position: 0,
+            whole: GainRider::new(lookahead, LIMITER_RELEASE_SECONDS, sample_rate),
+        }
+    }
+
+    fn lookahead(&self) -> usize {
+        self.crossover.latency() + self.bass_delayed.len() + self.whole_delayed.len()
+    }
+
+    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let (frame, low) = self.crossover.process(frame);
+        let bass_required = (0..2).map(|channel| bass_share(low[channel], frame[channel] - low[channel])).fold(1.0f32, f32::min);
+        let bass_gain = self.bass.follow(bass_required);
+        let [leaving, leaving_low] = std::mem::replace(&mut self.bass_delayed[self.bass_position], [frame, low]);
+        self.bass_position = (self.bass_position + 1) % self.bass_delayed.len();
+        // Gain du grave à 1 : la trame ressort à l'identique, sans arrondi.
+        let tamed: [f32; 2] = array::from_fn(|channel| leaving[channel] - (1.0 - bass_gain) * leaving_low[channel]);
+
+        let peak = tamed[0].abs().max(tamed[1].abs());
+        let whole_gain = self.whole.follow(if peak > CEILING { CEILING / peak } else { 1.0 });
+        let out = std::mem::replace(&mut self.whole_delayed[self.whole_position], tamed);
+        self.whole_position = (self.whole_position + 1) % self.whole_delayed.len();
+
+        // Garde-fou : une crête plus basse arrivée pendant le relâchement peut dépasser de peu.
+        out.map(|sample| (sample * whole_gain).clamp(-CEILING, CEILING))
+    }
+
+    fn clear(&mut self) {
+        self.crossover.clear();
+        self.bass_delayed.fill([[0.0; 2]; 2]);
+        self.bass_position = 0;
+        self.bass.clear();
+        self.whole_delayed.fill([0.0; 2]);
+        self.whole_position = 0;
+        self.whole.clear();
     }
 }
 
@@ -1165,6 +1276,31 @@ mod tests {
 
         assert!(late_peak > 0.9, "niveau écrasé : crête {late_peak}");
         assert!(longest_flat_run <= 2, "sommets aplatis sur {longest_flat_run} trames : le gain doit baisser avant la crête");
+    }
+
+    #[test]
+    fn loud_bass_does_not_duck_the_rest() {
+        const VOICE_HZ: f32 = 1_000.0;
+        let voice_level = |bass: f32| {
+            let mut processor = processor(&Params { bass_db: 12.0, ..Params::default() });
+            let total = SAMPLE_RATE as usize * 4;
+            let (mut in_phase, mut quadrature, mut counted) = (0.0f64, 0.0f64, 0usize);
+            for frame in 0..total {
+                let input = sine(50.0, bass, frame) + sine(VOICE_HZ, 0.3, frame);
+                let (left, _) = processor.process(input, input);
+                assert!(left.abs() <= CEILING, "crête dépassée à la trame {frame}");
+                if frame >= total * 3 / 4 {
+                    let phase = std::f64::consts::TAU * f64::from(VOICE_HZ) * frame as f64 / f64::from(SAMPLE_RATE);
+                    in_phase += f64::from(left) * phase.sin();
+                    quadrature += f64::from(left) * phase.cos();
+                    counted += 1;
+                }
+            }
+            (2.0 * (in_phase * in_phase + quadrature * quadrature).sqrt() / counted as f64) as f32
+        };
+        let alone = voice_level(0.0);
+        let with_bass = voice_level(0.9);
+        assert!(with_bass > alone * 0.9, "le médium baisse avec le grave : {with_bass} contre {alone} seul");
     }
 
     #[test]

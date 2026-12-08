@@ -260,6 +260,13 @@
 .app-row.is-active .app-mark { color: var(--accent); }
 .app-text { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .app-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-quota { display: grid; gap: 5px; margin-top: 6px; }
+.app-quota-bar b { transform: scaleX(var(--share, 0)); }
+.app-quota[data-level='warn'] .app-quota-bar b { background: #d9a23b; }
+.app-quota[data-level='high'] .app-quota-bar b, .app-quota[data-level='blocked'] .app-quota-bar b { background: #e0574f; }
+.app-quota-label { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.app-quota[data-level='blocked'] .app-quota-label { color: #e0574f; }
+.app-row:has(.app-quota) { padding-block: 12px; }
 .app-id { font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .app-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .app-flag { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--accent); }

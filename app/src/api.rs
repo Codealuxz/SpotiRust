@@ -193,6 +193,21 @@ pub fn blocked_seconds() -> Option<u64> {
     Some(left.as_secs() + 1)
 }
 
+/// Requêtes parties sur la fenêtre glissante, le budget que l'app s'accorde, sa durée et le blocage en cours.
+pub fn usage() -> Value {
+    let (lock, _) = gate();
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let now = Instant::now();
+    state.budget_frees_at(now);
+    let blocked = state.blocked_until.and_then(|until| until.checked_duration_since(now)).map(|left| left.as_secs() + 1);
+    serde_json::json!({
+        "sent": state.recent.len(),
+        "budget": BUDGET_READS,
+        "windowSeconds": BUDGET_WINDOW.as_secs(),
+        "blockedSeconds": blocked,
+    })
+}
+
 fn budget_spent() -> bool {
     let (lock, _) = gate();
     let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

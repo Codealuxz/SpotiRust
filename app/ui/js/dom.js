@@ -1,7 +1,8 @@
 const MS_PER_SECOND = 1000;
 const SECONDS_PER_MINUTE = 60;
 const MINUTES_PER_HOUR = 60;
-const UNDERSIZE_TOLERANCE = 0.8;
+// Marge au-dessus de la taille affichée : une image juste à la taille ressort molle une fois réduite, et floue au survol agrandi.
+const OVERSAMPLE = 1.25;
 
 export function el(tag, options = {}, children = []) {
   const node = document.createElement(tag);
@@ -35,7 +36,7 @@ export function formatDuration(milliseconds) {
 // La tolérance évite de décoder du 640 px pour une vignette, ce qui pèse lourd en mémoire.
 export function pickImage(images, minimumSize) {
   if (!Array.isArray(images) || images.length === 0) return null;
-  const fitting = images.filter((image) => !image.width || image.width >= minimumSize * UNDERSIZE_TOLERANCE);
+  const fitting = images.filter((image) => !image.width || image.width >= minimumSize * OVERSAMPLE);
   return (fitting.length ? fitting[fitting.length - 1] : images[0]).url ?? null;
 }
 
@@ -126,17 +127,23 @@ export function cover(images, size, className = 'cover') {
   return frame;
 }
 
-// Pochette floutée à bas coût : réduite puis agrandie par paliers par le navigateur. Un filtre CSS blur()
-// sur un fond de la taille de la fenêtre alloue plusieurs textures de cette taille et les recalcule à chaque image.
-// Agrandie d'un coup depuis trop peu de pixels, elle tourne aux pavés et aux bandes : d'où trois fois plus de détail
-// et un agrandissement en deux temps.
-const BLUR_SMALL = 24;
-const BLUR_STEP = 64;
-const BLUR_CANVAS = 192;
-// Flou fait par le canvas quand il sait le faire, puis agrandi : un simple rétrécissement laisse des pavés visibles.
-const BLUR_RADIUS = 14;
-// Le flou assombrit les bords (il mélange avec le vide) : la pochette déborde un peu pour qu'ils restent pleins.
+// Pochette floutée à bas coût, sans filtre : WebKit ignore le flou des canvas. La pochette est réduite à quelques
+// pixels, ce qui fait le flou, puis regrandie en doublant à chaque palier : chaque agrandissement lisse le précédent,
+// si bien qu'il ne reste ni pavés ni bandes, et la dernière étape est dessinée près de la taille affichée.
+const BLUR_SMALL = 8;
+const BLUR_CANVAS = 960;
+// Les bords d'une image très réduite tirent vers le vide : la pochette déborde un peu pour qu'ils restent pleins.
 const BLUR_OVERSCAN = 1.35;
+
+function scaled(source, size) {
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(source, 0, 0, size, size);
+  return canvas;
+}
 
 export function blurredCover(url, { onReady = null, onError = null } = {}) {
   const canvas = document.createElement('canvas');
@@ -145,23 +152,12 @@ export function blurredCover(url, { onReady = null, onError = null } = {}) {
   const image = new Image();
   image.decoding = 'async';
   image.addEventListener('load', () => {
-    const small = document.createElement('canvas');
-    small.width = BLUR_SMALL;
-    small.height = BLUR_SMALL;
-    const shrink = small.getContext('2d');
-    shrink.imageSmoothingQuality = 'high';
-    shrink.drawImage(image, 0, 0, BLUR_SMALL, BLUR_SMALL);
-    const step = document.createElement('canvas');
-    step.width = BLUR_STEP;
-    step.height = BLUR_STEP;
-    const middle = step.getContext('2d');
-    middle.imageSmoothingQuality = 'high';
-    middle.drawImage(small, 0, 0, BLUR_STEP, BLUR_STEP);
+    let step = scaled(image, BLUR_SMALL);
+    for (let size = BLUR_SMALL * 2; size < BLUR_CANVAS; size *= 2) step = scaled(step, size);
     const grow = canvas.getContext('2d');
     grow.imageSmoothingQuality = 'high';
     const side = BLUR_CANVAS * BLUR_OVERSCAN;
     const offset = (BLUR_CANVAS - side) / 2;
-    if ('filter' in grow) grow.filter = `blur(${BLUR_RADIUS}px)`;
     grow.drawImage(step, offset, offset, side, side);
     onReady?.();
   }, { once: true });

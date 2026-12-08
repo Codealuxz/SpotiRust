@@ -18,6 +18,9 @@ const MAX_ACCOUNT_SOCKETS = 10;
 // Remplaçable pour les tests : le serveur demande à Spotify à quel compte appartient le jeton.
 const SPOTIFY_ME = process.env.SPOTIFY_ME ?? 'https://api.spotify.com/v1/me';
 const VERIFY_TIMEOUT_MS = 6000;
+// Un jeton Spotify vit une heure : déjà vérifié, il n'est pas redemandé à Spotify à chaque reconnexion.
+const VERIFIED_TTL_MS = 50 * 60 * 1000;
+const MAX_VERIFIED = 5000;
 const MAX_SHUFFLE_SOURCES = 300;
 const SOURCE_KEY = /^[\w:.-]{1,96}$/;
 const BURST = 30;
@@ -27,8 +30,12 @@ const ROOM_IDLE_MS = 6 * 60 * 60 * 1000;
 const SWEEP_MS = 10 * 60 * 1000;
 const SYNC_MS = 5000;
 const MAX_POSITION_MS = 24 * 60 * 60 * 1000;
+const DEVICE_ID = /^[\w-]{8,64}$/;
+const CONNECT_ID = /^[\w-]{1,96}$/;
+const MEDIA_URI = /^spotify:(track|episode):[A-Za-z0-9]{22}$/;
 
-const name = z.string().trim().min(1).max(24).transform((value) => value.replace(/\p{C}/gu, ''));
+const text = (max) => z.string().trim().max(max).transform((value) => value.replace(/\p{C}/gu, ''));
+const name = text(24).pipe(z.string().min(1));
 const messages = z.discriminatedUnion('t', [
   z.object({ t: z.literal('create'), name }),
   z.object({ t: z.literal('join'), name, code: z.string().trim().toUpperCase().length(CODE_LENGTH) }),
@@ -47,6 +54,24 @@ const messages = z.discriminatedUnion('t', [
       smart: z.boolean(),
       shuffle: z.array(z.string().regex(SOURCE_KEY)).max(MAX_SHUFFLE_SOURCES),
     }),
+  }),
+  // Appareil SpotiRust du compte (ordinateur ou iPhone) et ce qu'il joue : les autres l'affichent dans leur liste d'appareils.
+  z.object({
+    t: z.literal('device'),
+    id: z.string().regex(DEVICE_ID),
+    name: text(48).pipe(z.string().min(1)),
+    kind: z.enum(['computer', 'smartphone', 'tablet']),
+    connectId: z.string().regex(CONNECT_ID).nullable(),
+    track: z.object({
+      uri: z.string().regex(MEDIA_URI).nullable(),
+      name: text(200),
+      artists: text(300),
+      image: z.string().max(400).regex(/^https:\/\/[^\s"'<>]+$/).nullable(),
+      duration: z.number().min(0).max(MAX_POSITION_MS),
+    }).nullable(),
+    paused: z.boolean(),
+    position: z.number().min(0).max(MAX_POSITION_MS),
+    rate: z.number().min(0.25).max(4),
   }),
   z.object({
     t: z.literal('state'),
@@ -106,11 +131,37 @@ function leave(socket) {
   broadcast(room, { t: 'members', ...roster(room) });
 }
 
+const verified = new Map();
+
 async function verifyAccount(token) {
+  const tokenHash = createHash('sha256').update(token).digest('hex');
+  const known = verified.get(tokenHash);
+  if (known && known.until > Date.now()) return known.key;
+  const key = await askSpotify(token);
+  if (key) {
+    if (verified.size >= MAX_VERIFIED) verified.delete(verified.keys().next().value);
+    verified.set(tokenHash, { key, until: Date.now() + VERIFIED_TTL_MS });
+  }
+  return key;
+}
+
+async function askSpotify(token) {
   const response = await fetch(SPOTIFY_ME, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
-  if (!response.ok) return null;
+  if (!response.ok) {
+    console.warn(`jam: compte refusé par Spotify (${response.status}${response.headers.get('retry-after') ? `, réessayer dans ${response.headers.get('retry-after')} s` : ''})`);
+    return null;
+  }
   const me = await response.json();
   return typeof me?.id === 'string' && me.id ? createHash('sha256').update(me.id).digest('hex') : null;
+}
+
+function devicesOf(account) {
+  return [...account.sockets].map((socket) => socket.device).filter(Boolean);
+}
+
+function shareDevices(account) {
+  const payload = { t: 'devices', devices: devicesOf(account), now: Date.now() };
+  for (const socket of account.sockets) send(socket, payload);
 }
 
 function leaveAccount(socket) {
@@ -121,6 +172,8 @@ function leaveAccount(socket) {
   if (!account) return;
   account.sockets.delete(socket);
   account.touched = Date.now();
+  if (socket.device) shareDevices(account);
+  socket.device = null;
 }
 
 const handlers = {
@@ -147,7 +200,18 @@ const handlers = {
     account.sockets.add(socket);
     account.touched = Date.now();
     socket.account = key;
-    return send(socket, { t: 'account', prefs: account.prefs, at: account.at });
+    return send(socket, { t: 'account', prefs: account.prefs, at: account.at, devices: devicesOf(account), now: Date.now() });
+  },
+  device(socket, message) {
+    const account = socket.account && accounts.get(socket.account);
+    if (!account) return fail(socket, 'not_in');
+    const { t, ...device } = message;
+    // Même appareil revenu sur une nouvelle connexion avant que l'ancienne ne soit coupée : une seule ligne.
+    for (const other of account.sockets) if (other !== socket && other.device?.id === device.id) other.device = null;
+    socket.device = { ...device, at: Date.now() };
+    account.touched = socket.device.at;
+    shareDevices(account);
+    return undefined;
   },
   prefs(socket, message) {
     const account = socket.account && accounts.get(socket.account);
@@ -239,7 +303,7 @@ http.on('upgrade', (request, socket, head) => {
 });
 
 wss.on('connection', (socket) => {
-  Object.assign(socket, { session: null, account: null, verifying: false, alive: true, tokens: BURST, refilled: Date.now() });
+  Object.assign(socket, { session: null, account: null, device: null, verifying: false, alive: true, tokens: BURST, refilled: Date.now() });
   socket.on('pong', () => {
     socket.alive = true;
   });
@@ -286,6 +350,7 @@ setInterval(() => {
 setInterval(() => {
   const limit = Date.now() - ROOM_IDLE_MS;
   for (const [key, account] of accounts) if (account.sockets.size === 0 && account.touched < limit) accounts.delete(key);
+  for (const [hash, entry] of verified) if (entry.until <= Date.now()) verified.delete(hash);
   for (const room of rooms.values()) {
     if (room.touched > limit) continue;
     for (const member of room.members.values()) {

@@ -155,6 +155,7 @@ enum IpcMessage {
     Api(ApiRequest),
     Token { id: u64 },
     AuthState { id: u64 },
+    DeviceName { id: u64 },
     Login,
     Logout,
     Idle,
@@ -190,6 +191,7 @@ enum IpcMessage {
     Releases { id: u64, artists: Vec<String>, days: u32 },
     Discover { id: u64, seeds: Vec<String>, known: Vec<String> },
     Apps { id: u64 },
+    ApiUsage { id: u64 },
     AppAdd { id: u64, client_id: String, name: String },
     AppUse { id: u64, client_id: String },
     AppRemove { id: u64, client_id: String },
@@ -309,6 +311,9 @@ impl Bridge {
             IpcMessage::AuthState { id } => {
                 self.reply(id, json!({ "loggedIn": self.auth.is_logged_in() }));
             }
+            IpcMessage::DeviceName { id } => {
+                self.reply(id, json!({ "name": user_folder_name() }));
+            }
             IpcMessage::Idle => {
                 thread::spawn(usage::release_memory);
             }
@@ -419,6 +424,7 @@ impl Bridge {
                 thread::spawn(move || bridge.reply(id, listenbrainz::recent(&bridge.http, before)));
             }
             IpcMessage::Apps { id } => self.reply_apps(id, Ok(())),
+            IpcMessage::ApiUsage { id } => self.reply(id, api::usage()),
             // Le trousseau peut faire attendre : rien de tout ça sur le fil de l'interface.
             IpcMessage::AppAdd { id, client_id, name } => {
                 thread::spawn(move || {
@@ -689,6 +695,16 @@ fn ensure_radio<'a>(
 fn frame_script() -> String {
     let source = server::ui_source(FRAME_SCRIPT_FILE, FRAME_SCRIPT);
     String::from_utf8_lossy(&source).replace(ORIGIN_PLACEHOLDER, ORIGIN)
+}
+
+/// Nom du dossier utilisateur (C:\Users\<nom>, /Users/<nom>) : l'ordinateur apparaît sous ce nom sur les autres appareils.
+fn user_folder_name() -> Option<String> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE");
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    let home = std::path::PathBuf::from(home?);
+    home.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| !name.is_empty())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

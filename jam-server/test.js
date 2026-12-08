@@ -54,6 +54,24 @@ if (process.argv[3] === 'accounts') {
   check('nouveau PC reçoit les derniers réglages', late.inbox.some((m) => m.t === 'account' && m.prefs?.mix === true));
   say(pcB, { t: 'prefs', prefs: { ...prefs, shuffle: ['<script>'] } }); await wait(200);
   check('source invalide refusée', pcB.inbox.some((m) => m.t === 'error' && m.code === 'invalid'));
+  const phone = { t: 'device', id: 'iphone-0000-aaaa', name: 'iPhone 14 SpotiRust', kind: 'smartphone', connectId: null, track: { uri: 'spotify:track:0000000000000000000000', name: 'Titre', artists: 'Artiste', image: 'https://i.scdn.co/image/abc', duration: 200000 }, paused: false, position: 12000, rate: 1 };
+  say(pcB, phone); await wait(300);
+  check('appareil relayé au même compte', pcA.inbox.some((m) => m.t === 'devices' && m.devices.some((d) => d.name === 'iPhone 14 SpotiRust' && d.track.name === 'Titre' && typeof d.at === 'number')));
+  check('appareil caché aux autres comptes', !other.inbox.some((m) => m.t === 'devices'));
+  say(late, { ...phone, name: 'Codealuxz SpotiRust', kind: 'computer', id: 'pc-0000-bbbb', connectId: 'abc123', track: null, paused: true, position: 0 }); await wait(300);
+  check('deux appareils listés', pcA.inbox.filter((m) => m.t === 'devices').at(-1)?.devices.length === 2);
+  say(pcA, { ...phone, name: 'Faux<\u0007>', id: 'x' }); await wait(200);
+  check('identifiant trop court refusé', pcA.inbox.some((m) => m.t === 'error' && m.code === 'invalid'));
+  say(pcA, { ...phone, track: { ...phone.track, image: 'javascript:alert(1)' } }); await wait(200);
+  check('image non https refusée', pcA.inbox.filter((m) => m.t === 'error').length === 2);
+  say(liar, phone); await wait(200);
+  check('appareil refusé sans compte', liar.inbox.filter((m) => m.t === 'error' && m.code === 'not_in').length === 2);
+  const again = await open(); say(again, { t: 'account', token: 'jeton-compte-a-0000000000' }); await wait(400);
+  check('appareils donnés à la connexion', again.inbox.some((m) => m.t === 'account' && m.devices.length === 2 && typeof m.now === 'number'));
+  say(again, phone); await wait(300);
+  check('même appareil sur deux connexions : une seule ligne', pcA.inbox.filter((m) => m.t === 'devices').at(-1)?.devices.filter((d) => d.id === phone.id).length === 1);
+  again.close(); await wait(300);
+  check('appareil retiré à la déconnexion', !pcA.inbox.filter((m) => m.t === 'devices').at(-1)?.devices.some((d) => d.id === phone.id));
   for (const s of [pcA, pcB, other, liar, late]) s.close();
   fake.close();
 }
