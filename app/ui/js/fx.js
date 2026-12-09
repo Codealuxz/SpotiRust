@@ -16,6 +16,9 @@ const TRANSITION_RATE_LIMITS = [0.9, 1.5];
 const AHEAD_FACTOR = 1.5;
 const FRAME_RATE_MAX = 2;
 const RATE_TOLERANCE = 0.001;
+// Chaque changement de vitesse coupe WebKit un instant : quand le moteur natif rend la vitesse, WebKit ne suit
+// le curseur qu'à cet intervalle, et la réserve du moteur couvre ses silences.
+const SOURCE_SPACING_MS = 450;
 // État du moteur audio natif → état affiché et, s'il est indisponible, la raison.
 const NATIVE_STATES = {
   off: { audio: 'idle', reason: null },
@@ -123,6 +126,10 @@ let playing = false;
 // Écart de tempo passager pendant un enchaînement du Mix : jamais enregistré, jamais montré dans les réglages.
 let transitionRate = 1;
 let vinylVolume = 1;
+// Vitesse demandée à WebKit quand le moteur natif rend celle du curseur.
+let sourceRate = 1;
+let sourceTimer = null;
+let lastSourceChange = 0;
 
 function zeros(count) {
   return new Array(count).fill(0);
@@ -175,8 +182,40 @@ function bands() {
 
 // WebKit ne donne aucun échantillon du lecteur à la page : le cadre ne reçoit que la vitesse,
 // le son est traité par le moteur natif.
+// Sans garder la hauteur, le moteur natif peut rendre la vitesse lui-même, sans les coupures de WebKit.
+function nativeSpeedWanted() {
+  return IS_MAC && state.engine && !state.preservePitch;
+}
+
+function nativeSpeed() {
+  return nativeSpeedWanted() && status.audio === 'ok';
+}
+
+function playerRate() {
+  return nativeSpeed() ? sourceRate : state.rate;
+}
+
+function followSource() {
+  if (!nativeSpeed()) {
+    clearTimeout(sourceTimer);
+    sourceTimer = null;
+    sourceRate = state.rate;
+    return;
+  }
+  if (sourceRate === state.rate || sourceTimer !== null) return;
+  const wait = Math.max(0, lastSourceChange + SOURCE_SPACING_MS - performance.now());
+  sourceTimer = setTimeout(() => {
+    sourceTimer = null;
+    if (sourceRate === state.rate) return;
+    sourceRate = state.rate;
+    lastSourceChange = performance.now();
+    broadcast();
+    pushNative();
+  }, wait);
+}
+
 function broadcast() {
-  const message = { type: COMMAND, rate: state.rate * transitionRate, preservePitch: transitionRate === 1 ? state.preservePitch : false, remote: vinylSpins() };
+  const message = { type: COMMAND, rate: playerRate() * transitionRate, preservePitch: transitionRate === 1 ? state.preservePitch : false, remote: vinylSpins() };
   // Cible « * » : le cadre qui porte le lecteur n'est pas connu d'avance et le message ne contient que des réglages.
   for (const frame of document.querySelectorAll('iframe')) frame.contentWindow?.postMessage(message, '*');
 }
@@ -185,14 +224,18 @@ function commit() {
   notify();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, version: STATE_VERSION })), SAVE_DELAY_MS);
+  followSource();
   broadcast();
   pushNative();
 }
 
 function nativeRequest() {
-  const request = { enabled: state.engine && (usesAudioProcessing() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay };
+  const request = { enabled: state.engine && (usesAudioProcessing() || nativeSpeedWanted() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay };
   for (const key of NATIVE_KEYS) request[key] = state[key];
   request.vinylSpeed = state.rate * transitionRate;
+  request.speedOn = nativeSpeed();
+  request.speed = state.rate;
+  request.speedSource = playerRate();
   request.vinylVolume = vinylVolume;
   request.reverb = state.reverb * REVERB_SCALE;
   request.normalize = normalizeStrength();
@@ -612,8 +655,10 @@ on('fx_state', (payload) => {
   const next = NATIVE_STATES[payload?.state] ?? NATIVE_STATES.failed;
   if (next.audio === status.audio && next.reason === status.reason) return;
   Object.assign(status, next);
+  followSource();
   notify();
   broadcast();
+  pushNative();
 });
 
 const karaoke = { state: 'missing', progress: 0, latency: 0 };
@@ -674,7 +719,7 @@ window.addEventListener('message', (event) => {
   // Avant de changer de vitesse : chacun fige ce qu'il a extrapolé avec l'ancienne.
   for (const listener of rateShiftListeners) listener();
   Object.assign(status, next);
-  if (next.rate !== null && Math.abs(next.rate - state.rate * transitionRate) < RATE_TOLERANCE) {
+  if (next.rate !== null && Math.abs(next.rate - playerRate() * transitionRate) < RATE_TOLERANCE) {
     for (const listener of rateListeners) listener(transitionRate);
   }
   log(`effets : cadre ${event.origin}, lecteur ${next.linked ? 'relié' : 'absent'}, vitesse ${next.rate ?? '?'}`);

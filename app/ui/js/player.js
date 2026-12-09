@@ -10,6 +10,10 @@ const INITIAL_VOLUME = 0.7;
 const VOLUME_STORAGE_KEY = 'spotirust.volume';
 const VINYL_BRAKE_SECONDS = 0.9;
 const VINYL_START_SECONDS = 0.6;
+// Changement de titre en mode vinyle : le disque freine, l'aiguille se lève, le suivant repart.
+const RECORD_BRAKE_SECONDS = 0.55;
+const RECORD_START_SECONDS = 0.5;
+const RECORD_WAIT_MS = 3500;
 let spinTurn = 0;
 const TICK_INTERVAL_MS = 500;
 const VOLUME_CURVE = 3;
@@ -1234,7 +1238,8 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
   if (positionMs !== null) body.position_ms = positionMs;
   if (!target && (await spotifyBlocked()) && (await startBackup({ uris, offsetUri, offsetIndex, positionMs }))) return;
   try {
-    await send(body);
+    if (target) await send(body);
+    else await changeRecord(() => send(body));
     if (!target) leaveBackup();
   } catch (error) {
     log(`lecture refusée : ${error.status ?? error.name} ${error.message ?? ''}`.trim());
@@ -1578,6 +1583,23 @@ async function skipPending(skip) {
 }
 
 // Comme une platine : à la pause le disque freine avant de s'arrêter, à la reprise il repart de l'arrêt.
+// Le titre change pendant que le son est à l'arrêt ; la platine ne repart que lorsque le nouveau titre joue vraiment.
+async function changeRecord(change) {
+  const before = currentOf(lastSdk)?.uri ?? null;
+  const spinning = vinylSpins() && !transitionMode() && sdkPlayer && lastSdk && !lastSdk.paused && !peek.active && !state.pending && before;
+  if (!spinning) return change();
+  const turn = ++spinTurn;
+  await spinVinyl(false, RECORD_BRAKE_SECONDS);
+  if (turn !== spinTurn) return change();
+  try {
+    await change();
+    // Même titre relancé ou lecteur lent : la platine repart quand même au bout du délai.
+    await waitForState((sdkState) => !sdkState.paused && Boolean(currentOf(sdkState)?.uri) && currentOf(sdkState).uri !== before, RECORD_WAIT_MS).catch(() => null);
+  } finally {
+    if (turn === spinTurn) spinVinyl(true, RECORD_START_SECONDS);
+  }
+}
+
 async function spinThenToggle(pausing) {
   const turn = ++spinTurn;
   if (!pausing) {
@@ -1681,7 +1703,7 @@ export async function next() {
   mix.skipRequested = true;
   if (!sdkPlayer) return;
   if (state.pending && state.track) await skipPending(() => sdkPlayer.nextTrack());
-  else await sdkPlayer.nextTrack();
+  else await changeRecord(() => sdkPlayer.nextTrack());
 }
 
 let previousInterceptor = null;
@@ -1712,7 +1734,7 @@ export async function previous() {
   mix.skipRequested = true;
   if (!sdkPlayer) return;
   if (state.pending && state.track) await skipPending(() => sdkPlayer.previousTrack());
-  else await sdkPlayer.previousTrack();
+  else await changeRecord(() => sdkPlayer.previousTrack());
 }
 
 export async function seek(milliseconds) {

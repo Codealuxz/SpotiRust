@@ -8,6 +8,7 @@ const REVERB_SIZE: Range = Range::new(0.5, 6.0, 2.5);
 const ECHO_TIME: Range = Range::new(0.08, 0.8, 0.3);
 const WIDTH: Range = Range::new(-1.0, 1.0, 0.0);
 const VINYL_SPEED: Range = Range::new(0.25, 4.0, 1.0);
+const SPEED: Range = Range::new(0.25, 4.0, 1.0);
 const VINYL_VOLUME: Range = Range::new(0.0, 1.0, 1.0);
 const PAN8D_PERIOD: Range = Range::new(3.0, 20.0, 9.0);
 const NORMALIZE: Range = Range::new(0.0, 1.0, 0.0);
@@ -51,6 +52,11 @@ pub struct Params {
     /// −1 tout à gauche, +1 tout à droite.
     pub balance: f32,
     pub bands: Vec<Band>,
+    /// Vitesse rendue par le moteur, hauteur comprise ; `speed_source` est celle demandée au lecteur.
+    pub speed_on: bool,
+    pub speed: f32,
+    pub speed_source: f32,
+    pub playing: bool,
 }
 
 impl Default for Params {
@@ -75,6 +81,10 @@ impl Default for Params {
             mono: MIX.fallback,
             balance: BALANCE.fallback,
             bands: Vec::new(),
+            speed_on: false,
+            speed: SPEED.fallback,
+            speed_source: SPEED.fallback,
+            playing: false,
         }
     }
 }
@@ -101,6 +111,10 @@ pub struct Settings {
     pub(crate) balance: f32,
     pub(crate) bands: [Band; MAX_BANDS],
     pub(crate) band_count: usize,
+    pub(crate) speed_on: bool,
+    pub(crate) speed: f32,
+    pub(crate) speed_source: f32,
+    pub(crate) playing: bool,
 }
 
 impl From<&Params> for Settings {
@@ -134,6 +148,10 @@ impl From<&Params> for Settings {
             balance: BALANCE.bound(params.balance),
             bands,
             band_count,
+            speed_on: params.speed_on,
+            speed: SPEED.bound(params.speed),
+            speed_source: SPEED.bound(params.speed_source),
+            playing: params.playing,
         }
     }
 }
@@ -180,6 +198,7 @@ mod tests {
             mono: 5.0,
             balance: f32::NAN,
             bands: vec![Band { frequency: f32::NAN, gain_db: 1e9 }; 500],
+            ..Params::default()
         };
         let settings = Settings::from(&params);
 

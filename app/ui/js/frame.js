@@ -16,6 +16,7 @@
   const nativeRate = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'playbackRate');
   const elements = new Set();
   const requestedRates = new WeakMap();
+  const appliedPitch = new WeakMap();
   let settings = null;
   let lastStatus = '';
   let rateTimer = null;
@@ -67,9 +68,11 @@
 
   function applyRate(element) {
     const target = settings ? settings.rate : requestedRates.get(element) ?? NEUTRAL_RATE;
-    if (settings) {
+    // Réécrire la conservation de la hauteur reconstruit le traitement audio de WebKit et coupe le son :
+    // elle n'est touchée que lorsqu'elle change vraiment.
+    if (settings && appliedPitch.get(element) !== settings.preservePitch) {
       element.preservesPitch = settings.preservePitch;
-      element.webkitPreservesPitch = settings.preservePitch;
+      appliedPitch.set(element, settings.preservePitch);
     }
     // Un nouveau chargement remet la vitesse à sa valeur par défaut : on aligne les deux.
     if (element.defaultPlaybackRate !== target) element.defaultPlaybackRate = target;

@@ -196,6 +196,12 @@ pub struct FxRequest {
     #[serde(default)]
     balance: f32,
     bands: Vec<FxBand>,
+    #[serde(default)]
+    speed_on: bool,
+    #[serde(default = "unit")]
+    speed: f32,
+    #[serde(default = "unit")]
+    speed_source: f32,
 }
 
 impl FxRequest {
@@ -225,6 +231,10 @@ impl FxRequest {
                 .iter()
                 .map(|band| Band { frequency: band.frequency, gain_db: band.gain })
                 .collect(),
+            speed_on: self.speed_on,
+            speed: self.speed,
+            speed_source: self.speed_source,
+            playing: self.playing,
         }
     }
 }

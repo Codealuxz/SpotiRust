@@ -11,6 +11,7 @@ use crate::mac::Backend;
 use crate::params::{Params, Settings};
 use crate::transition::{Deck, Tempo, Transition};
 use crate::separator::{Control, Ports, Separator};
+use crate::speed::Speed;
 use crate::turntable::{Spin, Turntable};
 #[cfg(windows)]
 use crate::win::Backend;
@@ -287,6 +288,7 @@ pub(crate) struct Chain {
     processor: Processor,
     deck: Deck,
     turntable: Turntable,
+    speed: Speed,
     seen_spins: u64,
     karaoke: Option<(Ports, Arc<Control>)>,
     seen_karaoke: u64,
@@ -320,6 +322,7 @@ impl Chain {
             processor,
             deck: Deck::new(sample_rate),
             turntable: Turntable::new(sample_rate),
+            speed: Speed::new(sample_rate),
             seen_spins: shared.spin_requests.load(Ordering::Acquire),
             karaoke: None,
             seen_karaoke: 0,
@@ -355,7 +358,7 @@ impl Chain {
 
     /// Plus rien à faire entendre : l'entrée est muette depuis assez longtemps pour que toute queue soit éteinte.
     pub(crate) fn settled(&self) -> bool {
-        self.deck.is_live() && self.silent_frames as f32 > IDLE_AFTER_SECONDS * self.sample_rate
+        self.deck.is_live() && self.speed.is_empty() && self.silent_frames as f32 > IDLE_AFTER_SECONDS * self.sample_rate
     }
 
     #[cfg(target_os = "macos")]
@@ -379,7 +382,7 @@ impl Chain {
 
     pub(crate) fn frame(&mut self, dry: [f32; 2]) -> [f32; 2] {
         let dry = self.karaoke(dry);
-        let [mixed_left, mixed_right] = self.deck.process(self.turntable.process(dry));
+        let [mixed_left, mixed_right] = self.deck.process(self.turntable.process(self.speed.process(dry)));
         let (left, right) = self.processor.process(mixed_left, mixed_right);
         self.block_output_peak = self.block_output_peak.max(left.abs()).max(right.abs());
         self.meter.feed((left + right) * 0.5);
@@ -406,6 +409,7 @@ impl Chain {
             Err(TryLockError::WouldBlock) => return,
         };
         self.processor.set_settings(settings);
+        self.speed.configure(settings.speed_on, settings.speed, settings.speed_source, settings.playing);
         self.karaoke_amount = settings.karaoke;
         self.seen_generation = generation;
     }

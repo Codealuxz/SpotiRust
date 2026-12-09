@@ -20,6 +20,7 @@ mod process;
 mod transition;
 mod turntable;
 mod separator;
+mod speed;
 #[cfg(windows)]
 mod win;
 #[cfg(not(any(target_os = "macos", windows)))]

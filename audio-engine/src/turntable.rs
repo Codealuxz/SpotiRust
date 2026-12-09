@@ -5,7 +5,7 @@ const MEMORY_SECONDS: f32 = 2.0;
 const SHORTEST_SECONDS: f32 = 0.1;
 const LONGEST_SECONDS: f32 = 1.5;
 /// À l'arrêt, le moteur rend la main seul si la pause n'est jamais venue.
-const STOPPED_HOLD_SECONDS: f32 = 2.0;
+const STOPPED_HOLD_SECONDS: f32 = 4.0;
 /// Le démarrage attend le premier son : sans lui, la rampe s'écoulerait sur du silence.
 const START_WAIT_SECONDS: f32 = 2.0;
 /// En fin de démarrage, la lecture rattrape le direct par un fondu : le retard pris pendant la rampe est sauté.

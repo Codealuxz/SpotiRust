@@ -1239,6 +1239,7 @@ mod tests {
             mono: 1.0,
             balance: 0.5,
             bands,
+            ..Params::default()
         };
         let mut processor = processor(&params);
         let mut seed = 99;
