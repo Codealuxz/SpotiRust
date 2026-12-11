@@ -5,7 +5,7 @@ import { openDialog } from './menu.js';
 // Pause quand une autre app joue du son (vidéo, message vocal…), reprise quand elle s'est tue.
 // Seule une pause posée ici est reprise : une pause faite à la main reste une pause.
 const STORAGE_KEY = 'spotirust-media-pause';
-const POLL_MS = 500;
+const POLL_MS = 1000;
 // Relevés silencieux de suite avant la reprise : un blanc dans une vidéo ne relance pas la musique.
 const QUIET_CHECKS = 2;
 // Relancer aussitôt après la pause automatique : la désactivation est proposée.

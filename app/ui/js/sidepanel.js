@@ -47,7 +47,8 @@ const STAGE_FOCUS_RATIO = 0.42;
 
 const COVER_NOW = 288;
 const COVER_STAGE = 640;
-const BACKDROP_SIZE = 640;
+// Le fond est réduit à 8 px avant d'être flouté : la plus petite pochette suffit.
+const BACKDROP_SIZE = 64;
 const COVER_ROW = 36;
 const ICON_CONTROL = 17;
 const ICON_SMALL = 15;
@@ -1076,7 +1077,7 @@ export function createSidePanel({ router, toast }) {
   const isShown = (name) => !disposed && open && tab === name && !document.hidden;
 
   const peekWindow = el('div', { class: 'side-peek-window' });
-  const preview = createLyricsPane({ getScroller: () => peekWindow, isLive: () => isShown('now'), compact: true, focusRatio: PEEK_FOCUS_RATIO });
+  const preview = createLyricsPane({ getScroller: () => peekWindow, isLive: () => isShown('now') && !stage.isOpen(), compact: true, focusRatio: PEEK_FOCUS_RATIO });
   peekWindow.append(preview.node);
   const expandButton = el('button', { class: 'control side-peek-expand', attrs: { title: EXPAND_LABEL, 'aria-label': EXPAND_LABEL }, on: { click: () => stage.open(lyricsTarget(), node.closest('.shell'), expandButton) } }, [expandIcon(ICON_SMALL)]);
   // Sans paroles, l'aperçu laisse place à une simple barre qui ouvre le plein écran sur la pochette.
@@ -1142,7 +1143,8 @@ export function createSidePanel({ router, toast }) {
     const staged = !disposed && stage.isOpen() && !document.hidden;
     setPoll('devices', visible && tab === 'devices', DEVICES_POLL_MS, panes.devices.refresh);
     setPoll('lyrics', visible && tab === 'lyrics', LYRICS_TICK_MS, panes.lyrics.tick);
-    setPoll('preview', visible && tab === 'now', LYRICS_TICK_MS, preview.tick);
+    // Le plein écran des paroles recouvre l'aperçu : il s'arrête tant qu'il est caché.
+    setPoll('preview', visible && tab === 'now' && !staged, LYRICS_TICK_MS, preview.tick);
     setPoll('stage', staged, LYRICS_TICK_MS, stage.tick);
   }
 

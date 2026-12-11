@@ -10,6 +10,7 @@ publish = false
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native"] }
 realfft = "3.5.1"
 rtrb = "0.4.1"
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "coreml"] }
@@ -28,3 +29,6 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Aud
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+[dev-dependencies]
+wat = "1.264.0"

@@ -35,6 +35,8 @@ pub const SOURCE_GAIN: f32 = 0.01;
 #[cfg(target_os = "macos")]
 const SOURCE_TRIP_PEAK: f32 = 1.5;
 /// Avance que garde la file du karaoké avant de jouer : le modèle rend son travail par paquets d'une demi-seconde.
+/// Le volume glisse sur ce temps vers sa nouvelle valeur : assez court pour suivre la barre, assez long pour ne pas craquer.
+const VOLUME_GLIDE_SECONDS: f32 = 0.015;
 const KARAOKE_PRIME_SECONDS: f32 = 1.0;
 const KARAOKE_PRIME_MAX_SECONDS: f32 = 4.0;
 const KARAOKE_FADE_SECONDS: f32 = 0.06;
@@ -66,6 +68,8 @@ pub(crate) struct Shared {
     pub(crate) failure: Mutex<Option<EngineError>>,
     source_compensation: AtomicU32,
     source_tripped: AtomicBool,
+    volume: AtomicU32,
+    plugins: crate::plugins::PluginShared,
     spin: Mutex<Option<(Spin, f32)>>,
     spin_requests: AtomicU64,
     karaoke: Mutex<Option<(Ports, Arc<Control>)>>,
@@ -108,6 +112,8 @@ impl Engine {
             tempo_tracking: AtomicBool::new(true),
             failure: Mutex::new(None),
             source_compensation: AtomicU32::new(1.0f32.to_bits()),
+            volume: AtomicU32::new(1.0f32.to_bits()),
+            plugins: crate::plugins::PluginShared::default(),
             source_tripped: AtomicBool::new(false),
             spin: Mutex::new(None),
             spin_requests: AtomicU64::new(0),
@@ -143,6 +149,23 @@ impl Engine {
         let compensation = if gain.is_finite() && gain > 0.0 { (1.0 / gain).clamp(1.0, 1.0 / SOURCE_GAIN) } else { 1.0 };
         self.shared.source_tripped.store(false, Ordering::Relaxed);
         self.shared.source_compensation.store(compensation.to_bits(), Ordering::Release);
+    }
+
+    /// Volume d'écoute appliqué en sortie : il s'entend tout de suite, quel que soit le retard du traitement.
+    pub fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+        self.shared.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Remplace la rangée de plugins, dans cet ordre. Les instances sont construites ici, hors du fil audio.
+    pub fn set_plugins(&self, specs: Vec<crate::plugins::PluginSpec>) {
+        let rate = f32::from_bits(self.shared.sample_rate.load(Ordering::Relaxed));
+        self.shared.plugins.replace(specs, if rate > 0.0 { rate } else { 48_000.0 });
+    }
+
+    /// Plugins retirés de la rangée depuis le dernier appel, avec la raison : plantage, boucle sans fin, export manquant.
+    pub fn take_plugin_failures(&self) -> Vec<(String, String)> {
+        self.shared.plugins.take_failures()
     }
 
     /// Fait ralentir le son jusqu'à l'arrêt, ou le fait repartir de l'arrêt, en `seconds` secondes.
@@ -307,6 +330,9 @@ pub(crate) struct Chain {
     block_output_peak: f32,
     meter: Meter,
     silent_frames: u64,
+    volume: f32,
+    volume_step: f32,
+    rack: crate::plugins::Rack,
 }
 
 impl Chain {
@@ -342,6 +368,9 @@ impl Chain {
             block_output_peak: 0.0,
             meter: Meter::new(sample_rate),
             silent_frames: 0,
+            volume: f32::from_bits(shared.volume.load(Ordering::Relaxed)),
+            volume_step: 1.0 - (-1.0 / (VOLUME_GLIDE_SECONDS * sample_rate)).exp(),
+            rack: crate::plugins::Rack::new(shared.plugins.slots_for(sample_rate)),
         }
     }
 
@@ -384,14 +413,18 @@ impl Chain {
         let dry = self.karaoke(dry);
         let [mixed_left, mixed_right] = self.deck.process(self.turntable.process(self.speed.process(dry)));
         let (left, right) = self.processor.process(mixed_left, mixed_right);
+        let [left, right] = self.rack.frame([left, right], &self.shared.plugins);
         self.block_output_peak = self.block_output_peak.max(left.abs()).max(right.abs());
         self.meter.feed((left + right) * 0.5);
-        [left, right]
+        let target = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+        self.volume += (target - self.volume) * self.volume_step;
+        [left * self.volume, right * self.volume]
     }
 
     /// Ferme un bloc de `frames` trames ; `transit_frames` est le retard ajouté par le passage dans le moteur.
     pub(crate) fn end(&mut self, frames: usize, input_peak: f32, transit_frames: f64, started: Instant) {
-        let latency_frames = transit_frames.clamp(0.0, f64::from(self.sample_rate)) as u32 + self.processor.latency_frames() as u32;
+        let latency_frames = transit_frames.clamp(0.0, f64::from(self.sample_rate)) as u32 + self.processor.latency_frames() as u32 + self.rack.latency_frames() as u32;
+        self.rack.adopt(&self.shared.plugins);
         self.shared.latency_frames.store(latency_frames, Ordering::Relaxed);
         let output_peak = std::mem::take(&mut self.block_output_peak);
         self.publish(frames, input_peak, output_peak, started);

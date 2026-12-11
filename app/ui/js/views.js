@@ -1,4 +1,5 @@
 import { get, getFast, peek, put } from './api.js';
+import { pluginTab, pageShown } from './plugins.js';
 import { likedLibrary } from './liked-library.js';
 import { wasHeard } from './history.js';
 import { log, request } from './bridge.js';
@@ -26,6 +27,14 @@ import {
   markRecent, routeKey, contextKey, REWIND_SOURCE_URI, readRecent, patchPlaylist,
 } from './library.js';
 
+// Jours de renouvellement des playlists de la semaine (0 = dimanche). Les noms couvrent un compte en français ou en anglais.
+const WEEKLY_DROPS = [
+  { day: 5, match: /radar des sorties|release radar/i, kicker: 'Nouveau ce vendredi', hint: 'Les sorties de la semaine des artistes que tu écoutes, renouvelées aujourd’hui.' },
+  { day: 1, match: /d[ée]couvertes de la semaine|discover weekly/i, kicker: 'Nouveau ce lundi', hint: 'Trente titres choisis pour toi, renouvelés aujourd’hui.' },
+];
+const WEEKLY_COVER = 240;
+// Masquée jusqu'au prochain renouvellement : la clé retient la playlist et le jour.
+const WEEKLY_HIDDEN_KEY = 'spotirust.weeklyHidden';
 const PAGE_SIZE = 50;
 // Les titres likés sont joués comme une liste : cette source les fait apparaître comme le contexte en cours.
 const LIKED_SOURCE = { uri: 'spotify:collection', name: 'Titres likés' };
@@ -72,6 +81,8 @@ const SEARCH_FILTERS = [
 const COVER_MOSAIC = 32;
 const MOSAIC_TILES = 4;
 const CARD_LEAVE_MS = 200;
+// Un peu plus que le fondu de .view-backdrop (700 ms).
+const BACKDROP_FADE_MS = 800;
 const QUEUE_REFRESH_DELAY_MS = 700;
 const SPOTIFY_OWNER_ID = 'spotify';
 const SEARCH_TYPES = 'track,album,artist,playlist,show';
@@ -370,9 +381,14 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     row.style.setProperty('--i', index);
     menus.track(row, track, context);
     if (playable) {
-      row.addEventListener('click', onPlay);
+      const start = () => {
+        if (row.classList.contains('is-current')) return onPlay();
+        player.announce(track);
+        return onPlay();
+      };
+      row.addEventListener('click', start);
       row.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter' && event.target === row) onPlay();
+        if (event.key === 'Enter' && event.target === row) start();
       });
     }
     return row;
@@ -1156,7 +1172,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   // Fond de l'en-tête : la pochette elle-même, très floutée, qui se fond dans le panneau.
   function coverBackdrop(frame, images) {
     const drawn = frame.matches('img') ? frame : frame.querySelector('img');
-    const source = drawn?.currentSrc || drawn?.src || images?.find((image) => typeof image?.url === 'string' && image.url.startsWith('https://'))?.url;
+    const source = drawn?.currentSrc || drawn?.src || images?.findLast((image) => typeof image?.url === 'string' && image.url.startsWith('https://'))?.url;
     if (!source) return null;
     const node = el('div', { class: 'view-backdrop', attrs: { 'aria-hidden': 'true' } });
     node.append(blurredCover(source, { onReady: () => node.classList.add('is-ready'), onError: () => node.remove() }));
@@ -1176,7 +1192,9 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       for (const previous of [...holder.children]) {
         if (!previous.classList.contains('is-ready')) previous.remove();
         else {
+          // Sans animation (réduire les animations), transitionend ne vient jamais : le retrait de secours évite d'empiler les fonds.
           previous.addEventListener('transitionend', () => previous.remove(), { once: true });
+          setTimeout(() => previous.remove(), BACKDROP_FADE_MS);
           previous.classList.remove('is-ready');
         }
       }
@@ -1312,6 +1330,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const loaded = [];
     let busy = false;
     let done = false;
+    // Au-delà, le défilement infini empilerait des centaines de cartes et de pochettes jamais libérées.
+    const SUGGESTION_MAX = 60;
     const add = (tracks) => {
       for (const track of tracks) {
         loaded.push(track);
@@ -1332,7 +1352,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         const batch = await moreSuggestions(SUGGESTION_BATCH);
         if (isStale(token)) return observer.disconnect();
         add(batch.tracks);
-        done = batch.done;
+        done = batch.done || loaded.length >= SUGGESTION_MAX;
         status.textContent = done && loaded.length === 0 ? 'Pas de recommandation pour l’instant.' : '';
       } catch (error) {
         log(`recommandations de l'accueil : ${describe(error)}`);
@@ -1349,6 +1369,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       }
     }, { rootMargin: '0px 0px 120px 0px' });
     view.append(el('h2', { class: 'section-title', text: 'Recommandations' }), grid, status, sentinel);
+    onLeave(() => observer.disconnect());
     shownSuggestions().then((known) => {
       if (isStale(token)) return;
       add(known);
@@ -1522,6 +1543,48 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       on: { click: () => playLiked(player.shuffleFor(LIKED_SOURCE.uri)).catch(report) },
     }, [icon('play', 16)]);
     return el('div', { class: 'quick-card' }, [open, play]);
+  }
+
+  // Le jour où Spotify renouvelle une de ses playlists de la semaine, elle passe en grand en haut de l'accueil.
+  function weeklyHero(playlists) {
+    const today = WEEKLY_DROPS.find((drop) => drop.day === new Date().getDay());
+    if (!today) return null;
+    const known = [
+      ...(playlists ?? []).filter((playlist) => playlist?.id && playlist?.name).map((playlist) => ({ id: playlist.id, name: playlist.name, images: playlist.images ?? null })),
+      ...readPinned().map((pin) => ({ id: pin.id, name: pin.name, images: null })),
+    ];
+    const found = known.find((playlist) => today.match.test(playlist.name));
+    const dismissKey = `${found?.id}:${new Date().toDateString()}`;
+    if (found && localStorage.getItem(WEEKLY_HIDDEN_KEY) === dismissKey) return null;
+    if (!found) {
+      log(`accueil : playlist du jour introuvable (${known.length} connues)`);
+      return null;
+    }
+    const art = el('div', { class: 'weekly-art' }, [playlistCover(found, WEEKLY_COVER)]);
+    if (!found.images) {
+      loadPinnedDetails(found.id).then((details) => {
+        if (art.isConnected && pickImage(details?.images, WEEKLY_COVER)) art.replaceChildren(playlistCover({ ...found, images: details.images }, WEEKLY_COVER));
+      }, (error) => log(`accueil : pochette de ${found.name} indisponible (${describe(error)})`));
+    }
+    const play = el('button', { class: 'weekly-play', attrs: { type: 'button' }, on: { click: () => player.play({ contextUri: `spotify:playlist:${found.id}` }).catch(report) } }, [icon('play', 18), el('span', { text: 'Écouter' })]);
+    const open = el('button', { class: 'weekly-open', attrs: { type: 'button' }, on: { click: () => navigate({ name: 'playlist', id: found.id }) } }, [el('span', { text: 'Voir les titres' })]);
+    const hide = el('button', { class: 'weekly-hide', attrs: { type: 'button', title: 'Masquer', 'aria-label': 'Masquer' } }, [icon('close', 14)]);
+    const node = el('section', { class: 'weekly' }, [
+      hide,
+      art,
+      el('div', { class: 'weekly-text' }, [
+        el('span', { class: 'weekly-kicker', text: today.kicker }),
+        el('h2', { class: 'weekly-title', text: found.name }),
+        el('p', { class: 'weekly-hint', text: today.hint }),
+        el('div', { class: 'weekly-actions' }, [play, open]),
+      ]),
+    ]);
+    hide.addEventListener('click', () => {
+      localStorage.setItem(WEEKLY_HIDDEN_KEY, dismissKey);
+      node.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-8px) scale(0.98)' }], { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }).finished.then(() => node.remove(), () => node.remove());
+    });
+    menus.playlist(node, found);
+    return node;
   }
 
   const homeHead = (kicker, title) => el('div', { class: 'home-head' }, [el('span', { class: 'home-kicker', text: kicker }), el('h2', { class: 'home-title', text: title })]);
@@ -1837,6 +1900,24 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
   }
 
   const VIEWS = {
+    // Onglet ajouté par un plugin : il remplit la vue, et peut rendre une fonction appelée quand on la quitte.
+    async plugin(view, route) {
+      const tab = pluginTab(route.id);
+      if (!tab) {
+        view.append(notice('Cet onglet n’existe plus : son plugin a été coupé ou modifié.'));
+        return;
+      }
+      view.classList.add('plugin-view');
+      view.dataset.plugin = tab.plugin;
+      try {
+        const cleanup = await tab.render?.(view);
+        if (typeof cleanup === 'function') onLeave(cleanup);
+      } catch (error) {
+        log(`[plugin ${tab.plugin}] onglet en erreur : ${describe(error)}`);
+        view.append(notice(`Le plugin ${tab.plugin} a échoué : ${error?.message ?? error}`));
+      }
+    },
+
     async settings(view, route) {
       onLeave(renderSettings(view, { onLogout, tab: route.tab ?? null, page: route.page ?? 0, profile: settle('profil', loadProfile()) }));
     },
@@ -1859,6 +1940,8 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       };
       const [playlists, history] = await Promise.all([pending.playlists, pending.history]);
       if (isStale(token)) return;
+      const weekly = weeklyHero(playlists);
+      if (weekly) view.append(weekly);
       quickPicks(view, history ?? [], playlists ?? []);
       recentGrid(view, history ?? []);
       const tops = await pending.tops;
@@ -2441,6 +2524,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     if (isStale(token)) return;
     log(`vue ${route.name} : ${view.querySelectorAll('.track').length} titres, ${view.querySelectorAll('.card').length} cartes`);
     markCurrent();
+    pageShown(route, view);
   }
 
   onLikedChange(({ uri, liked }) => paintSaved(uri, liked));
@@ -2454,5 +2538,5 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     rememberContextName(state);
     for (const watcher of watchers) watcher(state);
   });
-  return { navigate, menus, toast, back, forward, canGoBack: () => past.length > 0, canGoForward: () => ahead.length > 0 };
+  return { navigate, menus, toast, back, forward, current: () => currentRoute, canGoBack: () => past.length > 0, canGoForward: () => ahead.length > 0 };
 }

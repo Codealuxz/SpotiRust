@@ -33,6 +33,8 @@ export function setOutputPause(on) {
 
 async function check() {
   if (checking) return;
+  // En pause faite à la main, il n'y a rien à reprendre : inutile de relire le volume.
+  if (!pausedHere && player.getState().paused) return;
   checking = true;
   try {
     const volume = await request('audio_output_volume');

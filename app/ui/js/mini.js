@@ -66,7 +66,10 @@ window.__mini = (next) => {
 };
 
 root.replaceChildren(empty);
-setInterval(tick, 500);
+// En pause, chaque nouvel état redessine déjà le mini-lecteur : la minuterie ne sert qu'à faire avancer la barre.
+setInterval(() => {
+  if (state?.playing && !document.hidden) tick();
+}, 500);
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') send('mini-close');
   if (event.key === ' ') {

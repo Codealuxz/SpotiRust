@@ -1,0 +1,11 @@
+[package]
+name = "tremolo"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+spotirust-plugin = { path = "../../sdk" }

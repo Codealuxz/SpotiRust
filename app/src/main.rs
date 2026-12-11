@@ -27,6 +27,8 @@ mod radio_view;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod linux_shell;
 mod paths;
+mod plugins;
+mod boutique;
 mod profile;
 mod sbm;
 mod secrets;
@@ -93,6 +95,10 @@ const WINDOW_MIN_SIZE: (f64, f64) = (900.0, 560.0);
 const TRAFFIC_LIGHT_INSET: (f64, f64) = (24.0, 34.0);
 #[cfg(any(target_os = "macos", windows))]
 const BACKGROUND_COLOR: (u8, u8, u8, u8) = (13, 15, 17, 255);
+/// Les trois premières fonctions coupées sont celles que wry coupe par défaut : les remplacer les ferait revenir.
+#[cfg(windows)]
+const WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,SpareRendererForSitePerProcess,BackForwardCache \
+--disable-site-isolation-trials --disable-background-networking";
 const PROBE_FLAG: &str = "--probe-api";
 const SPIN_WAIT_MAX_SECONDS: f32 = 2.0;
 const UI_LOG_LIMIT: usize = 500;
@@ -138,6 +144,8 @@ enum AppEvent {
     #[cfg(any(target_os = "macos", windows))]
     Radio(ProbeMessage),
     Fx(FxEvent),
+    /// Liste des plugins après un changement (fichier modifié, activation).
+    Plugins(Value),
     Toast(ToastEvent),
     Haptic(haptic::Haptic),
     #[cfg(any(target_os = "macos", windows))]
@@ -178,6 +186,18 @@ enum IpcMessage {
     Fx(FxRequest),
     FxTransition(FxTransition),
     FxSource { gain: f32 },
+    FxVolume { volume: f32 },
+    PluginsList { id: u64 },
+    PluginEnable { id: u64, plugin: String, on: bool },
+    PluginParam { plugin: String, index: usize, value: f32 },
+    PluginReset { id: u64, plugin: String },
+    PluginsFolder,
+    PluginOrder { order: Vec<String> },
+    PluginOutputs { id: u64, plugin: String },
+    PluginClear { plugin: String },
+    StoreList { id: u64, #[serde(default)] fresh: bool },
+    StoreInstall { id: u64, plugin: String },
+    StoreRemove { id: u64, plugin: String },
     FxAskAccess,
     FxOpenSettings,
     FxSpin { id: Option<u64>, up: bool, seconds: f32 },
@@ -534,6 +554,41 @@ impl Bridge {
             IpcMessage::Fx(request) => self.fx.configure(request),
             IpcMessage::FxTransition(request) => self.fx.transition(request),
             IpcMessage::FxSource { gain } => self.fx.source_gain(gain),
+            IpcMessage::FxVolume { volume } => self.fx.volume(volume),
+            IpcMessage::PluginsList { id } => bridge.reply(id, plugins::list()),
+            IpcMessage::PluginEnable { id, plugin, on } => bridge.reply(id, json!(plugins::set_enabled(&plugin, on))),
+            IpcMessage::PluginParam { plugin, index, value } => {
+                plugins::set_param(&plugin, index, value);
+            }
+            IpcMessage::PluginReset { id, plugin } => bridge.reply(id, json!(plugins::reset(&plugin))),
+            IpcMessage::PluginOrder { order } => plugins::set_order(&order),
+            IpcMessage::PluginOutputs { id, plugin } => bridge.reply(id, plugins::outputs(&plugin)),
+            IpcMessage::PluginClear { plugin } => {
+                plugins::clear(&plugin);
+            }
+            IpcMessage::StoreList { id, fresh } => {
+                thread::spawn(move || bridge.reply(id, boutique::list(&bridge.http, fresh)));
+            }
+            IpcMessage::StoreInstall { id, plugin } => {
+                thread::spawn(move || {
+                    let result = boutique::install(&bridge.http, &plugin);
+                    if let Err(error) = &result {
+                        eprintln!("[boutique] {plugin} non installé : {error}");
+                    }
+                    bridge.reply(id, result.map_or_else(|error| json!({ "error": error }), |version| json!({ "version": version })));
+                });
+            }
+            IpcMessage::StoreRemove { id, plugin } => {
+                bridge.reply(id, boutique::remove(&plugin).map_or_else(|error| json!({ "error": error }), |()| json!({ "ok": true })));
+            }
+            IpcMessage::PluginsFolder => {
+                if let Some(folder) = plugins::folder() {
+                    let _ = std::fs::create_dir_all(&folder);
+                    if let Err(error) = paths::open_in_browser(&folder.display().to_string()) {
+                        eprintln!("[plugins] dossier non ouvert : {error}");
+                    }
+                }
+            }
             IpcMessage::FxAskAccess => self.fx.ask_access(),
             IpcMessage::FxOpenSettings => {
                 #[cfg(target_os = "macos")]
@@ -551,9 +606,14 @@ impl Bridge {
                 }
             }
             IpcMessage::KaraokeModel { id } => bridge.reply(id, karaoke_json(self.fx.karaoke_state())),
-            IpcMessage::AudioOutputs { id } => bridge.reply(id, audio_outputs()),
+            // Lus hors du fil principal : l'interface les relit toutes les secondes ou deux.
+            IpcMessage::AudioOutputs { id } => {
+                thread::spawn(move || bridge.reply(id, audio_outputs()));
+            }
             IpcMessage::AudioOutputSet { id, uid } => bridge.reply(id, json!(set_audio_output(&uid))),
-            IpcMessage::AudioOutputVolume { id } => bridge.reply(id, json!(output_volume())),
+            IpcMessage::AudioOutputVolume { id } => {
+                thread::spawn(move || bridge.reply(id, json!(output_volume())));
+            }
             IpcMessage::OtherAudio { id } => {
                 thread::spawn(move || bridge.reply(id, other_audio()));
             }
@@ -671,6 +731,11 @@ fn native_message(event: AppEvent, auth: &Auth) -> Option<Native> {
             Native::Emit("fx_tempo", json!({ "bpm": tempo.bpm, "confidence": tempo.confidence }).to_string())
         }
         AppEvent::Fx(FxEvent::SourceTrip) => Native::Emit("fx_source_trip", "{}".to_string()),
+        AppEvent::Fx(FxEvent::PluginFailed(id, reason)) => {
+            plugins::mark_failed(&id, &reason);
+            Native::Emit("plugin_failed", json!({ "id": id, "reason": reason }).to_string())
+        }
+        AppEvent::Plugins(list) => Native::Emit("plugins", list.to_string()),
         AppEvent::Fx(FxEvent::Karaoke(state)) => Native::Emit("fx_karaoke", karaoke_json(state).to_string()),
         AppEvent::AuthChanged => Native::Emit("auth", json!({ "loggedIn": auth.is_logged_in() }).to_string()),
         AppEvent::DeskAction(action) => Native::Emit("desk", json!({ "action": action }).to_string()),
@@ -778,6 +843,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // La boucle d'événements arrêtée, l'app se ferme : l'événement n'a plus de destinataire.
         let _ = fx_proxy.send_event(AppEvent::Fx(event));
     })?;
+    let plugins_proxy = proxy.clone();
+    let plugins_fx = fx.clone();
+    plugins::start(move |list, specs| {
+        plugins_fx.plugins(specs);
+        let _ = plugins_proxy.send_event(AppEvent::Plugins(list));
+    });
     let bridge = Bridge {
         auth: auth.clone(),
         apps,
@@ -863,6 +934,13 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
     let mut web_context = wry::WebContext::new(paths::web_data_dir());
     #[cfg(not(target_os = "macos"))]
     let web_builder = WebViewBuilder::new_with_web_context(&mut web_context);
+    // WebView2 garde par défaut un processus de rendu à part pour le cadre du SDK (isolation des sites) et un autre
+    // en réserve : environ 150 Mo pour une page qui ne charge que l'app et le lecteur Spotify.
+    #[cfg(windows)]
+    let web_builder = {
+        use wry::WebViewBuilderExtWindows;
+        web_builder.with_additional_browser_args(WEBVIEW2_ARGS)
+    };
     #[cfg(target_os = "macos")]
     let web_builder = WebViewBuilder::new();
     let webview = web_builder
@@ -916,6 +994,8 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
     #[cfg(any(target_os = "macos", windows))]
     let mut tray_state: Option<String> = None;
     let mini_url = format!("{ORIGIN}/mini.html");
+    #[cfg(windows)]
+    let mut memory_level = wry::MemoryUsageLevel::Normal;
     let mini_proxy = bridge.proxy.clone();
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1026,6 +1106,18 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
             } => {
                 if let WindowEvent::Focused(focused) = event {
                     toast.set_front(focused);
+                }
+                #[cfg(windows)]
+                {
+                    use wry::{MemoryUsageLevel, WebViewExtWindows};
+                    // Réduite, la fenêtre n'a rien à afficher : WebView2 peut rendre ses caches au système.
+                    let level = if window.is_minimized() { MemoryUsageLevel::Low } else { MemoryUsageLevel::Normal };
+                    if level != memory_level {
+                        memory_level = level;
+                        if let Err(error) = webview.set_memory_usage_level(level) {
+                            eprintln!("[webview] niveau mémoire : {error}");
+                        }
+                    }
                 }
                 window.set_title(APP_NAME);
                 if radio_login

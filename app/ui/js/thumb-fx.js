@@ -2,7 +2,8 @@
 // Le résultat est une image en mémoire, calculée une fois par (source, réglages) ; rien n'est écrit sur disque ni envoyé.
 const SOURCE_SIZE = 64;
 const OUTPUT_SIZE = 192;
-const MAX_CACHED = 300;
+// Chaque source garde un canevas de 192 px (≈ 150 Ko) : 300 entrées pesaient une quarantaine de Mo.
+const MAX_CACHED = 120;
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 const BAYER_SIDE = 4;
 const LUMA = [0.2126, 0.7152, 0.0722];

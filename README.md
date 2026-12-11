@@ -41,13 +41,12 @@
 | **Hors ligne partiel** | Les playlists déjà ouvertes s'affichent depuis le disque, puis se mettent à jour en glissant |
 | **Ressources** | Une page qui montre ce que l'app consomme réellement |
 | **iPhone et Apple Watch** | Dans un dépôt à part : [SpotiRust iPhone](https://github.com/Codealuxz/SpotiRust-iPhone), avec la reprise de la session du PC |
-| **SB'Music en secours** (facultatif) | Relié dans Réglages > Compte, il prend le relais quand Spotify bloque l'app ou ne joint plus son lecteur : le titre lancé est cherché et lu sur SB'Music |
 
 ## Version téléphone
 
 L'app iPhone (et sa version Apple Watch) vit dans son propre dépôt : [**SpotiRust iPhone**](https://github.com/Codealuxz/SpotiRust-iPhone). Elle se builde avec xtool ou Xcode, la marche à suivre est dans son README.
 
-Pas besoin de se reconnecter sur le téléphone : dans SpotiRust sur le PC, **Réglages > Compte > Exporter vers le téléphone** copie la session Spotify. Colle-la dans l'app iPhone, à la connexion. Si SB'Music est relié sur le PC, **Copier vers le téléphone** fait de même pour lui.
+Pas besoin de se reconnecter sur le téléphone : dans SpotiRust sur le PC, **Réglages > Compte > Exporter vers le téléphone** copie la session Spotify. Colle-la dans l'app iPhone, à la connexion.
 
 ## Comment c'est construit
 
@@ -176,7 +175,6 @@ Testé sur les versions 1.5.0 et 1.6.0.
 | Lecture, bibliothèque, paroles, Jam | Testé | Testé |
 | Effets sonores | Testé | Testé |
 | Pastille de titre | Testé | Testé |
-| SB'Music en secours (1.6.0) | À tester | À tester |
 
 ## Licence
 

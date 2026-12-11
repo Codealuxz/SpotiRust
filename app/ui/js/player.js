@@ -1,18 +1,17 @@
 import { request, log, send, on } from './bridge.js';
 import { get, put, post } from './api.js';
-import { backupAvailable, onBackup, playBackup, stopBackup, toggleBackup, nextBackup, previousBackup, seekBackup, setBackupVolume } from './sbm.js';
 import { recordListening } from './history.js';
 import { deviceName } from './device-name.js';
-import { effectiveRate, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
+import { effectiveRate, engineCarriesSound, subscribe as watchFx, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
 
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
 const INITIAL_VOLUME = 0.7;
 const VOLUME_STORAGE_KEY = 'spotirust.volume';
 const VINYL_BRAKE_SECONDS = 0.9;
-const VINYL_START_SECONDS = 0.6;
+const VINYL_START_SECONDS = 0.35;
 // Changement de titre en mode vinyle : le disque freine, l'aiguille se lève, le suivant repart.
-const RECORD_BRAKE_SECONDS = 0.55;
-const RECORD_START_SECONDS = 0.5;
+const RECORD_BRAKE_SECONDS = 0.3;
+const RECORD_START_SECONDS = 0.3;
 const RECORD_WAIT_MS = 3500;
 let spinTurn = 0;
 const TICK_INTERVAL_MS = 500;
@@ -110,6 +109,9 @@ const RECONNECT_TIMEOUT_MS = 8000;
 const RECONNECT_POLL_MS = 100;
 const RECONNECT_FAILED = 'Le lecteur a perdu la connexion à Spotify. Réessaie dans un instant.';
 const RECONNECT_ATTEMPTS = 4;
+// Le lecteur du SDK pèse plus de 100 Mo : en pause depuis ce temps, il est déchargé, puis rechargé à la reprise.
+const SLEEP_AFTER_MS = 5 * 60 * 1000;
+const SDK_FRAME_SELECTOR = 'iframe[src^="https://sdk.scdn.co/"]';
 const RECONNECT_BACKOFF_MS = 1500;
 const WATCHDOG_MS = 30000;
 const DEVICE_CHECK_MS = 120000;
@@ -176,6 +178,12 @@ const tickListeners = new Set();
 let sdkPlayer = null;
 let lastSync = 0;
 let needsActivation = false;
+let sleeping = false;
+// Commandes en cours : le lecteur n'est jamais déchargé sous leurs pieds.
+let commandsRunning = 0;
+const WAKE_TIMEOUT_MS = 20000;
+let waking = null;
+let pausedSince = null;
 let lastResumeSave = 0;
 
 function readStoredVolume() {
@@ -267,10 +275,34 @@ const SOURCE_SETTLE_MS = 300;
 const SOURCE_TRIPS_MAX = 3;
 const source = { offered: 1, gain: 1, turn: 0, trips: 0 };
 
+// Le son passé par le moteur arrive avec son retard (karaoké compris) : le volume d'écoute est alors appliqué
+// à la sortie du moteur, qui répond tout de suite ; le lecteur ne garde que les fondus et les coupures.
+let engineVolume = null;
+function playerShare(gain) {
+  const listening = toGain(state.volume);
+  const carried = engineCarriesSound();
+  const wanted = carried ? listening : 1;
+  if (wanted !== engineVolume) {
+    engineVolume = wanted;
+    send('fx_volume', { volume: wanted });
+  }
+  if (!carried) return gain;
+  return listening > 0 ? Math.min(1, gain / listening) : 1;
+}
+
 const sdkVolume = (gain) => {
-  setVinylVolume(gain);
-  return sdkPlayer.setVolume(gain * source.gain);
+  const share = playerShare(gain);
+  setVinylVolume(share);
+  return sdkPlayer.setVolume(share * source.gain);
 };
+
+let carriedBefore = false;
+watchFx(() => {
+  const carried = engineCarriesSound();
+  if (carried === carriedBefore) return;
+  carriedBefore = carried;
+  if (sdkPlayer) sdkVolume(mix.sentGain ?? toGain(state.volume)).catch((error) => log(`volume : changement de sortie refusé (${error.name})`));
+});
 
 async function armSource() {
   const turn = ++source.turn;
@@ -558,6 +590,10 @@ function cancelFade() {
 function followTrackChange() {
   const uri = state.track?.uri ?? null;
   if (uri === mix.trackUri) return;
+  if (playAskedAt !== null) {
+    log(`lecture : titre lancé en ${Math.round(performance.now() - playAskedAt)} ms`);
+    playAskedAt = null;
+  }
   const natural = Boolean(transitionMode()) && !mix.skipRequested;
   if (natural && (mix.stage === STAGE_SEALED || mix.stage === STAGE_AHEAD)) {
     mix.plan ??= planTransition(mix.trackUri);
@@ -779,6 +815,13 @@ function applySdkState(sdkState) {
     if (sdkState.paused) return;
     leaveRemote();
   }
+  // Le titre cliqué reste affiché tant que le lecteur annonce encore l'ancien.
+  if (sdkState && announced) {
+    const current = sdkState.track_window?.current_track;
+    const reached = current?.uri === announced.uri || current?.linked_from?.uri === announced.uri;
+    if (!reached && performance.now() < announced.until) return;
+    announced = null;
+  }
   state.pending = false;
   if (!sdkState) {
     state.track = null;
@@ -824,6 +867,26 @@ function applySdkState(sdkState) {
   notify();
 }
 
+// Spotify met 0,4 à 1 s à lancer un titre : la barre de lecture et la liste le montrent dès le clic.
+const ANNOUNCE_HOLD_MS = 4000;
+let announced = null;
+export function announce(track) {
+  if (!track?.uri || state.remote || state.backup || peek.active || !sdkPlayer) return;
+  announced = { uri: track.uri, until: performance.now() + ANNOUNCE_HOLD_MS };
+  state.track = { uri: track.uri, linkedUri: null, name: track.name, artists: track.artists ?? [], album: track.album ?? null };
+  state.position = 0;
+  state.paused = false;
+  if (track.duration_ms > 0) state.duration = track.duration_ms;
+  lastSync = performance.now();
+  notify();
+}
+
+function dropAnnounce() {
+  if (!announced) return;
+  announced = null;
+  if (lastSdk) applySdkState(lastSdk);
+}
+
 function onSdkState(sdkState) {
   lastSdk = sdkState;
   if (state.backup && !sdkState?.paused && sdkState) leaveBackup();
@@ -854,7 +917,7 @@ function attachPlayer() {
   const player = new window.Spotify.Player({
     name: playerName,
     getOAuthToken: provideToken,
-    volume: toGain(state.volume) * source.gain,
+    volume: playerShare(toGain(state.volume)) * source.gain,
     enableMediaSession: true,
   });
   const listen = (event, handler) => player.addListener(event, (payload) => {
@@ -906,6 +969,10 @@ function createPlayer(name) {
     const wall = Date.now();
     if (wall - lastWall > SLEEP_GAP_MS) checkDevice('réveil');
     lastWall = wall;
+    if (state.paused && !sleeping) {
+      pausedSince ??= now;
+      if (now - pausedSince > SLEEP_AFTER_MS) sleepPlayer();
+    } else if (!state.paused) pausedSince = null;
     if (state.paused || peek.active) return;
     if (!state.pending && !excerpts.active && !state.remote) recordListening(state.track, elapsed);
     if (!document.hidden) for (const listener of tickListeners) listener(state);
@@ -987,6 +1054,8 @@ async function waitReady(timeoutMs) {
 // D'abord une reconnexion simple, puis un lecteur neuf à chaque essai : l'ancien reste parfois muet pour de bon.
 let reconnecting = null;
 function reconnect(reason) {
+  // Un lecteur déchargé n'a plus de cadre à reconnecter : on le recharge, sinon la reconnexion attendrait sans fin.
+  if (sleeping) return wakePlayer();
   reconnecting ??= (async () => {
     log(`lecteur : ${reason}, reconnexion`);
     state.ready = false;
@@ -1005,7 +1074,7 @@ function reconnect(reason) {
         stale.disconnect();
         attachPlayer();
       }
-      await sdkPlayer.connect();
+      await Promise.race([sdkPlayer.connect(), sleep(RECONNECT_TIMEOUT_MS)]);
       if (await waitReady(RECONNECT_TIMEOUT_MS)) {
         log(`lecteur : reconnecté (essai ${attempt})`);
         return;
@@ -1020,15 +1089,61 @@ function reconnect(reason) {
   return reconnecting;
 }
 
+// Le lecteur déchargé n'a rien à reconnecter : il est rechargé à la prochaine commande.
+function sleepPlayer() {
+  if (sleeping || commandsRunning > 0 || !sdkPlayer || reconnecting || state.remote || state.backup || !state.paused || warm.active || peek.active || mix.stage) return;
+  sleeping = true;
+  log('lecteur : déchargé après 5 min de pause');
+  if (state.track) {
+    state.pending = true;
+    lastSdk = null;
+  }
+  state.ready = false;
+  state.deviceId = null;
+  sdkPlayer.disconnect();
+  // Le cadre porte tout le lecteur ; le script, rejoué au réveil, en recrée un neuf.
+  for (const frame of document.querySelectorAll(SDK_FRAME_SELECTOR)) frame.remove();
+  document.querySelector(`script[src="${SDK_URL}"]`)?.remove();
+  notify();
+}
+
+function wakePlayer() {
+  if (!sleeping) return Promise.resolve();
+  waking ??= new Promise((resolve, reject) => {
+    log('lecteur : rechargement');
+    window.onSpotifyWebPlaybackSDKReady = () => {
+      attachPlayer();
+      sdkPlayer.connect();
+      resolve();
+    };
+    const script = document.createElement('script');
+    script.src = SDK_URL;
+    script.addEventListener('error', () => reject(new Error('sdk_unreachable')), { once: true });
+    document.head.append(script);
+    setTimeout(() => reject(new Error('sdk_timeout')), WAKE_TIMEOUT_MS);
+  })
+    .then(() => waitReady(RECONNECT_TIMEOUT_MS))
+    .catch((error) => {
+      log(`lecteur : rechargement en échec (${error.message})`);
+      throw error;
+    })
+    .finally(() => {
+      sleeping = false;
+      waking = null;
+      pausedSince = null;
+    });
+  return waking;
+}
+
 function recover(reason) {
-  if (!sdkPlayer || !playerWanted || reconnecting) return;
+  if (!sdkPlayer || !playerWanted || reconnecting || sleeping) return;
   reconnect(reason).catch(() => {});
 }
 
 // Spotify garde la liste des appareils vivants : si le nôtre n'y est plus, le lecteur est reconnecté avant le prochain clic.
 let checkingDevice = false;
 async function checkDevice(reason) {
-  if (!sdkPlayer || !playerWanted || reconnecting || checkingDevice) return;
+  if (!sdkPlayer || !playerWanted || reconnecting || checkingDevice || sleeping) return;
   if (!state.ready || !state.deviceId) {
     recover(reason);
     return;
@@ -1046,14 +1161,20 @@ async function checkDevice(reason) {
 }
 
 async function withDevice(run) {
-  if (reconnecting) await reconnecting;
-  else if (sdkPlayer && !state.deviceId && !(await waitReady(RECONNECT_TIMEOUT_MS))) await reconnect('lecteur absent');
+  commandsRunning += 1;
   try {
-    return await run(requireDevice());
-  } catch (error) {
-    if (!sdkPlayer || !isDeviceLost(error)) throw error;
-    await reconnect('appareil perdu');
-    return run(requireDevice());
+    if (sleeping) await wakePlayer();
+    if (reconnecting) await reconnecting;
+    else if (sdkPlayer && !state.deviceId && !(await waitReady(RECONNECT_TIMEOUT_MS))) await reconnect('lecteur absent');
+    try {
+      return await run(requireDevice());
+    } catch (error) {
+      if (!sdkPlayer || !isDeviceLost(error)) throw error;
+      await reconnect('appareil perdu');
+      return run(requireDevice());
+    }
+  } finally {
+    commandsRunning -= 1;
   }
 }
 
@@ -1180,6 +1301,34 @@ function visibleUris() {
   return [...new Set([...document.querySelectorAll('.track[data-uri]')].map((row) => row.dataset.uri))];
 }
 
+// Lecture de secours fournie par un plugin (SB'Music) : sans plugin, Spotify reste seul et rien ne change.
+let fallback = null;
+
+const fallbackCall = (method, ...args) => (fallback && typeof fallback[method] === 'function' ? fallback[method](...args) : undefined);
+
+export function registerFallback(provider) {
+  if (!provider || typeof provider.play !== 'function') throw new Error('secours : il faut au moins une fonction play');
+  if (fallback) leaveBackup();
+  fallback = provider;
+  provider.onState?.(applyFallbackState);
+  return () => {
+    if (fallback !== provider) return;
+    leaveBackup();
+    fallback = null;
+    notify();
+  };
+}
+
+async function backupAvailable() {
+  if (!fallback) return false;
+  try {
+    return Boolean(await (fallback.available?.() ?? true));
+  } catch (error) {
+    log(`secours : état illisible (${error.message})`);
+    return false;
+  }
+}
+
 async function startBackup({ uris, offsetUri, offsetIndex, positionMs }) {
   if (!(await backupAvailable())) return false;
   let list = uris ?? visibleUris();
@@ -1188,13 +1337,13 @@ async function startBackup({ uris, offsetUri, offsetIndex, positionMs }) {
     list = [offsetUri];
     index = 0;
   }
-  setBackupVolume(toGain(state.volume));
+  fallbackCall('setVolume', toGain(state.volume));
   if (sdkPlayer && lastSdk && !lastSdk.paused) sdkPlayer.pause().catch(() => {});
-  const started = await playBackup(list, index, positionMs ?? 0);
+  const started = await fallback.play(list, index, positionMs ?? 0);
   if (started) {
     state.backup = true;
     state.pending = false;
-    log('lecture de secours via SB’Music');
+    log('lecture de secours lancée');
   }
   return started;
 }
@@ -1202,10 +1351,10 @@ async function startBackup({ uris, offsetUri, offsetIndex, positionMs }) {
 function leaveBackup() {
   if (!state.backup) return;
   state.backup = false;
-  stopBackup();
+  fallbackCall('stop');
 }
 
-onBackup(({ track, paused, position, duration }) => {
+function applyFallbackState({ track, paused, position, duration }) {
   if (!state.backup) return;
   state.track = track && { uri: track.uri, linkedUri: null, name: track.name, artists: track.artists, album: track.album };
   state.nextTrack = null;
@@ -1214,7 +1363,7 @@ onBackup(({ track, paused, position, duration }) => {
   state.duration = duration;
   lastSync = performance.now();
   notify();
-});
+}
 
 export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
   // Un autre appareil joue : le titre choisi part sur lui, comme depuis l'app Spotify.
@@ -1225,6 +1374,7 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
     remoteHoldUntil = performance.now() + REMOTE_HOLD_MS;
   }
   for (const listener of playRequests) listener(contextUri);
+  playAskedAt = performance.now();
   mix.skipRequested = true;
   // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
   peek.overridden = peek.active;
@@ -1242,6 +1392,7 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
     else await changeRecord(() => send(body));
     if (!target) leaveBackup();
   } catch (error) {
+    dropAnnounce();
     log(`lecture refusée : ${error.status ?? error.name} ${error.message ?? ''}`.trim());
     if (!target && backupWorthy(error) && (await startBackup({ uris, offsetUri, offsetIndex, positionMs }))) return;
     // L'autre appareil n'est plus joignable : le titre est joué ici.
@@ -1589,13 +1740,14 @@ async function changeRecord(change) {
   const spinning = vinylSpins() && !transitionMode() && sdkPlayer && lastSdk && !lastSdk.paused && !peek.active && !state.pending && before;
   if (!spinning) return change();
   const turn = ++spinTurn;
-  await spinVinyl(false, RECORD_BRAKE_SECONDS);
-  if (turn !== spinTurn) return change();
+  // Le disque freine pendant que la demande part : le titre choisi n'attend pas la fin du freinage.
+  const braking = spinVinyl(false, RECORD_BRAKE_SECONDS).catch(() => null);
   try {
     await change();
     // Même titre relancé ou lecteur lent : la platine repart quand même au bout du délai.
     await waitForState((sdkState) => !sdkState.paused && Boolean(currentOf(sdkState)?.uri) && currentOf(sdkState).uri !== before, RECORD_WAIT_MS).catch(() => null);
   } finally {
+    await braking;
     if (turn === spinTurn) spinVinyl(true, RECORD_START_SECONDS);
   }
 }
@@ -1633,7 +1785,7 @@ export async function toggle() {
     return;
   }
   if (state.backup) {
-    await toggleBackup();
+    await fallbackCall('toggle');
     return;
   }
   activateIfNeeded();
@@ -1684,6 +1836,7 @@ export async function holdPlayback(change) {
 }
 
 let wentBackAt = -Infinity;
+let playAskedAt = null;
 
 export function wentBack() {
   return trail.back;
@@ -1692,7 +1845,7 @@ export function wentBack() {
 export async function next() {
   if (peek.active) return;
   if (state.backup) {
-    await nextBackup();
+    await fallbackCall('next');
     return;
   }
   if (state.remote) {
@@ -1716,7 +1869,7 @@ export function interceptPrevious(handler) {
 export async function previous() {
   if (peek.active) return;
   if (state.backup) {
-    await previousBackup();
+    await fallbackCall('previous');
     return;
   }
   if (state.remote) {
@@ -1746,7 +1899,7 @@ export async function seek(milliseconds) {
     return;
   }
   if (state.backup) {
-    seekBackup(milliseconds);
+    fallbackCall('seek', milliseconds);
     return;
   }
   if (!sdkPlayer || peek.active) return;
@@ -1767,7 +1920,7 @@ export async function setVolume(volume) {
   localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
   notify();
   if (mix.fade < 1) cancelFade();
-  setBackupVolume(toGain(state.volume));
+  fallbackCall('setVolume', toGain(state.volume));
   if (mix.muted) return;
   mix.sentGain = toGain(state.volume);
   if (sdkPlayer) await sdkVolume(mix.sentGain);

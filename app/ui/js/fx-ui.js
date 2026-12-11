@@ -15,8 +15,8 @@ import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHap
 import { openDialog, openMenu, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
-import { sbmState, setSbmApp, setSbmBackup, loginSbm, logoutSbm, exportSbm } from './sbm.js';
 import { IS_LINUX, IS_MAC, THIS_DEVICE } from './platform.js';
+import { listPlugins, onPluginsChange, setPluginEnabled, setPluginParam, resetPluginParams, pluginsFolder, pluginSettingsPages, openPluginsSettings, setPluginOrder, storeList, storeInstall, storeRemove } from './plugins.js';
 import { listenbrainzState, askListenbrainzLink, logoutListenbrainz, readListenbrainzPrefs, writeListenbrainzPrefs, syncListenbrainz, forgetListenbrainzHistory, listenbrainzHistorySize, listenbrainzSyncedAt, problemText, lovedStats, listenbrainzRecommendations, openListenbrainzPlaylist } from './listenbrainz.js';
 import { readDeskPrefs, writeDeskPrefs, GLOBAL_SHORTCUTS, GLOBAL_PREFIX } from './desk.js';
 import { SHORTCUTS, FIXED_SHORTCUTS, comboOf, comboFor, keysOf, assign, clear as clearShortcut, resetAll, isCustom } from './shortcuts.js';
@@ -794,38 +794,244 @@ function fadeControl() {
     mixLengths.show(player.getMixFade());
     setLocked([...mixLengths.node.children], !mix);
   }
-  player.subscribe(show);
-  show();
-  return {
-    node: el('div', { class: 'settings-stack' }, [
-      section('Fondu enchaîné', [switchRow({ node: crossfade }, 'Sur les toutes dernières secondes, le volume baisse et le titre suivant remonte aussitôt. Rien d’autre ne change : ni vitesse, ni tonalité, ni intro sautée.'), crossLengths.node, paused]),
-      section('Mix', [switchRow({ node: mixToggle }, 'Enchaînements façon DJ : intro sautée, tempo calé, effets de transition. C’est le bouton Mix de la barre de lecture ; il remplace le fondu enchaîné tant qu’il est actif.'), mixLengths.node], { hint: 'Auto tire une durée différente à chaque titre.' }),
-    ]),
-    sync: show,
-  };
+  const node = el('div', { class: 'settings-stack' }, [
+    section('Fondu enchaîné', [switchRow({ node: crossfade }, 'Sur les toutes dernières secondes, le volume baisse et le titre suivant remonte aussitôt. Rien d’autre ne change : ni vitesse, ni tonalité, ni intro sautée.'), crossLengths.node, paused]),
+    section('Mix', [switchRow({ node: mixToggle }, 'Enchaînements façon DJ : intro sautée, tempo calé, effets de transition. C’est le bouton Mix de la barre de lecture ; il remplace le fondu enchaîné tant qu’il est actif.'), mixLengths.node], { hint: 'Auto tire une durée différente à chaque titre.' }),
+  ]);
+  // Les Paramètres fermés, l'abonnement se défait : sinon il retient toutes leurs pages à chaque visite.
+  let mounted = false;
+  const stop = player.subscribe(() => {
+    if (mounted && !node.isConnected) {
+      stop?.();
+      return;
+    }
+    mounted = mounted || node.isConnected;
+    show();
+  });
+  return { node, sync: show };
+}
+
+/* Widgets de la page Effets : chaque carte se déplace par sa poignée, l'ordre est gardé. */
+const LAYOUT_STORAGE_KEY = 'spotirust.fx-layout';
+const WIDGET_MOVE_MS = 260;
+const PLUGIN_WIDGET_PREFIX = 'plugin:';
+
+function readLayout() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) ?? '[]');
+    return Array.isArray(stored) ? stored.filter((key) => typeof key === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function widgetGrip(label) {
+  return el('button', { class: 'widget-grip', attrs: { type: 'button', 'aria-label': `Déplacer ${label}`, title: 'Glisser pour déplacer' } }, [icon('grip', 15)]);
+}
+
+function asWidget(node, key, label) {
+  node.dataset.widget = key;
+  node.classList.add('fx-widget');
+  node.querySelector('.settings-section-head')?.append(widgetGrip(label));
+  return node;
+}
+
+// Les autres cartes glissent de leur ancienne place à la nouvelle (technique FLIP).
+function moveAnimated(grid, change) {
+  const before = new Map([...grid.children].map((child) => [child, child.getBoundingClientRect()]));
+  change();
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  for (const child of grid.children) {
+    const old = before.get(child);
+    if (!old || child.classList.contains('is-dragging')) continue;
+    const now = child.getBoundingClientRect();
+    const dx = old.left - now.left;
+    const dy = old.top - now.top;
+    if (dx || dy) child.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: WIDGET_MOVE_MS, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+  }
+}
+
+function sortableWidgets(grid, onOrder) {
+  const state = { dragging: null };
+  const order = () => [...grid.querySelectorAll(':scope > [data-widget]')].map((node) => node.dataset.widget);
+
+  function place(widget, target, after) {
+    if (!target || target === widget) return;
+    moveAnimated(grid, () => target[after ? 'after' : 'before'](widget));
+  }
+
+  // Positions de mise en page (offset*), insensibles aux animations en cours : sinon les cartes qui glissent
+  // passent sous le curseur et la carte saisie fait des allers-retours.
+  const spot = (node) => ({ left: node.offsetLeft, top: node.offsetTop, right: node.offsetLeft + node.offsetWidth, bottom: node.offsetTop + node.offsetHeight });
+
+  grid.addEventListener('pointerdown', (event) => {
+    const grip = event.target.closest('.widget-grip');
+    if (!grip || event.button !== 0) return;
+    const widget = grip.closest('[data-widget]');
+    event.preventDefault();
+    grip.setPointerCapture(event.pointerId);
+    const home = spot(widget);
+    state.dragging = { widget, grip, startX: event.clientX, startY: event.clientY, left: home.left, top: home.top, x: event.clientX, y: event.clientY, frame: 0, lastTarget: null };
+    widget.classList.add('is-dragging');
+    grid.classList.add('is-sorting');
+  });
+
+  function step() {
+    const drag = state.dragging;
+    if (!drag) return;
+    drag.frame = 0;
+    const { widget } = drag;
+    const box = grid.getBoundingClientRect();
+    const x = drag.x - box.left + grid.scrollLeft;
+    const y = drag.y - box.top + grid.scrollTop;
+    const inside = (rect) => x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    if (drag.lastTarget && !inside(spot(drag.lastTarget))) drag.lastTarget = null;
+    const target = [...grid.children].find((child) => child !== widget && child.dataset.widget && child !== drag.lastTarget && inside(spot(child)));
+    if (target) {
+      const children = [...grid.children];
+      place(widget, target, children.indexOf(target) > children.indexOf(widget));
+      drag.lastTarget = target;
+    }
+    const home = spot(widget);
+    widget.style.transform = `translate(${drag.x - drag.startX + drag.left - home.left}px, ${drag.y - drag.startY + drag.top - home.top}px) scale(1.02)`;
+  }
+
+  grid.addEventListener('pointermove', (event) => {
+    const drag = state.dragging;
+    if (!drag) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    drag.frame ||= requestAnimationFrame(step);
+  });
+
+  function drop() {
+    const drag = state.dragging;
+    if (!drag) return;
+    state.dragging = null;
+    if (drag.frame) cancelAnimationFrame(drag.frame);
+    const { widget } = drag;
+    const from = widget.style.transform;
+    widget.style.transform = '';
+    widget.classList.remove('is-dragging');
+    grid.classList.remove('is-sorting');
+    if (from && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      widget.animate([{ transform: from }, { transform: 'none' }], { duration: WIDGET_MOVE_MS, easing: 'cubic-bezier(0.34, 1.56, 0.64, 1)' });
+    }
+    onOrder(order());
+  }
+  grid.addEventListener('pointerup', drop);
+  grid.addEventListener('pointercancel', drop);
+
+  grid.addEventListener('keydown', (event) => {
+    const grip = event.target.closest('.widget-grip');
+    if (!grip) return;
+    const widget = grip.closest('[data-widget]');
+    const step = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const siblings = [...grid.querySelectorAll(':scope > [data-widget]')];
+    const target = siblings[siblings.indexOf(widget) + step];
+    place(widget, target, step > 0);
+    grip.focus();
+    onOrder(order());
+  });
+
+  return { isDragging: () => state.dragging !== null };
+}
+
+function pluginWidget(plugin) {
+  const params = plugin.effect.params.map((param, index) => {
+    const control = pluginParamControl(plugin, param, index);
+    return param.hint ? el('div', { class: 'plugin-param' }, [control, el('p', { class: 'settings-hint', text: param.hint })]) : control;
+  });
+  const node = section(plugin.name, params.length ? params : [el('p', { class: 'settings-hint', text: 'Cet effet n’a pas de réglage.' })], { audio: true, hint: plugin.description || null, className: 'fx-unit fx-plugin' });
+  const head = node.querySelector('.settings-section-head');
+  head.prepend(icon('sparkle', 17));
+  head.querySelector('.section-title').after(el('span', { class: 'plugin-tag', text: 'Plugin' }));
+  return asWidget(node, `${PLUGIN_WIDGET_PREFIX}${plugin.id}`, plugin.name);
 }
 
 function effectsPage() {
   const speed = sliderControl(SPEED_KEY);
   const controls = [speed];
-  const cards = MODULES.map(({ title, hint, iconName, keys }) => {
+  const builtIn = MODULES.map(({ title, hint, iconName, keys }) => {
     if (keys.includes('karaoke')) {
       const card = karaokeCard({ title, hint, iconName });
       controls.push(card);
-      return card.node;
+      return asWidget(card.node, `fx:${title}`, title);
     }
     const sliders = keys.map(sliderControl);
     controls.push(...sliders);
     const node = section(title, sliders.map((slider) => slider.node), { audio: true, hint, className: 'fx-unit' });
     node.querySelector('.settings-section-head').prepend(icon(iconName, 17));
-    controls.push({ sync: (settings, status) => node.classList.toggle('is-blocked', isBlocked(status)) });
-    return node;
+    return asWidget(node, `fx:${title}`, title);
+  });
+  const grid = el('div', { class: 'settings-stack is-grid fx-widgets' });
+  const addTile = pressable('fx-add-widget', [icon('plus', 18), el('span', { text: 'Ajouter des effets de plugins' })], openPluginsSettings);
+  let lastStatus = null;
+  let pendingPlugins = null;
+
+  function arrange(widgets) {
+    const layout = readLayout();
+    const rank = (node) => {
+      const index = layout.indexOf(node.dataset.widget);
+      return index < 0 ? layout.length + widgets.indexOf(node) : index;
+    };
+    grid.replaceChildren(...[...widgets].sort((a, b) => rank(a) - rank(b)), addTile);
+    if (lastStatus) paintBlocked(lastStatus);
+  }
+
+  function paintBlocked(status) {
+    for (const node of grid.querySelectorAll('.fx-unit:not(.fx-karaoke)')) node.classList.toggle('is-blocked', isBlocked(status));
+  }
+
+  function pluginWidgets(plugins) {
+    return plugins.filter((plugin) => plugin.enabled && plugin.effect && !plugin.error).map(pluginWidget);
+  }
+
+  const sortable = sortableWidgets(grid, (order) => {
+    localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(order));
+    setPluginOrder(order.filter((key) => key.startsWith(PLUGIN_WIDGET_PREFIX)).map((key) => key.slice(PLUGIN_WIDGET_PREFIX.length)));
+  });
+
+  function refreshPlugins(plugins) {
+    if (sortable.isDragging()) {
+      pendingPlugins = plugins;
+      return;
+    }
+    pendingPlugins = null;
+    arrange([...builtIn, ...pluginWidgets(plugins)]);
+  }
+
+  arrange([...builtIn, ...pluginWidgets(listPlugins())]);
+  let shown = false;
+  const stop = onPluginsChange((plugins) => {
+    if (shown && !grid.isConnected) {
+      stop();
+      return;
+    }
+    refreshPlugins(plugins);
+  });
+  grid.addEventListener('pointerup', () => {
+    if (pendingPlugins) refreshPlugins(pendingPlugins);
+  });
+  controls.push({
+    sync: (settings, status) => {
+      lastStatus = status;
+      paintBlocked(status);
+    },
   });
   const band = mixBand();
   controls.push(band);
   const speedBar = el('section', { class: 'settings-section fx-speed-bar' }, [speed.node]);
   const resetAll = resetButton('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: 'Tout réinitialiser' })]);
-  return { ...combine(el('div', { class: 'fx-effects' }, [speedBar, el('div', { class: 'settings-stack is-grid' }, cards), band.node]), controls), headAction: resetAll };
+  return {
+    ...combine(el('div', { class: 'fx-effects' }, [speedBar, grid, band.node]), controls),
+    headAction: resetAll,
+    onShow() {
+      shown = true;
+    },
+  };
 }
 
 const KARAOKE_COST = 'Le modèle tourne sur la carte graphique : compte environ 1,5 Go de mémoire en plus, un processeur plus chargé, et un son qui arrive avec une seconde de retard environ.';
@@ -1342,118 +1548,9 @@ function accountPage(onLogout, profile) {
     node: el('div', { class: 'settings-stack' }, [
       section('Compte Spotify', [el('div', { class: 'profile' }, [avatar, el('div', { class: 'profile-text' }, [name, mail])]), facts], { className: 'is-profile' }),
       section('Exporter la session', [exporter], { hint: 'Copie de quoi connecter SpotiRust sur iPhone sans repasser par Spotify : colle-le dans l’app du téléphone, à la connexion.' }),
-      sbmSection(),
       section('Déconnexion', [logout], { hint: `Efface la session de ${THIS_DEVICE}. Tes playlists, tes mix et tes réglages restent en place.` }),
     ]),
   };
-}
-
-const SBM_DASHBOARD = 'sb-music.com';
-const SBM_POLL_MS = 2000;
-const SBM_POLL_LIMIT_MS = 180000;
-
-// SB'Music reste facultatif : sans lui, rien ne change. Relié, il prend le relais quand Spotify refuse de lancer un titre.
-function sbmSection() {
-  const status = el('p', { class: 'settings-hint', text: 'Chargement…' });
-  const body = el('div', { class: 'sbm-body' });
-  let polling = null;
-
-  async function render(fresh = true) {
-    const state = await sbmState(fresh).catch(() => null);
-    if (!state) {
-      status.textContent = 'État de SB’Music illisible.';
-      return;
-    }
-    if (!state.clientId || !state.hasSecret) {
-      status.textContent = `Facultatif. Crée une app sur ${SBM_DASHBOARD} (ou reprends celle de l’iPhone), ajoute l’adresse de retour ci-dessous, puis colle son Client ID et son secret.`;
-      const redirect = pressable('fx-ghost', [icon('copy', 16), el('span', { text: state.redirectUri })], () => {
-        writeClipboard(state.redirectUri).then(() => notify('Adresse de retour copiée'), () => notify('Copie impossible'));
-      });
-      body.replaceChildren(redirect, pressable('fx-ghost', [icon('link', 16), el('span', { text: 'Renseigner l’app SB’Music' })], () => askApp(state)));
-      return;
-    }
-    if (!state.connected) {
-      status.textContent = 'App renseignée. Connecte ton compte SB’Music : la page s’ouvre dans ton navigateur.';
-      body.replaceChildren(
-        pressable('fx-ghost', [icon('link', 16), el('span', { text: 'Se connecter à SB’Music' })], connect),
-        pressable('fx-ghost', [icon('edit', 16), el('span', { text: 'Changer d’app' })], () => askApp(state)),
-      );
-      return;
-    }
-    status.textContent = 'Connecté. Quand Spotify bloque l’app ou ne joint plus son lecteur, le titre lancé est cherché et lu sur SB’Music.';
-    const backupSwitch = switchNode('Prendre le relais quand Spotify ne répond plus', async () => {
-      const reply = await setSbmBackup(!state.backup);
-      if (reply?.error) notify(reply.error);
-      render(false);
-    });
-    backupSwitch.setAttribute('aria-checked', String(state.backup));
-    body.replaceChildren(
-      backupSwitch,
-      pressable('fx-ghost', [icon('copy', 16), el('span', { text: 'Copier vers le téléphone' })], copyToPhone),
-      pressable('fx-ghost is-danger', [icon('logout', 16), el('span', { text: 'Déconnecter SB’Music' })], async () => {
-        await logoutSbm();
-        render(false);
-      }),
-    );
-  }
-
-  async function askApp(state) {
-    const values = await openDialog({
-      title: 'App SB’Music',
-      message: `Dans le tableau de bord de ${SBM_DASHBOARD}, l’adresse de retour ${state.redirectUri} doit être ajoutée à l’app. Le secret reste dans le coffre à mots de passe de cet appareil.`,
-      confirmLabel: 'Enregistrer',
-      fields: [
-        { name: 'clientId', label: 'Client ID', value: state.clientId ?? '', maxLength: CLIENT_ID_LENGTH, required: true },
-        { name: 'secret', label: state.hasSecret ? 'Client secret (vide : garder l’actuel)' : 'Client secret', value: '', maxLength: 200, required: !state.hasSecret, secret: true },
-      ],
-    });
-    if (!values) return;
-    const reply = await setSbmApp(values.clientId, values.secret);
-    if (reply?.error) notify(reply.error);
-    render(false);
-  }
-
-  async function connect() {
-    const reply = await loginSbm();
-    if (reply?.error) {
-      notify(reply.error);
-      return;
-    }
-    status.textContent = 'Termine la connexion dans ton navigateur…';
-    clearInterval(polling);
-    const startedAt = Date.now();
-    polling = setInterval(async () => {
-      const state = await sbmState(true).catch(() => null);
-      if (state?.connected || Date.now() - startedAt > SBM_POLL_LIMIT_MS || !status.isConnected) {
-        clearInterval(polling);
-        if (status.isConnected) render(false);
-        if (state?.connected) notify('SB’Music connecté');
-      }
-    }, SBM_POLL_MS);
-  }
-
-  async function copyToPhone() {
-    const confirmed = await openDialog({
-      title: 'Copier SB’Music vers le téléphone ?',
-      message: 'Le texte copié donne accès à ton compte SB’Music et contient le secret de l’app : ne le colle que dans SpotiRust sur ton téléphone, à la connexion.',
-      confirmLabel: 'Copier',
-    });
-    if (!confirmed) return;
-    const reply = await exportSbm();
-    if (reply?.error || !reply?.sbm?.refreshToken) {
-      notify(reply?.error ?? 'Export impossible');
-      return;
-    }
-    try {
-      await writeClipboard(JSON.stringify(reply));
-      notify('SB’Music copié : colle-le dans SpotiRust sur ton téléphone');
-    } catch {
-      notify('Copie impossible');
-    }
-  }
-
-  render(false);
-  return section('SB’Music en secours', [status, body]);
 }
 
 async function exportSession() {
@@ -1903,6 +2000,273 @@ function svg(tag, attrs = {}, children = []) {
   for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
   node.append(...children);
   return node;
+}
+
+const PLUGIN_TEXTS = {
+  folder: 'Ouvrir le dossier',
+  empty: 'Aucun plugin installé',
+  emptyHint: 'Un plugin est un dossier posé dans le dossier des plugins, avec un plugin.json. Le guide complet est dans docs/plugins du dépôt SpotiRust : effets audio en Rust, boutons et pages en JavaScript.',
+  effect: 'Effet audio',
+  script: 'Interface',
+  engineOff: 'Le traitement audio est coupé : l’effet ne s’entendra qu’une fois activé dans Son › Lecture.',
+  reset: 'Réglages d’origine',
+  sandbox: 'Les effets audio tournent isolés : ils ne voient que le son. Un script d’interface, lui, a les mêmes droits que SpotiRust : n’installe que ceux dont tu connais l’auteur.',
+};
+const PLUGIN_SLIDER_STEPS = 200;
+
+function formatPluginValue(param, value) {
+  const digits = param.step >= 1 || Math.abs(value) >= 100 ? 0 : Math.abs(value) >= 10 ? 1 : 2;
+  const text = value.toLocaleString('fr-FR', { maximumFractionDigits: digits });
+  return param.unit ? `${text} ${param.unit}` : text;
+}
+
+// Un réglage logarithmique se glisse en proportion (de 20 Hz à 20 kHz, chaque octave a la même place).
+function pluginParamControl(plugin, param, index) {
+  const value = plugin.effect.values[index];
+  const send = (next) => setPluginParam(plugin.id, index, next);
+  if (param.kind === 'toggle') {
+    const node = pressable('fx-switch', [
+      el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+      el('span', { class: 'fx-switch-label', text: param.name }),
+    ], () => {
+      const on = node.getAttribute('aria-checked') !== 'true';
+      node.setAttribute('aria-checked', String(on));
+      send(on ? 1 : 0);
+    }, { role: 'switch', 'aria-checked': String(value >= 0.5) });
+    return node;
+  }
+  if (param.kind === 'choice') {
+    const choice = choiceRow(param.name, param.options.map((label, id) => ({ id, label })), (id) => {
+      choice.show(id);
+      send(id);
+    });
+    choice.show(Math.round(value));
+    return el('div', { class: 'plugin-choice' }, [el('span', { class: 'dial-label', text: param.name }), choice.node]);
+  }
+  const logarithmic = param.log && param.min > 0;
+  const toPosition = (raw) => (logarithmic ? Math.log(raw / param.min) / Math.log(param.max / param.min) : raw);
+  const fromPosition = (position) => (logarithmic ? param.min * (param.max / param.min) ** position : position);
+  const snap = (raw) => (param.step > 0 ? Math.round(raw / param.step) * param.step : raw);
+  const slider = createSlider({
+    label: param.name,
+    min: logarithmic ? 0 : param.min,
+    max: logarithmic ? 1 : param.max,
+    neutral: toPosition(param.default),
+    step: logarithmic ? 1 / PLUGIN_SLIDER_STEPS : param.step > 0 ? param.step : (param.max - param.min) / PLUGIN_SLIDER_STEPS,
+    format: (position) => formatPluginValue(param, snap(fromPosition(position))),
+    onChange: (position) => send(snap(fromPosition(position))),
+  });
+  slider.set(toPosition(value));
+  return slider.node;
+}
+
+function pluginCard(plugin, engineOn) {
+  const problem = plugin.error ?? plugin.scriptError ?? null;
+  const toggle = pressable('fx-switch', [
+    el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
+    el('span', { class: 'fx-switch-label', text: plugin.enabled ? 'Activé' : 'Désactivé' }),
+  ], () => setPluginEnabled(plugin.id, !plugin.enabled), { role: 'switch', 'aria-checked': String(plugin.enabled), 'aria-label': `Activer ${plugin.name}` });
+  const tags = [plugin.effect ? PLUGIN_TEXTS.effect : null, plugin.script ? PLUGIN_TEXTS.script : null].filter(Boolean);
+  const pages = plugin.enabled ? pluginSettingsPages().filter((page) => page.plugin === plugin.id) : [];
+  const params = pages.some((page) => page.replacesControls) ? [] : plugin.effect?.params ?? [];
+  const controls = plugin.enabled && params.length
+    ? el('div', { class: 'plugin-params' }, [
+        ...params.map((param, index) => {
+          const control = pluginParamControl(plugin, param, index);
+          return param.hint ? el('div', { class: 'plugin-param' }, [control, el('p', { class: 'settings-hint', text: param.hint })]) : control;
+        }),
+        pressable('fx-ghost fx-reset', [icon('reset', 15), el('span', { text: PLUGIN_TEXTS.reset })], () => resetPluginParams(plugin.id)),
+      ])
+    : null;
+  const custom = pages.length ? el('div', { class: 'plugin-params plugin-custom' }, pages.map(pluginInlinePage)) : null;
+  const byline = [plugin.version && `v${plugin.version}`, plugin.author].filter(Boolean).join(' · ');
+  return el('article', { class: `plugin-card${plugin.enabled ? ' is-on' : ''}${problem ? ' has-problem' : ''}` }, [
+    el('header', { class: 'plugin-card-head' }, [
+      el('div', { class: 'plugin-card-title' }, [
+        el('h3', { text: plugin.name }),
+        el('span', { class: 'plugin-card-byline', text: byline }),
+      ]),
+      toggle,
+    ]),
+    plugin.description ? el('p', { class: 'plugin-card-text', text: plugin.description }) : null,
+    tags.length ? el('div', { class: 'plugin-tags' }, tags.map((tag) => el('span', { class: 'plugin-tag', text: tag }))) : null,
+    problem ? el('p', { class: 'plugin-problem', attrs: { role: 'alert' } }, [icon('alert', 14), el('span', { text: problem })]) : null,
+    plugin.enabled && plugin.effect && !engineOn ? el('p', { class: 'settings-hint', text: PLUGIN_TEXTS.engineOff }) : null,
+    controls,
+    custom,
+  ]);
+}
+
+// Les réglages qu'un script déclare s'affichent sous sa carte, là où on les cherche.
+function pluginInlinePage(page) {
+  const node = el('div', { class: 'plugin-page', attrs: { 'data-plugin': page.plugin } });
+  try {
+    page.render?.(node);
+  } catch (error) {
+    console.error(`[plugin ${page.plugin}]`, error);
+    node.replaceChildren(el('p', { class: 'plugin-problem' }, [icon('alert', 14), el('span', { text: String(error?.message ?? error) })]));
+  }
+  return node;
+}
+
+function pluginsPage() {
+  const list = el('div', { class: 'plugin-list' });
+  let engineOn = getSettings().engine;
+  let shown = false;
+
+  function render(plugins) {
+    if (!plugins.length) {
+      list.replaceChildren(el('div', { class: 'plugin-empty' }, [
+        el('h3', { text: PLUGIN_TEXTS.empty }),
+        el('p', { class: 'settings-hint', text: PLUGIN_TEXTS.emptyHint }),
+        pressable('fx-ghost', [icon('folder', 15), el('span', { text: PLUGIN_TEXTS.folder })], pluginsFolder),
+      ]));
+      return;
+    }
+    list.replaceChildren(...plugins.map((plugin, index) => {
+      const card = pluginCard(plugin, engineOn);
+      card.style.setProperty('--index', index);
+      return card;
+    }));
+  }
+
+  const stop = onPluginsChange((plugins) => {
+    if (shown && !list.isConnected) {
+      stop();
+      return;
+    }
+    render(plugins);
+  });
+  render(listPlugins());
+  return {
+    node: el('div', { class: 'settings-stack' }, [list, el('p', { class: 'settings-hint plugin-sandbox', text: PLUGIN_TEXTS.sandbox })]),
+    headAction: pressable('fx-ghost', [icon('folder', 15), el('span', { text: PLUGIN_TEXTS.folder })], pluginsFolder),
+    onShow() {
+      shown = true;
+    },
+    sync(settings) {
+      if (settings.engine === engineOn) return;
+      engineOn = settings.engine;
+      render(listPlugins());
+    },
+  };
+}
+
+const STORE_TEXTS = {
+  search: 'Chercher un plugin',
+  all: 'Tous',
+  loading: 'Chargement du catalogue…',
+  empty: 'Aucun plugin ne correspond.',
+  install: 'Installer',
+  update: 'Mettre à jour',
+  installed: 'Installé',
+  remove: 'Désinstaller',
+  refresh: 'Actualiser',
+  contribute: 'Ton plugin a sa place ici : une pull request sur le dépôt SpotiRust-Plugins suffit. La CI le vérifie, le compile et le publie.',
+};
+const STORE_KINDS = [['effet', 'Effets audio'], ['interface', 'Interface']];
+
+function storeCard(item, onAction) {
+  const busy = el('span', { class: 'store-busy', attrs: { 'aria-hidden': 'true' } });
+  const outdated = item.installed && item.installed !== item.version;
+  const primary = !item.installed
+    ? pressable('button store-action', [icon('download', 15), el('span', { text: STORE_TEXTS.install })], () => onAction('install', item))
+    : outdated
+      ? pressable('button store-action', [icon('download', 15), el('span', { text: `${STORE_TEXTS.update} (${item.version})` })], () => onAction('install', item))
+      : el('span', { class: 'store-installed' }, [icon('check', 14), el('span', { text: STORE_TEXTS.installed })]);
+  const remove = item.installed && item.fromStore
+    ? pressable('fx-ghost store-remove', [el('span', { text: STORE_TEXTS.remove })], () => onAction('remove', item))
+    : null;
+  const kinds = (item.kinds ?? []).map((kind) => el('span', { class: 'plugin-tag', text: kind === 'effet' ? PLUGIN_TEXTS.effect : PLUGIN_TEXTS.script }));
+  return el('article', { class: 'plugin-card store-card', attrs: { 'data-id': item.id } }, [
+    el('div', { class: 'plugin-card-head' }, [
+      el('div', { class: 'plugin-card-title' }, [
+        el('h3', { text: item.name }),
+        el('span', { class: 'plugin-card-byline', text: [item.author, item.version].filter(Boolean).join(' · ') }),
+      ]),
+      remove,
+      primary,
+      busy,
+    ]),
+    item.description ? el('p', { class: 'plugin-card-text', text: item.description }) : null,
+    el('div', { class: 'plugin-tags' }, kinds),
+  ]);
+}
+
+function storePage() {
+  const list = el('div', { class: 'plugin-list store-list', attrs: { 'aria-live': 'polite' } });
+  const status = el('p', { class: 'settings-hint', text: STORE_TEXTS.loading });
+  const search = el('input', { class: 'store-search', attrs: { type: 'search', placeholder: STORE_TEXTS.search, 'aria-label': STORE_TEXTS.search } });
+  let kind = null;
+  let items = [];
+  let loaded = false;
+  const chips = [[null, STORE_TEXTS.all], ...STORE_KINDS].map(([value, label]) => {
+    const chip = pressable('fx-chip', [el('span', { text: label })], () => {
+      kind = value;
+      for (const other of chips) other.setAttribute('aria-pressed', String(other === chip));
+      render();
+    }, { 'aria-pressed': String(value === null) });
+    return chip;
+  });
+
+  function render() {
+    const query = search.value.trim().toLowerCase();
+    const shown = items.filter((item) => (!kind || item.kinds?.includes(kind))
+      && (!query || `${item.name} ${item.description} ${item.author}`.toLowerCase().includes(query)));
+    status.hidden = Boolean(shown.length);
+    if (!shown.length && loaded) status.textContent = STORE_TEXTS.empty;
+    list.replaceChildren(...shown.map((item, index) => {
+      const card = storeCard(item, act);
+      card.style.setProperty('--index', index);
+      return card;
+    }));
+  }
+
+  async function load(fresh = false) {
+    const result = await storeList(fresh).catch((error) => ({ error: String(error?.message ?? error) }));
+    loaded = true;
+    if (result?.error) {
+      items = [];
+      list.replaceChildren();
+      status.hidden = false;
+      status.textContent = result.error;
+      return;
+    }
+    items = result.plugins ?? [];
+    render();
+  }
+
+  async function act(action, item) {
+    const card = list.querySelector(`[data-id="${CSS.escape(item.id)}"]`);
+    if (card?.classList.contains('is-busy')) return;
+    card?.classList.add('is-busy');
+    try {
+      if (action === 'install') {
+        const version = await storeInstall(item.id);
+        notify(`${item.name} ${version} installé et activé`);
+      } else {
+        await storeRemove(item.id);
+        notify(`${item.name} désinstallé`);
+      }
+    } catch (error) {
+      notify(`${item.name} : ${error?.message ?? error}`);
+    }
+    await load();
+  }
+
+  search.addEventListener('input', render);
+  return {
+    node: el('div', { class: 'settings-stack' }, [
+      el('div', { class: 'store-bar' }, [search, el('div', { class: 'fx-chips' }, chips)]),
+      status,
+      list,
+      el('p', { class: 'settings-hint plugin-sandbox', text: STORE_TEXTS.contribute }),
+    ]),
+    headAction: pressable('fx-ghost', [icon('refresh', 15), el('span', { text: STORE_TEXTS.refresh })], () => load(true)),
+    onShow() {
+      if (!loaded) load();
+    },
+  };
 }
 
 function updatePage() {
@@ -2403,6 +2767,7 @@ const SETTINGS_GROUPS = [
   { id: 'sound', label: 'Son' },
   { id: 'look', label: 'Apparence' },
   { id: 'keys', label: 'Clavier' },
+  { id: 'plugins', label: 'Plugins' },
   { id: 'storage', label: 'Données' },
   { id: 'account', label: 'Compte' },
 ];
@@ -2427,6 +2792,10 @@ function settingsPages(onLogout, profile) {
     keys: [
       { title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() },
       ...(IS_LINUX ? [] : [{ title: 'Hors de la fenêtre', intro: 'Piloter la lecture sans revenir dans SpotiRust.', ...deskPage() }]),
+    ],
+    plugins: [
+      { title: 'Installés', intro: 'Des effets et des fonctions écrits par toi ou par d’autres. Un fichier modifié est rechargé aussitôt, sans redémarrer.', ...pluginsPage() },
+      { title: 'Boutique', intro: 'Les plugins publiés par la communauté, vérifiés et compilés depuis leur code source.', ...storePage() },
     ],
     storage: [
       { title: 'Stockage', intro: `Ce que SpotiRust garde sur ${THIS_DEVICE}, et de quoi le vider.`, ...storagePage() },
@@ -2530,9 +2899,23 @@ function paintMeters(levels) {
   }
   if (!live) return;
   for (const bars of document.querySelectorAll(METER_TARGETS)) {
-    for (let band = 0; band < bars.children.length; band += 1) bars.children[band].style.transform = `scaleY(${meterHeight(levels[band], band).toFixed(3)})`;
+    for (let band = 0; band < bars.children.length; band += 1) {
+      const transform = `scaleY(${meterHeight(levels[band], band).toFixed(2)})`;
+      if (bars.children[band].style.transform !== transform) bars.children[band].style.transform = transform;
+    }
   }
 }
 
-onLevels(paintMeters);
+// Plusieurs relevés entre deux images n'en dessinent qu'un.
+let pendingLevels = null;
+onLevels((levels) => {
+  if (!pendingLevels) {
+    requestAnimationFrame(() => {
+      const latest = pendingLevels;
+      pendingLevels = null;
+      paintMeters(latest);
+    });
+  }
+  pendingLevels = levels;
+});
 player.subscribe((state) => setPlaying(Boolean(state.track) && !state.paused && !state.remote));

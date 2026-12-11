@@ -15,6 +15,7 @@ mod mac;
 #[cfg(any(target_os = "macos", windows))]
 pub mod outputs;
 mod params;
+pub mod plugins;
 #[cfg(target_os = "macos")]
 mod process;
 mod transition;
@@ -30,6 +31,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use engine::{Engine, METER_BANDS, SOURCE_GAIN};
+pub use plugins::{CompiledEffect, PLUGIN_ABI, PluginError, PluginSpec, PluginValues};
 pub use params::{Band, MAX_BANDS, Params, Settings};
 #[cfg(target_os = "macos")]
 pub use process::{find_audio_pids, list_audio_processes, other_audio_playing};

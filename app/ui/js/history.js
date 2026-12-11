@@ -6,7 +6,7 @@ const IMPORT_KEY = 'spotirust.wrapped';
 const PLAY_MIN_MS = 30000;
 // Écoute qui compte pour les recommandations : en dessous, le titre a été passé.
 const HEARD_MIN_MS = 45000;
-const SAVE_INTERVAL_MS = 15000;
+const SAVE_INTERVAL_MS = 60000;
 const MAX_TRACKS = 1500;
 const MAX_DAYS = 400;
 const MAX_TEXT = 160;
@@ -75,6 +75,9 @@ function saveLocal() {
   }
 }
 window.addEventListener('pagehide', saveLocal);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) saveLocal();
+});
 
 // Appelé par le lecteur pendant la lecture : « elapsed » est le temps réel écoulé depuis l'appel précédent.
 export function recordListening(track, elapsed) {

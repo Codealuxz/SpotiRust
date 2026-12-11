@@ -297,7 +297,11 @@ fn recall(key: &str) -> Option<(Option<String>, u64, Arc<str>)> {
     if let Some(cached) = store.entries.get(key) {
         return Some((cached.etag.clone(), cached.until, cached.body.clone()));
     }
-    let shelved = shelf::get(key)?;
+    let mut shelved = shelf::get(key)?;
+    // Copies gardées avant l'allègement des réponses : elles le sont à la relecture.
+    if let Some(light) = lighten(&shelved.body) {
+        shelved.body = Arc::from(light);
+    }
     if shelved.body.len() <= CACHE_BYTES {
         store.insert(key, Cached { etag: shelved.etag.clone(), body: shelved.body.clone(), until: shelved.until });
     }
@@ -408,6 +412,31 @@ pub fn new_http_client() -> Result<reqwest::blocking::Client, String> {
         .timeout(REQUEST_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// Listes de pays et liens externes : lourds, jamais lus par l'interface.
+pub const UNUSED_FIELDS: [&str; 4] = ["available_markets", "external_ids", "external_urls", "preview_url"];
+
+fn strip_unused(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for field in UNUSED_FIELDS {
+                fields.remove(field);
+            }
+            fields.values_mut().for_each(strip_unused);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_unused),
+        _ => {}
+    }
+}
+
+fn lighten(text: &str) -> Option<String> {
+    if !UNUSED_FIELDS.iter().any(|field| text.contains(field)) {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    strip_unused(&mut value);
+    Some(value.to_string())
 }
 
 fn is_safe_path(path: &str) -> bool {
@@ -540,11 +569,12 @@ pub fn call(auth: &Auth, http: &reqwest::blocking::Client, request: &ApiRequest)
                 ),
             };
         }
-        // Le texte est seulement validé : il repart tel quel vers l'interface, sans arbre intermédiaire.
+        // Le texte est seulement validé, sauf s'il porte des champs inutiles : retirés, ils divisent son poids par deux
+        // dans le cache et dans la page.
         let body: Arc<str> = response
             .text()
             .ok()
-            .filter(|text| serde_json::from_str::<IgnoredAny>(text).is_ok())
+            .and_then(|text| lighten(&text).or_else(|| serde_json::from_str::<IgnoredAny>(&text).is_ok().then_some(text)))
             .map_or_else(|| Arc::from(NULL_BODY), Arc::from);
         // Une réponse vide n'est jamais gardée : resservie plus tard, elle casserait les vues qui attendent des données.
         if status.is_success() && reading && &*body != NULL_BODY && (etag.is_some() || !lifetime.is_zero()) {

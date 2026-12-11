@@ -37,6 +37,8 @@ const IDLE_WAIT_MS: u32 = 200;
 /// Attentes sans paquet avant de faire sonner seules les queues d'écho et de réverbération.
 const TAIL_AFTER_WAITS: u32 = 3;
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
+/// Relire tous les processus depuis le fil audio coûte : le volume de l'app n'est surveillé que toutes les 5 s.
+const VOLUME_WATCH: Duration = Duration::from_secs(5);
 const REBUILD_DELAY: Duration = Duration::from_millis(400);
 const STOP_POLL: Duration = Duration::from_millis(100);
 
@@ -327,6 +329,7 @@ struct Session {
     stage: Stage,
     quiet_waits: u32,
     checked_at: Instant,
+    volume_watched_at: Instant,
 }
 
 impl Session {
@@ -377,6 +380,7 @@ impl Session {
             stage: Stage::Dry { loud_since: None, level: 0.0 },
             quiet_waits: 0,
             checked_at: Instant::now(),
+            volume_watched_at: Instant::now(),
         })
     }
 
@@ -413,7 +417,10 @@ impl Session {
             if current.is_ok_and(|id| id != self.device_id) {
                 return Ok(Pump::OutputChanged);
             }
-            self.watch_volume();
+            if self.volume_watched_at.elapsed() >= VOLUME_WATCH {
+                self.volume_watched_at = Instant::now();
+                self.watch_volume();
+            }
         }
         Ok(Pump::Continue)
     }

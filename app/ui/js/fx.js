@@ -115,6 +115,7 @@ const tempoListeners = new Set();
 const rateListeners = new Set();
 const rateShiftListeners = new Set();
 let mixEngine = false;
+let pluginEffects = false;
 let musicHaptics = { on: false, full: true, delay: 0 };
 // Une app pas encore reconstruite ignore les demandes d'enchaînement : seule la réception d'un tempo prouve que le moteur les connaît.
 let transitionsSupported = false;
@@ -332,6 +333,11 @@ export function setMixEngine(enabled) {
   if (enabled === mixEngine) return;
   mixEngine = enabled;
   pushNative();
+}
+
+// Sur Mac, une capture active remplace le son de l'app : le volume d'écoute peut alors être appliqué par le moteur.
+export function engineCarriesSound() {
+  return IS_MAC && status.audio === 'ok';
 }
 
 export function engineReady() {
@@ -600,8 +606,16 @@ export function setEqCurve(curve) {
   commit();
 }
 
+// Un effet de plugin actif a besoin du moteur, même si aucun réglage intégré ne bouge.
+export function setPluginEffects(active) {
+  if (active === pluginEffects) return;
+  pluginEffects = active;
+  pushNative();
+}
+
 function usesAudioProcessing() {
   if (!state.engine) return false;
+  if (pluginEffects) return true;
   if (normalizeStrength() > 0 || state.mono || state.balance !== 0) return true;
   return AUDIO_KEYS.some((key) => state[key] !== RANGES[key].neutral) || state.gains[state.bandCount].some((gain) => gain !== 0);
 }

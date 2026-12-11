@@ -1,0 +1,10 @@
+[package]
+name = "spotirust-plugin"
+version = "1.0.0"
+edition = "2024"
+description = "Kit pour écrire des effets audio SpotiRust en Rust, compilés en WebAssembly"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"

@@ -1,5 +1,4 @@
 import { request, log } from './bridge.js';
-import { noteTracks } from './sbm.js';
 
 const STATUS_OK_MIN = 200;
 const STATUS_OK_MAX = 299;
@@ -74,6 +73,20 @@ function schedule(task, urgent) {
   });
 }
 
+// Réponses de lecture réussies, pour les plugins qui suivent les titres vus passer. Une erreur d'écouteur ne casse pas l'appel.
+const responseListeners = new Set();
+export function onResponse(listener) {
+  const safe = (path, body) => {
+    try {
+      listener(path, body);
+    } catch (error) {
+      console.error('[api] écouteur de réponses', error);
+    }
+  };
+  responseListeners.add(safe);
+  return () => responseListeners.delete(safe);
+}
+
 async function call(method, path, options = {}) {
   await ready;
   return schedule(() => send(method, path, options), method !== 'GET');
@@ -84,7 +97,7 @@ async function send(method, path, { query = {}, body = null, cachedOnly = false 
   if (!cachedOnly && Date.now() < cooldownUntil) throw new ApiError(STATUS_RATE_LIMITED, rateLimitedMessage());
   const response = await request('api', { method, path, query, body, cachedOnly });
   if (response.status >= STATUS_OK_MIN && response.status <= STATUS_OK_MAX) {
-    if (method === 'GET') noteTracks(response.body);
+    if (method === 'GET') for (const listener of responseListeners) listener(path, response.body);
     return response.body;
   }
   const message = response.body?.error?.message ?? `Erreur ${response.status}`;

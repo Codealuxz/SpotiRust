@@ -34,7 +34,6 @@ const ASSETS: [Asset; 72] = [
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
     Asset { path: "/js/bridge.js", file: "js/bridge.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/bridge.js") },
     Asset { path: "/js/api.js", file: "js/api.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/api.js") },
-    Asset { path: "/js/sbm.js", file: "js/sbm.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/sbm.js") },
     Asset { path: "/js/trame-loader.js", file: "js/trame-loader.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/trame-loader.js") },
     Asset { path: "/js/shortcuts.js", file: "js/shortcuts.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/shortcuts.js") },
     Asset { path: "/js/history.js", file: "js/history.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/history.js") },
@@ -80,6 +79,7 @@ const ASSETS: [Asset; 72] = [
     Asset { path: "/sidepanel.css", file: "sidepanel.css", content_type: CSS, embedded: include_str!("../ui/sidepanel.css") },
     Asset { path: "/js/library.js", file: "js/library.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/library.js") },
     Asset { path: "/js/fx-ui.js", file: "js/fx-ui.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/fx-ui.js") },
+    Asset { path: "/js/plugins.js", file: "js/plugins.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/plugins.js") },
     Asset { path: "/js/sidepanel.js", file: "js/sidepanel.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/sidepanel.js") },
     Asset { path: "/js/fx.js", file: "js/fx.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/fx.js") },
     Asset { path: "/js/views.js", file: "js/views.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/views.js") },
@@ -243,6 +243,13 @@ pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn(), route: 
         if let Some(id) = url.path().strip_prefix(crate::sbm::STREAM_PREFIX) {
             let id = id.to_string();
             thread::spawn(move || crate::sbm::serve_stream(request, &id, &url));
+            continue;
+        }
+        if let Some(rest) = url.path().strip_prefix("/plugins/") {
+            match crate::plugins::resolve_file(rest) {
+                Some((body, content_type)) => respond(request, 200, content_type, body, None),
+                None => respond_notice(request, 404, NOT_FOUND),
+            }
             continue;
         }
         let Some(request) = route(request, &url) else { continue };

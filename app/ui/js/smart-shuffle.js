@@ -111,7 +111,11 @@ async function loadPlaylist(id) {
 
 // Titres du contexte en lecture : c'est eux qui donnent l'univers des recommandations.
 function tracksOf(contextUri) {
+  // La bibliothèque des likes a son propre cache, qui se libère seul : la garder ici l'empêcherait.
+  if (contextUri.endsWith(':collection')) return likedLibrary().then((tracks) => tracks ?? [], () => []);
   if (!contextTracks.has(contextUri)) {
+    // Seul le contexte en cours sert : les autres ne s'accumulent pas au fil des écoutes.
+    contextTracks.clear();
     const playlistId = PLAYLIST_URI.exec(contextUri)?.[1];
     const loading = playlistId ? loadPlaylist(playlistId) : contextUri.endsWith(':collection') ? likedLibrary() : Promise.resolve([]);
     contextTracks.set(contextUri, loading.then((tracks) => tracks ?? [], (error) => {

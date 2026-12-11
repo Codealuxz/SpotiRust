@@ -30,9 +30,15 @@ import { createSidePanel } from './sidepanel.js';
 import { createFlowBackground } from './flow-bg.js';
 import { applyTheme } from './theme.js';
 import { initToast } from './toast.js';
+import { initPlugins, pluginSlot, pluginTabs, onPluginTabs, markSlots } from './plugins.js';
 import { initHaptics } from './haptics.js';
 import { createJamButton } from './jam-ui.js';
 import { SEEK_STEP_MS, shortcutFor } from './shortcuts.js';
+
+// Réécrire un texte identique modifie quand même la page : la barre de lecture est repeinte deux fois par seconde.
+const setText = (node, text) => {
+  if (node.textContent !== text) node.textContent = text;
+};
 
 applyTheme();
 
@@ -348,9 +354,9 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
     if (shownUri === uri && !save.dataset.busy) showSaved(save, value);
   }
 
-  onLikedChange(({ uri, liked }) => {
+  keepUntilLogout(onLikedChange(({ uri, liked }) => {
     if (uri === shownUri || uri === shownTrack?.linkedUri) showSaved(save, liked);
-  });
+  }));
 
   function showTrack(track) {
     router.menus.closeSavePanel(save);
@@ -400,8 +406,8 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
     seek.set(state.duration ? position / state.duration : 0);
     const heard = heardPosition(position, state);
     seek.setHeard(heard === null || !state.duration ? null : heard / state.duration);
-    if (!seek.node.classList.contains('is-dragging')) elapsed.textContent = formatDuration(heard ?? position);
-    total.textContent = formatDuration(state.duration);
+    if (!seek.node.classList.contains('is-dragging')) setText(elapsed, formatDuration(heard ?? position));
+    setText(total, formatDuration(state.duration));
     volume.set(state.volume);
     paintShuffle();
     repeat.classList.toggle('is-on', state.repeat !== 'off');
@@ -412,18 +418,21 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
       nowDevice.hidden = !device;
       nowDeviceName.textContent = device ? `Écoute sur ${device}` : '';
     }
-    for (const button of [shuffle, previous, toggle, next, repeat]) button.disabled = !(state.ready || state.remote) || !state.track;
+    const disabled = !(state.ready || state.remote) || !state.track;
+    for (const button of [shuffle, previous, toggle, next, repeat]) if (button.disabled !== disabled) button.disabled = disabled;
   };
   function paintShuffle() {
     const label = shuffleLabel();
     shuffle.classList.toggle('is-on', player.getState().shuffle);
     shuffle.classList.toggle('is-smart', isSmartShuffle());
-    shuffle.title = label;
-    shuffle.setAttribute('aria-label', label);
+    if (shuffle.title !== label) {
+      shuffle.title = label;
+      shuffle.setAttribute('aria-label', label);
+    }
   }
-  onSmartShuffle(paintShuffle);
-  player.subscribe(showPlayer);
-  player.onTick(showPlayer);
+  keepUntilLogout(onSmartShuffle(paintShuffle));
+  keepUntilLogout(player.subscribe(showPlayer));
+  keepUntilLogout(player.onTick(showPlayer));
 
   const now = el('div', { class: 'now' }, [nowCover, el('div', { class: 'now-text' }, [nowName, nowArtist, nowDevice]), save]);
   router.menus.track(now, () => shownTrack);
@@ -485,6 +494,10 @@ function watchShortcuts(router, input) {
   }, { signal: shortcuts.signal });
 }
 
+// Les écouteurs de l'interface connectée tiennent son DOM en vie : ils partent avec elle à la déconnexion.
+const shellListeners = [];
+const keepUntilLogout = (stop) => shellListeners.push(stop);
+
 function renderShell() {
   clear(app);
   const main = el('main', { class: 'main' });
@@ -519,6 +532,19 @@ function renderShell() {
   };
 
   nav.append(...MAIN_NAV.map((entry) => navButton(entry.name, entry.label, entry.icon)));
+  const pluginNav = el('div', { class: 'plugin-nav' });
+  const fillPluginNav = (list) => {
+    for (const key of [...navItems.keys()]) if (key.startsWith('plugin:')) navItems.delete(key);
+    pluginNav.replaceChildren(...list.map((tab) => {
+      const item = el('button', { class: 'nav-item', attrs: { 'data-plugin': tab.plugin }, on: { click: () => router.navigate({ name: 'plugin', id: tab.key }) } }, [tab.iconNode(), el('span', { text: tab.title })]);
+      navItems.set(`plugin:${tab.key}`, item);
+      return item;
+    }));
+    const route = router.current();
+    if (route?.name === 'plugin') navItems.get(`plugin:${route.id}`)?.classList.add('is-active');
+  };
+  fillPluginNav(pluginTabs());
+  keepUntilLogout(onPluginTabs(fillPluginNav));
 
   let searchTimer = null;
   const input = el('input', { attrs: { type: 'search', placeholder: 'Rechercher', 'aria-label': 'Rechercher', spellcheck: 'false', autocomplete: 'off' } });
@@ -546,6 +572,7 @@ function renderShell() {
     // La navigation défile avec les playlists : seuls le logo et la recherche restent en place.
     el('div', { class: 'sidebar-scroll' }, [
       nav,
+      pluginNav,
       el('div', { class: 'label has-action' }, [el('span', { text: 'Bibliothèque' }), create]),
       playlists,
     ]),
@@ -566,9 +593,11 @@ function renderShell() {
   initCaptureAccess();
   initCoverTheme();
   initOutputEq();
+  initPlugins();
   const effects = createEffectsButton({ onOpenSettings: () => router.navigate({ name: 'settings', tab: 'sound', page: EFFECTS_PAGE }) });
-  shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [createJamButton(), effects, ...sidePanel.buttons], { onOpenNow: sidePanel.showNow })]);
+  shell = el('div', { class: 'shell' }, [sidebar, accountButton(router), main, sidePanel.node, sidePanel.handle, buildPlayerBar(router, [pluginSlot(router), createJamButton(), effects, ...sidePanel.buttons], { onOpenNow: sidePanel.showNow })]);
   app.append(titlebar(), el('div', { class: 'history' }, [goBack, goForward]), shell);
+  markSlots(shell);
 
   watchShortcuts(router, input);
   initDesk(Object.fromEntries(['toggle', 'next', 'previous', 'volumeUp', 'volumeDown', 'like'].map((id) => [id, () => SHORTCUT_ACTIONS[id]({ router, input })])));
@@ -581,12 +610,12 @@ function renderShell() {
   const markPlaying = () => {
     for (const [name, item] of navItems) item.classList.toggle('is-playing', name === playingKey);
   };
-  player.subscribe((state) => {
+  keepUntilLogout(player.subscribe((state) => {
     const key = state.track ? contextKey(state.context?.uri) : null;
     if (key === playingKey) return;
     playingKey = key;
     markPlaying();
-  });
+  }));
   fillPlaylists(playlists, router, navItems).then(markPlaying, report);
 }
 
@@ -600,6 +629,7 @@ function render(loggedIn) {
     shortcuts = null;
     sidePanel?.dispose();
     sidePanel = null;
+    for (const stop of shellListeners.splice(0)) stop();
     clearLibrary();
     renderLogin();
   }

@@ -24,8 +24,6 @@ const ARTIST_ID_MAX: usize = 64;
 const INDEX_FILE: &str = "liked-index.json";
 // Le premier parcours passe après le reste de l'app : il laisse de la place dans le budget de requêtes.
 const SCAN_PAUSE: Duration = Duration::from_millis(700);
-// Listes de pays et liens externes, lourds et jamais lus par l'interface.
-const UNUSED_FIELDS: [&str; 4] = ["available_markets", "external_ids", "external_urls", "preview_url"];
 const TRACK_URI_PREFIX: &str = "spotify:track:";
 const STATUS_RATE_LIMITED: u16 = 429;
 
@@ -159,7 +157,7 @@ fn page(auth: &Auth, http: &reqwest::blocking::Client, offset: u64) -> Result<Pa
                     track["added_at"] = entry["added_at"].take();
                     let lighten = |holder: &mut Value| {
                         if let Some(fields) = holder.as_object_mut() {
-                            for field in UNUSED_FIELDS {
+                            for field in api::UNUSED_FIELDS {
                                 fields.remove(field);
                             }
                         }

@@ -18,6 +18,7 @@ use crate::karaoke_model;
 
 const LATENCY_STEP_MS: u32 = 50;
 const TICK: Duration = Duration::from_millis(50);
+const PIDS_RELIST_DELAY: Duration = Duration::from_secs(10);
 // Sans jauges à l'écran ou en pause, le pilote ne fait que surveiller la capture.
 const QUIET_TICK: Duration = Duration::from_millis(500);
 /// Le son haptique suit la musique : il lui faut un niveau relu plus souvent que pour un simple affichage.
@@ -269,6 +270,8 @@ enum Command {
     Configure(FxRequest),
     Transition(FxTransition),
     SourceGain(f32),
+    Volume(f32),
+    Plugins(Vec<audiofx::PluginSpec>),
     Spin(Spin, f32),
     DownloadModel,
     DeleteModel,
@@ -364,6 +367,8 @@ pub enum FxEvent {
     /// Le son capté n'était pas atténué : la compensation est coupée, l'interface doit la redemander.
     SourceTrip,
     Karaoke(KaraokeState),
+    /// Un plugin a été retiré de la rangée par le moteur : identifiant et raison.
+    PluginFailed(String, String),
 }
 
 #[derive(Clone)]
@@ -396,6 +401,14 @@ impl AudioFx {
 
     pub fn source_gain(&self, gain: f32) {
         self.send(Command::SourceGain(gain));
+    }
+
+    pub fn volume(&self, volume: f32) {
+        self.send(Command::Volume(volume));
+    }
+
+    pub fn plugins(&self, specs: Vec<audiofx::PluginSpec>) {
+        self.send(Command::Plugins(specs));
     }
 
     pub fn karaoke_state(&self) -> KaraokeState {
@@ -433,6 +446,7 @@ struct Running {
     heard: bool,
     silent_since: Option<Instant>,
     checked_at: Instant,
+    listed_at: Instant,
 }
 
 struct Pilot<N> {
@@ -445,11 +459,16 @@ struct Pilot<N> {
     gave_up: bool,
     silent_starts: u32,
     levels_sent: bool,
+    levels_at: Option<Instant>,
     groove: Groove,
     /// Secousses en attente de leur heure, quand un retard est réglé.
     pulses: VecDeque<(Instant, Haptic)>,
     /// Sur Windows, un arrêt brutal du moteur peut laisser l'app presque muette : c'est vérifié une fois qu'elle joue.
     volume_checked: bool,
+    /// Volume d'écoute porté par le moteur, rendu à chaque redémarrage de la capture.
+    volume: f32,
+    /// Effets des plugins actifs, rendus au moteur à chaque redémarrage de la capture.
+    plugins: Vec<audiofx::PluginSpec>,
     born: Instant,
     /// Le téléchargement du modèle se termine par une commande, comme si l'interface l'envoyait.
     commands: Sender<Command>,
@@ -472,9 +491,12 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             gave_up: false,
             silent_starts: 0,
             levels_sent: false,
+            levels_at: None,
             groove: Groove::new(),
             pulses: VecDeque::new(),
             volume_checked: false,
+            volume: 1.0,
+            plugins: Vec::new(),
             born: Instant::now(),
             commands,
             model,
@@ -545,6 +567,18 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             Command::SourceGain(gain) => {
                 if let Some(running) = &self.running {
                     running.engine.set_source_gain(gain);
+                }
+            }
+            Command::Plugins(specs) => {
+                if let Some(running) = &self.running {
+                    running.engine.set_plugins(specs.clone());
+                }
+                self.plugins = specs;
+            }
+            Command::Volume(volume) => {
+                self.volume = volume;
+                if let Some(running) = &self.running {
+                    running.engine.set_volume(volume);
                 }
             }
             Command::DownloadModel => {
@@ -711,9 +745,13 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         match Engine::start(&pids, request.params()) {
             Ok(engine) => {
                 engine.set_tempo_tracking(request.tempo);
+                engine.set_volume(self.volume);
+                if !self.plugins.is_empty() {
+                    engine.set_plugins(self.plugins.clone());
+                }
                 let now = Instant::now();
                 println!("[fx] capture lancée sur {pids:?} (t={} ms)", self.born.elapsed().as_millis());
-                self.running = Some(Running { engine, pids, heard: false, silent_since: None, checked_at: now });
+                self.running = Some(Running { engine, pids, heard: false, silent_since: None, checked_at: now, listed_at: now });
                 // « ok » n'est annoncé qu'une fois du son réellement capté (cf. `watch`).
                 self.set_state(FxState::Waiting);
             }
@@ -755,7 +793,10 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             failure = running.engine.failure();
             // WebKit recrée son processus audio après un rechargement ou un plantage : l'ancien tap n'entend plus rien.
             // En pause rien ne peut avoir bougé d'utile : la liste des processus n'est relue qu'en lecture.
-            if playing {
+            // Relire tous les processus coûte : toutes les 10 s suffisent, sauf si la capture n'entend plus rien.
+            let relist = running.silent_since.is_some() || now.duration_since(running.listed_at) > PIDS_RELIST_DELAY;
+            if playing && relist {
+                running.listed_at = now;
                 let mut current = find_audio_pids(self.app_pid);
                 current.sort_unstable();
                 let mut known = running.pids.clone();
@@ -764,6 +805,10 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             }
         }
 
+        for (id, reason) in running.engine.take_plugin_failures() {
+            eprintln!("[plugins] {id} retiré : {reason}");
+            (self.notify)(FxEvent::PluginFailed(id, reason));
+        }
         if running.engine.take_source_trip() {
             println!("[fx] son de l'app non atténué : compensation coupée");
             (self.notify)(FxEvent::SourceTrip);
@@ -813,7 +858,10 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             }
             let shown = self.request.as_ref().is_some_and(|request| request.meters);
             let audible = shown && levels.iter().any(|level| *level > LEVEL_FLOOR);
-            if audible || self.levels_sent {
+            // Les battements sont relus toutes les 10 ms ; les jauges, elles, n'ont pas besoin de plus de 20 images par seconde.
+            let due = self.levels_at.is_none_or(|at| now.duration_since(at) >= TICK);
+            if (audible || self.levels_sent) && due {
+                self.levels_at = Some(now);
                 self.levels_sent = audible;
                 (self.notify)(FxEvent::Levels(if audible { levels } else { [0.0; METER_BANDS] }));
             }

@@ -1,0 +1,8 @@
+{
+  "id": "bitcrusher",
+  "name": "Bitcrusher",
+  "version": "1.0.0",
+  "author": "SpotiRust",
+  "description": "Le son d'une vieille console : moins de bits, moins d'échantillons, du grain à volonté.",
+  "effect": "effect.wasm"
+}

@@ -310,7 +310,7 @@ input { font: inherit; color: inherit; }
 .reco-text { position: relative; z-index: 1; }
 .reco-spark { position: relative; z-index: 1; display: inline-grid; vertical-align: -0.12em; margin-right: 0.3em; color: var(--accent); animation: spark-pop 460ms var(--ease) both; }
 .reco-glints { position: absolute; inset: 0; pointer-events: none; }
-.reco-glint { position: absolute; display: grid; color: var(--accent); opacity: 0; animation: glint 2300ms var(--ease) infinite; }
+.reco-glint { position: absolute; display: grid; color: var(--accent); opacity: 0; animation: glint 2300ms var(--ease) 3; }
 @keyframes spark-pop { from { opacity: 0; transform: scale(0.3) rotate(-60deg); } to { opacity: 1; transform: none; } }
 @keyframes glint { 0%, 100% { opacity: 0; transform: scale(0.3) rotate(-30deg); } 45% { opacity: 0.45; transform: scale(1) rotate(0deg); } 70% { opacity: 0; transform: scale(0.6) rotate(20deg); } }
 @media (prefers-reduced-motion: reduce) {
@@ -906,3 +906,7 @@ button.stats-row:active { transform: scale(0.985); }
   .side-now-cover.is-zoomable:active { transform: none; }
 }
 @media (prefers-reduced-motion: reduce) { .now-device { animation: none; } }
+.plugin-nav { display: grid; }
+.plugin-nav:empty { display: none; }
+.plugin-nav .nav-item { animation: fx-rise 360ms var(--ease) backwards; }
+@media (prefers-reduced-motion: reduce) { .plugin-nav .nav-item { animation: none; } }

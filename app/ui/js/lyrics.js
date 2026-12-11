@@ -243,7 +243,9 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
     const progress = clamp01((player.currentPosition() / duration - PLAIN_LEAD_RATIO) / (1 - PLAIN_LEAD_RATIO - PLAIN_TAIL_RATIO));
     const box = plain.getBoundingClientRect();
     const top = scroller.scrollTop + box.top - scroller.getBoundingClientRect().top;
-    scroller.scrollTop = top + progress * box.height - scroller.clientHeight * focusRatio;
+    const target = top + progress * box.height - scroller.clientHeight * focusRatio;
+    // Le texte avance de quelques pixels par seconde : écrire à chaque image forcerait une mise en page pour rien.
+    if (Math.abs(target - scroller.scrollTop) >= 1) scroller.scrollTop = target;
   }
 
   function update() {

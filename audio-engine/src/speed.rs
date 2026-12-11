@@ -4,6 +4,9 @@
 
 const MEMORY_SECONDS: f32 = 8.0;
 const RESERVE_SECONDS: f32 = 0.6;
+/// À la reprise, le son repart dès ce peu de réserve : attendre la réserve entière retarderait chaque lecture.
+/// Elle se reconstitue ensuite doucement ; seul un vrai trou en cours de lecture la fait attendre en entier.
+const START_SECONDS: f32 = 0.08;
 /// Au-delà, la réserve saute en avant par un fondu plutôt que de laisser le retard grandir.
 const EXCESS_SECONDS: f32 = 0.5;
 const SKIP_FADE_SECONDS: f32 = 0.04;
@@ -33,6 +36,7 @@ pub(crate) struct Speed {
     pending: Option<(f32, u32)>,
     zero_run: u32,
     filling: bool,
+    quick_start: bool,
     gain: f32,
     skip: Option<(f64, u32)>,
 }
@@ -54,6 +58,7 @@ impl Speed {
             pending: None,
             zero_run: 0,
             filling: true,
+            quick_start: true,
             gain: 0.0,
             skip: None,
         }
@@ -70,6 +75,7 @@ impl Speed {
             self.write = 0;
             self.read = 0.0;
             self.filling = true;
+            self.quick_start = true;
             self.gain = 0.0;
             self.skip = None;
             self.source = bound(source);
@@ -147,11 +153,13 @@ impl Speed {
         self.store(input);
 
         let reserve = self.frames(RESERVE_SECONDS);
-        if self.filling && self.level() >= reserve {
+        let start = if self.quick_start { self.frames(START_SECONDS) } else { reserve };
+        if self.filling && self.level() >= start {
             self.filling = false;
         }
         if !self.filling && self.level() < 4.0 {
             self.filling = true;
+            self.quick_start = false;
         }
         // Le drapeau de lecture seul ne suffit pas : s'il retarde sur le lecteur, la musique serait coupée.
         let paused = !self.playing && f64::from(self.zero_run) >= self.frames(PAUSE_SECONDS);
@@ -163,6 +171,7 @@ impl Speed {
                 // En pause, ce qui restait n'est plus à jouer : la reprise repart du direct.
                 self.read = self.write as f64;
                 self.filling = true;
+                self.quick_start = true;
             }
             return [0.0; 2];
         }
@@ -222,6 +231,8 @@ mod tests {
     fn a_webkit_gap_is_covered_by_the_reserve() {
         let mut speed = Speed::new(RATE);
         speed.configure(true, 1.0, 1.0, true);
+        // Réserve entière, comme après une minute de lecture.
+        speed.quick_start = false;
         run(&mut speed, 0..48_000, None);
         speed.configure(true, 1.5, 1.5, true);
         // 300 ms de silence pendant que WebKit change de vitesse : la sortie ne doit jamais se taire.
@@ -229,6 +240,15 @@ mod tests {
         let longest = out.split(|sample| sample.abs() > 1e-4).map(<[f32]>::len).max().unwrap_or(0);
         assert!(longest < 200, "silence de {longest} trames");
         assert_eq!(speed.source, 1.5);
+    }
+
+    #[test]
+    fn playback_resumes_without_waiting_for_the_whole_reserve() {
+        let mut speed = Speed::new(RATE);
+        speed.configure(true, 1.2, 1.2, true);
+        let out = run(&mut speed, 0..24_000, None);
+        let first = out.iter().position(|sample| sample.abs() > 1e-4).unwrap_or(out.len());
+        assert!(first < speed.frames(START_SECONDS + 0.02) as usize, "son après {first} trames");
     }
 
     #[test]

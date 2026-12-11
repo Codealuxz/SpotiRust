@@ -1,0 +1,10 @@
+{
+  "id": "lofi",
+  "name": "Lo-fi",
+  "version": "1.0.0",
+  "author": "SpotiRust",
+  "description": "Ta musique sur une vieille cassette : bande étroite, pleurage, saturation et souffle. Ajoute un bouton dans la barre de lecture pour l'allumer d'un clic.",
+  "effect": "effect.wasm",
+  "script": "plugin.js",
+  "style": "style.css"
+}

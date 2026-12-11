@@ -1,0 +1,8 @@
+{
+  "id": "tremolo",
+  "name": "Trémolo",
+  "version": "1.0.0",
+  "author": "SpotiRust",
+  "description": "Le volume ondule au rythme d'un oscillateur, avec un écart stéréo qui fait tourner le son.",
+  "effect": "effect.wasm"
+}

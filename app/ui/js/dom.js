@@ -3,6 +3,9 @@ const SECONDS_PER_MINUTE = 60;
 const MINUTES_PER_HOUR = 60;
 // Marge au-dessus de la taille affichée : une image juste à la taille ressort molle une fois réduite, et floue au survol agrandi.
 const OVERSAMPLE = 1.25;
+// Vignettes (lignes, menu, mosaïques) : la 64 px suffit à l'œil, alors que la 300 px suivante pèse 22 fois plus une fois décodée.
+const SMALL_NEEDED = 100;
+const SMALL_TOLERANCE = 0.85;
 
 export function el(tag, options = {}, children = []) {
   const node = document.createElement(tag);
@@ -36,7 +39,8 @@ export function formatDuration(milliseconds) {
 // La tolérance évite de décoder du 640 px pour une vignette, ce qui pèse lourd en mémoire.
 export function pickImage(images, minimumSize) {
   if (!Array.isArray(images) || images.length === 0) return null;
-  const fitting = images.filter((image) => !image.width || image.width >= minimumSize * OVERSAMPLE);
+  const needed = minimumSize <= SMALL_NEEDED ? minimumSize * SMALL_TOLERANCE : minimumSize * OVERSAMPLE;
+  const fitting = images.filter((image) => !image.width || image.width >= needed);
   return (fitting.length ? fitting[fitting.length - 1] : images[0]).url ?? null;
 }
 
@@ -131,7 +135,8 @@ export function cover(images, size, className = 'cover') {
 // pixels, ce qui fait le flou, puis regrandie en doublant à chaque palier : chaque agrandissement lisse le précédent,
 // si bien qu'il ne reste ni pavés ni bandes, et la dernière étape est dessinée près de la taille affichée.
 const BLUR_SMALL = 8;
-const BLUR_CANVAS = 960;
+// Le CSS agrandit le canevas : une pochette réduite à 8 px n'a aucun détail que 960 px montreraient mieux que 256.
+const BLUR_CANVAS = 256;
 // Les bords d'une image très réduite tirent vers le vide : la pochette déborde un peu pour qu'ils restent pleins.
 const BLUR_OVERSCAN = 1.35;
 
