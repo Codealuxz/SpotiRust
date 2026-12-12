@@ -433,6 +433,20 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
   keepUntilLogout(onSmartShuffle(paintShuffle));
   keepUntilLogout(player.subscribe(showPlayer));
   keepUntilLogout(player.onTick(showPlayer));
+  // Le lecteur ne donne sa position que deux fois par seconde : entre deux, la barre avance à chaque image.
+  let glide = 0;
+  const glideSeek = () => {
+    const state = player.getState();
+    if (state.paused || !state.duration || !seek.node.isConnected) {
+      glide = 0;
+      return;
+    }
+    if (!seek.node.classList.contains('is-dragging')) seek.set(player.currentPosition() / state.duration);
+    glide = requestAnimationFrame(glideSeek);
+  };
+  keepUntilLogout(player.subscribe((state) => {
+    if (!state.paused && !glide) glide = requestAnimationFrame(glideSeek);
+  }));
 
   const now = el('div', { class: 'now' }, [nowCover, el('div', { class: 'now-text' }, [nowName, nowArtist, nowDevice]), save]);
   router.menus.track(now, () => shownTrack);
@@ -652,3 +666,12 @@ document.addEventListener('visibilitychange', () => {
   }, IDLE_AFTER_MS);
 });
 
+
+// Relevé de ce que la page garde en vie : il dit, sur plusieurs heures, ce qui fait grossir la mémoire.
+const MEMORY_REPORT_MS = 10 * 60 * 1000;
+setInterval(() => {
+  const all = document.getElementsByTagName('*').length;
+  const images = document.images.length;
+  const canvases = document.getElementsByTagName('canvas').length;
+  log(`mémoire : ${all} nœuds, ${images} images, ${canvases} toiles, ${document.getAnimations().length} animations`);
+}, MEMORY_REPORT_MS);

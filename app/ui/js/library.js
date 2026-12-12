@@ -202,7 +202,13 @@ export const isOwnPlaylist = (playlist) => Boolean(userId) && playlist?.owner?.i
 export const isEditablePlaylist = (playlist) => playlist?.collaborative === true || isOwnPlaylist(playlist);
 
 export function rememberPlaylist(playlist) {
-  if (!libraryList || !PLAYLIST_ID_PATTERN.test(playlist?.id ?? '') || libraryIds.has(playlist.id)) return;
+  if (!PLAYLIST_ID_PATTERN.test(playlist?.id ?? '')) return;
+  // Liste pas encore lue, ou entrée sans nom : Spotify la redonne complète, la barre latérale suit.
+  if (!libraryList || !playlist.name) {
+    refreshPlaylists();
+    return;
+  }
+  if (libraryIds.has(playlist.id)) return;
   libraryList.unshift(playlist);
   libraryIds.add(playlist.id);
   emitLibraryChange();

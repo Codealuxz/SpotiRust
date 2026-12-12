@@ -47,6 +47,8 @@ const HOUR: u64 = 60 * MINUTE;
 const PLAYER_PREFIX: &str = "/v1/me/player";
 const HISTORY_PATH: &str = "/v1/me/player/recently-played";
 const PLAYLISTS_PATH: &str = "/v1/me/playlists";
+// Route unique de la bibliothèque (titres, albums, playlists) : y enregistrer une playlist change la liste des playlists.
+const LIBRARY_PATH: &str = "/v1/me/library";
 const PLAYLIST_PREFIX: &str = "/v1/playlists/";
 // Durée de validité d'une réponse, en secondes, selon ce qu'elle décrit ; le premier préfixe reconnu l'emporte.
 // L'état du lecteur n'est jamais gardé, sauf la file d'attente, le temps que les panneaux qui la lisent au même moment se la partagent.
@@ -419,6 +421,12 @@ fn expire_after_write(path: &str) {
     shelf::expire(touched_key);
 }
 
+fn saves_playlist(request: &ApiRequest) -> bool {
+    const PLAYLIST_URI: &str = "spotify:playlist:";
+    request.query.values().any(|value| value.as_str().is_some_and(|uris| uris.contains(PLAYLIST_URI)))
+        || request.body.as_ref().is_some_and(|body| body.to_string().contains(PLAYLIST_URI))
+}
+
 /// Périme les réponses d'une route (« /v1/me/tracks ») : le prochain appel repart chez Spotify.
 pub fn expire_path(path: &str) {
     let touched_key = |key: &str| key.strip_prefix(API_BASE).is_some_and(|known| known.starts_with(path));
@@ -658,6 +666,9 @@ pub fn call(auth: &Auth, http: &reqwest::blocking::Client, request: &ApiRequest)
     }
     if !reading {
         expire_after_write(&request.path);
+        if request.path.starts_with(LIBRARY_PATH) && saves_playlist(request) {
+            expire_path(PLAYLISTS_PATH);
+        }
         if method == reqwest::Method::DELETE && (200..300).contains(&last.status) {
             crate::liked::note_removed(request);
         }

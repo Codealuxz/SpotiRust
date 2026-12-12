@@ -1,6 +1,7 @@
 import { request, log, send, on } from './bridge.js';
 import { get, put, post } from './api.js';
 import { recordListening } from './history.js';
+import { knownPlaylist } from './library.js';
 import { deviceName } from './device-name.js';
 import { effectiveRate, engineCarriesSound, subscribe as watchFx, setVinylVolume, vinylSpins, spinVinyl, setTransitionRate, setMixEngine, engineReady, triggerTransition, onTempo, aheadFactor, onTransitionRate, onRateShift } from './fx.js';
 
@@ -859,10 +860,11 @@ function applySdkState(sdkState) {
   const contextUri = sdkState.context?.uri ?? null;
   const contextName = sdkState.context?.metadata?.context_description ?? sdkState.context?.metadata?.name ?? null;
   const likedContext = Boolean(contextUri?.endsWith(':collection'));
-  state.context = contextUri && { uri: contextUri, name: typeof contextName === 'string' && contextName ? contextName : likedContext ? LIKED_NAME : null };
+  state.context = contextUri && { uri: contextUri, name: typeof contextName === 'string' && contextName ? contextName : likedContext ? LIKED_NAME : knownContextName(contextUri) };
   if (!CONTEXT_URI_PATTERN.test(contextUri ?? '') && !likedContext) {
     state.context = playedSource && listHolds(state.track) ? { ...playedSource, virtual: true } : null;
   }
+  if (state.context && !state.context.name) nameContext(state.context.uri);
   state.shuffle = shuffleFor(state.context?.uri);
   if (!peek.active) syncSpotifyShuffle(Boolean(sdkState.shuffle));
   lastSync = performance.now();
@@ -1194,8 +1196,41 @@ const playsHere = () => Boolean(lastSdk) && !lastSdk.paused && !state.remote;
 function remoteContext(context, item) {
   if (!context?.uri) return null;
   if (context.uri.endsWith(':collection')) return { uri: context.uri, name: LIKED_NAME };
-  const name = context.uri === item.album?.uri ? item.album.name : null;
+  const name = context.uri === item.album?.uri ? item.album.name : knownContextName(context.uri);
+  if (!name) nameContext(context.uri);
   return { uri: context.uri, name };
+}
+
+// Le lecteur de Spotify ne donne souvent pas le nom d'une playlist qui n'est pas à soi : il est retrouvé dans la
+// bibliothèque, sinon demandé une fois à l'API, pour que « En cours dans » ne reste jamais sans nom.
+const CONTEXT_PATHS = { playlist: 'playlists', album: 'albums', artist: 'artists' };
+const contextNames = new Map();
+
+function knownContextName(uri) {
+  const [, kind, id] = uri?.split(':') ?? [];
+  return contextNames.get(uri) || (kind === 'playlist' ? knownPlaylist(id)?.name : null) || null;
+}
+
+async function nameContext(uri) {
+  const [, kind, id] = uri.split(':');
+  if (!CONTEXT_PATHS[kind] || contextNames.has(uri)) return;
+  contextNames.set(uri, null);
+  let name = null;
+  try {
+    const body = await get(`/v1/${CONTEXT_PATHS[kind]}/${id}`, kind === 'playlist' ? { fields: 'name' } : {});
+    name = typeof body?.name === 'string' && body.name ? body.name : null;
+  } catch (error) {
+    log(`nom du contexte introuvable : ${error.status ?? error.name}`);
+  }
+  if (!name) {
+    contextNames.delete(uri);
+    return;
+  }
+  contextNames.set(uri, name);
+  if (state.context?.uri === uri && !state.context.name) {
+    state.context = { ...state.context, name };
+    notify();
+  }
 }
 
 function mirrorRemote(data) {
