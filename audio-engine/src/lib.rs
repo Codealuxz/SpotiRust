@@ -1,10 +1,8 @@
 //! Effets audio temps réel sur le son d'une app.
 //!
 //! Le son des processus visés est capté (« process tap » Core Audio sur macOS 14.2+, « process loopback »
-//! WASAPI sur Windows), traité en mémoire puis rejoué aussitôt sur la sortie par défaut. Rien n'est enregistré.
-
-// Sans capture sous Linux, la chaîne de traitement ne sert pas encore : elle reste compilée pour le jour où elle servira.
-#![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+//! WASAPI sur Windows, sortie virtuelle PulseAudio ou PipeWire sur Linux), traité en mémoire puis rejoué aussitôt sur
+//! la sortie par défaut. Rien n'est enregistré.
 
 pub mod dsp;
 mod engine;

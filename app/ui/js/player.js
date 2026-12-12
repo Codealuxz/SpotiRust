@@ -659,6 +659,33 @@ function watchMix() {
 
 export const getMixFade = () => mixFade;
 
+// Pour la vue set : ce que le Mix sait des titres à venir, sans rien demander au réseau.
+export const tempoOf = (uri) => tempo.known.get(uri) ?? null;
+
+// « synced » : le titre entrant sera calé sur le tempo du sortant ; « clash » : trop éloignés, le rythme est cassé ; « unknown » : fondu sans calage.
+export function predictTransition(fromUri, toUri) {
+  const from = tempoOf(fromUri);
+  const to = tempoOf(toUri);
+  if (!from || !to) return { style: 'unknown', ratio: null };
+  const ratio = tempoRatio(from, to);
+  return { style: Math.abs(ratio - 1) <= MIX_SYNC_MAX ? 'synced' : 'clash', ratio };
+}
+
+export function mixLengthLabel() {
+  if (mixFade !== MIX_FADE_AUTO) return `${mixFade} s`;
+  return `${MIX_RESERVE_MS[0] / 1000} à ${MIX_RESERVE_MS[MIX_RESERVE_MS.length - 1] / 1000} s`;
+}
+
+// Position du titre en cours où le prochain enchaînement commencera, ou null si le Mix est coupé.
+export function transitionStartMs() {
+  if (!state.mix || !state.track || !state.duration) return null;
+  const factor = engineReady() ? aheadFactor() : null;
+  if (factor && factor > 1) return Math.max(0, state.duration - MIX_SEAL_MS - (mix.reserveMs * factor) / (factor - 1));
+  return Math.max(0, state.duration - MIX_CUT_END_MS - MIX_OUT_MS);
+}
+
+export const mixInProgress = () => Boolean(mix.stage);
+
 export function setMixFade(id) {
   if (!MIX_FADES.some((fade) => fade.id === id)) return;
   mixFade = id;

@@ -25,6 +25,8 @@ mod probe;
 #[cfg(any(target_os = "macos", windows))]
 mod radio_view;
 #[cfg(not(any(target_os = "macos", windows)))]
+mod linux_devtools;
+#[cfg(not(any(target_os = "macos", windows)))]
 mod linux_shell;
 mod paths;
 mod plugins;
@@ -81,9 +83,9 @@ use crate::radio_view::ProbeMessage;
 #[cfg(any(target_os = "macos", windows))]
 use crate::toast::Toast;
 use crate::toast::{ToastConfig, ToastContent, ToastEvent};
-use crate::config::{BUNDLED_CLIENT_ID, CLIENT_ID_VARIABLE, LOOPBACK_ADDRESS};
+use crate::config::{BUNDLED_CLIENT_ID, CLIENT_ID_VARIABLE, LOOPBACK_ADDRESS, ORIGIN};
 #[cfg(any(target_os = "macos", windows))]
-use crate::config::{APP_NAME, ORIGIN};
+use crate::config::APP_NAME;
 
 #[cfg(any(target_os = "macos", windows))]
 const WINDOW_SIZE: (f64, f64) = (1180.0, 760.0);
@@ -102,11 +104,8 @@ const WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScree
 const PROBE_FLAG: &str = "--probe-api";
 const SPIN_WAIT_MAX_SECONDS: f32 = 2.0;
 const UI_LOG_LIMIT: usize = 500;
-#[cfg(any(target_os = "macos", windows))]
 const FRAME_SCRIPT_FILE: &str = "js/frame.js";
-#[cfg(any(target_os = "macos", windows))]
 const FRAME_SCRIPT: &str = include_str!("../ui/js/frame.js");
-#[cfg(any(target_os = "macos", windows))]
 const ORIGIN_PLACEHOLDER: &str = "__APP_ORIGIN__";
 /// Numérote les pastilles demandées : leur pochette arrive par le réseau, donc dans le désordre.
 #[cfg(any(target_os = "macos", windows))]
@@ -807,7 +806,6 @@ fn ensure_radio<'a>(
     radio.as_ref()
 }
 
-#[cfg(any(target_os = "macos", windows))]
 fn frame_script() -> String {
     let source = server::ui_source(FRAME_SCRIPT_FILE, FRAME_SCRIPT);
     String::from_utf8_lossy(&source).replace(ORIGIN_PLACEHOLDER, ORIGIN)

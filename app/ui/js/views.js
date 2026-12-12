@@ -1089,6 +1089,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       playToggle(onPlay, contextUri),
       shuffleToggle(source),
       mix ? mixToggle() : null,
+      mix ? barButton('queue', 'Vue set du Mix', () => navigate({ name: 'set' })) : null,
       library ? menus.libraryButton(entity.kind, entity.value, 'bar-button') : null,
       more,
       el('div', { class: 'bar-tools' }, tools),
@@ -1970,6 +1971,12 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
       cards(view, 'Tes artistes du moment', (artists ?? []).map(artistCard));
       cards(view, 'Playlists publiques', own.map(playlistCard));
       if (own.length === 0 && !artists?.length) view.append(el('p', { class: 'empty', text: 'Rien à afficher sur ton profil pour l’instant.' }));
+    },
+
+    async set(view, route, token) {
+      const { renderSet } = await import('./dj-set.js');
+      if (isStale(token)) return;
+      renderSet(view, { head, navigate, menus, toast, isStale, token, onLeave });
     },
 
     async stats(view, route, token) {

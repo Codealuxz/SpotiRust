@@ -385,7 +385,7 @@ function queueRow(track, index, { menus, toArtist }, onPlay, onRemove) {
   return row;
 }
 
-async function playQueued(tracks, index) {
+export async function playQueued(tracks, index) {
   const uris = tracks.slice(index).map((track) => track.uri);
   const context = player.getState().context;
   const contextUri = context?.virtual ? null : context?.uri ?? null;

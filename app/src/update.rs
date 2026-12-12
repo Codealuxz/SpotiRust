@@ -1,6 +1,6 @@
 //! Recherche d'une version plus récente parmi les publications GitHub du projet, et mise à jour automatique.
 //!
-//! Mac et Windows installé : la nouvelle version est téléchargée en arrière-plan, son empreinte SHA-256 comparée à
+//! Mac, Windows installé et Linux installé dans le dossier personnel : la nouvelle version est téléchargée en arrière-plan, son empreinte SHA-256 comparée à
 //! celle publiée avec la release, puis elle s'installe à la fermeture de l'app (ou tout de suite, sur demande).
 //! Windows portable : rien ne s'installe, la page de téléchargement s'ouvre.
 
@@ -98,6 +98,14 @@ fn asset_name(version: &str) -> Option<String> {
     {
         let installed = std::env::current_exe().ok()?.parent()?.join(UNINSTALLER).exists();
         return installed.then(|| format!("SpotiRust-{version}-windows-x64-setup.exe"));
+    }
+    // Linux : seulement un binaire posé dans le dossier personnel (install.sh le met dans ~/.local/bin), que l'app peut
+    // remplacer sans droits d'administrateur. Un binaire installé par le système reste à mettre à jour à la main.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        return exe.starts_with(&home).then(|| format!("SpotiRust-{version}-linux-x64.tar.gz"));
     }
     #[allow(unreachable_code)]
     {
@@ -236,7 +244,38 @@ rm -rf "$bundle.old" && mv "$bundle" "$bundle.old" && mv "$work/SpotiRust.app" "
         .map(|_| ())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Remplace le binaire une fois l'app fermée, avec l'icône posée par install.sh, par un petit script détaché.
+#[cfg(target_os = "linux")]
+fn install(archive: &Path, relaunch: bool) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let script = r#"
+pid="$1"; archive="$2"; exe="$3"; relaunch="$4"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+work="$(mktemp -d)" || exit 1
+tar -xzf "$archive" -C "$work" || exit 1
+dir="$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'SpotiRust-*' | head -n 1)"
+[ -n "$dir" ] && [ -f "$dir/spotirust" ] || exit 1
+install -m 755 "$dir/spotirust" "$exe.new" && mv -f "$exe.new" "$exe" || exit 1
+share="${XDG_DATA_HOME:-$HOME/.local/share}"
+icon="$share/icons/hicolor/256x256/apps/spotirust.png"
+[ -f "$icon" ] && [ -f "$dir/spotirust.png" ] && install -m 644 "$dir/spotirust.png" "$icon"
+rm -rf "$work" "$archive"
+[ "$relaunch" = "1" ] && nohup "$exe" > /dev/null 2>&1 < /dev/null &
+exit 0
+"#;
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("spotirust-update")
+        .arg(std::process::id().to_string())
+        .arg(archive)
+        .arg(exe)
+        .arg(if relaunch { "1" } else { "0" })
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn install(_: &Path, _: bool) -> std::io::Result<()> {
     Err(std::io::Error::other("non pris en charge"))
 }

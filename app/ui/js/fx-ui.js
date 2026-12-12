@@ -60,14 +60,19 @@ const PROCESSING_LABEL = 'Traitement audio';
 const PROCESSING_HINT = 'Coupé, le moteur ne capte plus rien : graves, réverb, écho, 8D, filtre et égaliseur restent enregistrés mais inactifs. La vitesse et la hauteur continuent de marcher.';
 const BLOCKED_FLAG = 'Indisponible';
 const BLOCKED_TEXTS = {
-  denied: {
-    short: 'macOS n’a pas autorisé la capture du son : la musique joue normalement, seule la vitesse agit.',
-    notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son : la musique joue normalement, sans effets. Clique sur Autoriser pour que macOS te repose la question.',
-  },
+  denied: IS_LINUX
+    ? {
+        short: 'Le son de SpotiRust n’a pas pu être capté : la musique joue normalement, seule la vitesse agit.',
+        notice: 'Le moteur n’entend pas le son de SpotiRust : la musique joue normalement, sans effets. Relance l’app ; si rien ne change, joins le journal (lance spotirust dans un terminal) à ton signalement.',
+      }
+    : {
+        short: 'macOS n’a pas autorisé la capture du son : la musique joue normalement, seule la vitesse agit.',
+        notice: 'SpotiRust n’a pas reçu l’autorisation de capter son propre son : la musique joue normalement, sans effets. Clique sur Autoriser pour que macOS te repose la question.',
+      },
   unsupported: IS_LINUX
     ? {
-        short: 'Sous Linux, les effets sonores et la vitesse ne sont pas encore disponibles : la musique joue normalement.',
-        notice: 'Sous Linux, SpotiRust ne capte pas encore son propre son : la musique joue normalement, sans graves, réverb, écho, 8D, filtre, égaliseur ni changement de vitesse.',
+        short: 'Les effets sonores demandent PulseAudio ou PipeWire et le paquet pulseaudio-utils : seule la vitesse agit.',
+        notice: 'Les effets sonores demandent PulseAudio, ou PipeWire avec pipewire-pulse, et le paquet pulseaudio-utils (commandes pactl, parec et pacat). La vitesse et la hauteur fonctionnent, pas les graves, la réverb, l’écho, le 8D, le filtre ni l’égaliseur.',
       }
     : IS_MAC
     ? {

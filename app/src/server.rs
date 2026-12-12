@@ -28,7 +28,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 72] = [
+const ASSETS: [Asset; 73] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -37,6 +37,7 @@ const ASSETS: [Asset; 72] = [
     Asset { path: "/js/trame-loader.js", file: "js/trame-loader.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/trame-loader.js") },
     Asset { path: "/js/shortcuts.js", file: "js/shortcuts.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/shortcuts.js") },
     Asset { path: "/js/history.js", file: "js/history.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/history.js") },
+    Asset { path: "/js/dj-set.js", file: "js/dj-set.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/dj-set.js") },
     Asset { path: "/js/retro.js", file: "js/retro.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/retro.js") },
     Asset { path: "/js/genres.js", file: "js/genres.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/genres.js") },
     Asset { path: "/js/update.js", file: "js/update.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/update.js") },

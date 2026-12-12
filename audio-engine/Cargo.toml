@@ -21,6 +21,9 @@ objc2-core-audio-types = { version = "0.3.2", default-features = false, features
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSValue"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28.0"
 windows-core = "0.62.2"

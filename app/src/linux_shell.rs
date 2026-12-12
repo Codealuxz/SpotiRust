@@ -200,14 +200,21 @@ fn launch_browser() -> Result<Child, String> {
     let browser = find_browser().ok_or("Google Chrome introuvable : installe-le (ou Chromium, Brave, Edge) pour lancer SpotiRust")?;
     let profile = crate::paths::web_data_dir().ok_or("dossier personnel introuvable")?.join("Chrome");
     println!("[app] interface ouverte dans {}", browser.display());
-    Command::new(&browser)
+    let mut command = Command::new(&browser);
+    // Sans canal DevTools, la page s'ouvre quand même : seule la vitesse de lecture manquera.
+    let devtools = crate::linux_devtools::prepare(&mut command).inspect_err(|error| eprintln!("[app] canal DevTools indisponible : {error}")).ok();
+    let child = command
         .arg(format!("--app={ORIGIN}/"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg(format!("--class={APP_NAME}"))
         .arg(format!("--window-size={WINDOW_SIZE}"))
         .args(["--autoplay-policy=no-user-gesture-required", "--no-first-run", "--no-default-browser-check"])
         .spawn()
-        .map_err(|error| format!("{} ne démarre pas : {error}", browser.display()))
+        .map_err(|error| format!("{} ne démarre pas : {error}", browser.display()))?;
+    if let Some(devtools) = devtools {
+        devtools.inject_into_frames(crate::frame_script());
+    }
+    Ok(child)
 }
 
 /// Demande à Chrome de se fermer proprement : tué net, il proposerait de restaurer la session au prochain lancement.
