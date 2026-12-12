@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use wasapi::{AudioCaptureClient, AudioClient, AudioRenderClient, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, WaveFormat};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
-use windows::Win32::Media::Audio::{IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume};
+use windows::Win32::Media::Audio::{AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume};
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows::core::Interface;
@@ -39,6 +39,8 @@ const TAIL_AFTER_WAITS: u32 = 3;
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
 /// Relire tous les processus depuis le fil audio coûte : le volume de l'app n'est surveillé que toutes les 5 s.
 const VOLUME_WATCH: Duration = Duration::from_secs(5);
+/// Tant que la session de l'app n'est pas trouvée, le moteur ne peut pas reprendre son son : il la cherche chaque seconde.
+const VOLUME_SEARCH: Duration = Duration::from_secs(1);
 const REBUILD_DELAY: Duration = Duration::from_millis(400);
 const STOP_POLL: Duration = Duration::from_millis(100);
 
@@ -164,6 +166,47 @@ pub fn other_audio_playing(app_pid: i32) -> Option<Vec<(i32, String, bool, bool)
     Some(names)
 }
 
+fn render_devices(enumerator: &DeviceEnumerator) -> Vec<Device> {
+    let Ok(collection) = enumerator.get_device_collection(Direction::Render) else { return Vec::new() };
+    (&collection).into_iter().filter_map(Result::ok).collect()
+}
+
+/// Sortie où l'app joue vraiment : avec VoiceMeeter ou un réglage « sortie par app » de Windows, ce n'est pas
+/// forcément la sortie par défaut. Une session en cours de lecture l'emporte sur une session simplement ouverte.
+fn app_device(enumerator: &DeviceEnumerator, tree: &HashSet<u32>) -> Option<Device> {
+    let mut opened = None;
+    for device in render_devices(enumerator) {
+        match app_session_state(&device, tree) {
+            Some(true) => return Some(device),
+            Some(false) if opened.is_none() => opened = Some(device),
+            _ => {}
+        }
+    }
+    opened
+}
+
+/// `Some(true)` si un processus de `tree` joue sur `device`, `Some(false)` s'il y a seulement une session ouverte.
+fn app_session_state(device: &Device, tree: &HashSet<u32>) -> Option<bool> {
+    let mut found = None;
+    // SAFETY: appels COM ordinaires sur un périphérique valide, depuis un fil où COM est ouvert.
+    unsafe {
+        let manager = device.as_immdevice().Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
+        let sessions = manager.GetSessionEnumerator().ok()?;
+        for index in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(session) = sessions.GetSession(index) else { continue };
+            let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
+            if !control.GetProcessId().is_ok_and(|pid| tree.contains(&pid)) {
+                continue;
+            }
+            if session.GetState().is_ok_and(|state| state == AudioSessionStateActive) {
+                return Some(true);
+            }
+            found = Some(false);
+        }
+    }
+    found
+}
+
 /// Réglages de volume, dans le mélangeur de Windows, des sessions audio ouvertes par les processus de `tree`.
 fn session_volumes(device: &Device, tree: &HashSet<u32>) -> Vec<ISimpleAudioVolume> {
     let mut volumes = Vec::new();
@@ -203,11 +246,11 @@ fn write_volume(volume: &ISimpleAudioVolume, level: f32) {
 pub fn restore_app_volume(app_pid: i32) -> bool {
     let _com = Com::enter();
     let Ok(enumerator) = DeviceEnumerator::new() else { return false };
-    let Ok(device) = enumerator.get_default_device(Direction::Render) else { return false };
     let mut tree = descendants(&processes(), app_pid as u32);
     // La session du moteur lui-même n'est jamais baissée.
     tree.remove(&(app_pid as u32));
-    let volumes = session_volumes(&device, &tree);
+    // Toutes les sorties : une app restée muette sur une autre sortie que celle par défaut le resterait sinon pour de bon.
+    let volumes: Vec<_> = render_devices(&enumerator).iter().flat_map(|device| session_volumes(device, &tree)).collect();
     for volume in &volumes {
         if read_volume(volume).is_some_and(|level| level <= LEFTOVER_CEILING) {
             write_volume(volume, 1.0);
@@ -335,8 +378,12 @@ struct Session {
 impl Session {
     fn open(pid: u32, shared: &Arc<Shared>) -> Result<Self, EngineError> {
         let enumerator = DeviceEnumerator::new().map_err(failed("énumération des sorties"))?;
-        let device = enumerator.get_default_device(Direction::Render).map_err(failed("sortie par défaut"))?;
+        let device = match app_device(&enumerator, &descendants(&processes(), pid)) {
+            Some(device) => device,
+            None => enumerator.get_default_device(Direction::Render).map_err(failed("sortie par défaut"))?,
+        };
         let device_id = device.get_id().map_err(failed("identifiant de la sortie"))?;
+        eprintln!("[fx] sortie : {}", device.get_friendlyname().unwrap_or_else(|_| device_id.clone()));
 
         let mut render = device.get_iaudioclient().map_err(failed("ouverture de la sortie"))?;
         let sample_rate = render.get_mixformat().map_err(failed("format de la sortie"))?.get_samplespersec();
@@ -361,7 +408,7 @@ impl Session {
         render.start_stream().map_err(failed("démarrage de la sortie"))?;
         capture.start_stream().map_err(failed("démarrage de la capture"))?;
 
-        Ok(Self {
+        let mut session = Self {
             pid,
             enumerator,
             device,
@@ -381,7 +428,19 @@ impl Session {
             quiet_waits: 0,
             checked_at: Instant::now(),
             volume_watched_at: Instant::now(),
-        })
+        };
+        session.watch_volume();
+        Ok(session)
+    }
+
+    /// Identifiant de la sortie où l'app joue en ce moment, sinon de la sortie par défaut.
+    fn wanted_device_id(&self) -> Option<String> {
+        let tree = descendants(&processes(), self.pid);
+        let device = match app_device(&self.enumerator, &tree) {
+            Some(device) => device,
+            None => self.enumerator.get_default_device(Direction::Render).ok()?,
+        };
+        device.get_id().ok()
     }
 
     fn frames_in(&self, milliseconds: u32) -> u32 {
@@ -413,11 +472,11 @@ impl Session {
 
         if self.checked_at.elapsed() >= HOUSEKEEPING {
             self.checked_at = Instant::now();
-            let current = self.enumerator.get_default_device(Direction::Render).and_then(|device| device.get_id());
-            if current.is_ok_and(|id| id != self.device_id) {
-                return Ok(Pump::OutputChanged);
-            }
-            if self.volume_watched_at.elapsed() >= VOLUME_WATCH {
+            let watch_every = if self.volume.is_some() { VOLUME_WATCH } else { VOLUME_SEARCH };
+            if self.volume_watched_at.elapsed() >= watch_every {
+                if self.wanted_device_id().is_some_and(|id| id != self.device_id) {
+                    return Ok(Pump::OutputChanged);
+                }
                 self.volume_watched_at = Instant::now();
                 self.watch_volume();
             }

@@ -54,3 +54,30 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     options.open(&draft)?.write_all(bytes)?;
     fs::rename(&draft, path)
 }
+
+/// Sous Windows, l'app n'a pas de console : ses messages vont dans `%APPDATA%\\SpotiRust\\spotirust.log`,
+/// que l'on peut demander à quelqu'un dont le son ne marche pas.
+#[cfg(all(windows, not(debug_assertions)))]
+pub fn log_to_file() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+
+    const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let Some(dir) = data_dir() else { return };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("spotirust.log");
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_MAX_BYTES) {
+        let _ = fs::rename(&path, dir.join("spotirust.old.log"));
+    }
+    let Ok(file) = fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    let Ok(copy) = file.try_clone() else { return };
+    // SAFETY: les handles viennent de fichiers ouverts et ne sont plus fermés : ils restent valides jusqu'à la fin du processus.
+    unsafe {
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(file.into_raw_handle()));
+        let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(copy.into_raw_handle()));
+    }
+    println!("--- démarrage de SpotiRust {} ---", env!("CARGO_PKG_VERSION"));
+}

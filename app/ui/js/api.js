@@ -36,6 +36,9 @@ function waitLabel(ms) {
   return `${Math.max(1, Math.ceil(ms / 1000))} s`;
 }
 
+export const cooldownLeft = () => Math.max(0, cooldownUntil - Date.now());
+export const cooldownLabel = () => waitLabel(cooldownLeft());
+
 const rateLimitedMessage = () => `Spotify bloque les requêtes de cette app encore ${waitLabel(cooldownUntil - Date.now())}.`;
 class ApiError extends Error {
   constructor(status, message) {

@@ -1,4 +1,4 @@
-import { get, post, put, del } from './api.js';
+import { get, post, put, del, cooldownLeft, cooldownLabel } from './api.js';
 import { log, request, send } from './bridge.js';
 import { forgetLikedLibrary, likedLibrary } from './liked-library.js';
 import { el } from './dom.js';
@@ -26,6 +26,7 @@ const STATUS_BAD_REQUEST = 400;
 const STATUS_UNAUTHORIZED = 401;
 const STATUS_FORBIDDEN = 403;
 const STATUS_NOT_FOUND = 404;
+const STATUS_RATE_LIMITED = 429;
 
 const OPEN_URL = 'https://open.spotify.com';
 const SPOTIFY_ID = '[0-9A-Za-z]{22}';
@@ -289,12 +290,72 @@ async function sendWithFallback(change, path, query, body) {
   }
 }
 
+// Pendant un blocage imposé par Spotify, un like n'est pas perdu : il est gardé ici et envoyé à la levée du blocage.
+const PENDING_LIKES_KEY = 'spotirust.pendingLikes';
+const PENDING_RETRY_MS = 60_000;
+let pendingTimer = null;
+
+function pendingLikes() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(PENDING_LIKES_KEY) ?? '{}');
+    return stored && typeof stored === 'object' ? stored : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePendingLikes(likes) {
+  if (Object.keys(likes).length) localStorage.setItem(PENDING_LIKES_KEY, JSON.stringify(likes));
+  else localStorage.removeItem(PENDING_LIKES_KEY);
+}
+
+function scheduleLikesFlush() {
+  clearTimeout(pendingTimer);
+  if (!Object.keys(pendingLikes()).length) return;
+  pendingTimer = setTimeout(flushPendingLikes, Math.max(cooldownLeft(), 0) + PENDING_RETRY_MS / 6);
+}
+
+async function flushPendingLikes() {
+  for (const [uri, saved] of Object.entries(pendingLikes())) {
+    let outcome = `envoyé (${saved ? 'ajout' : 'retrait'})`;
+    try {
+      await sendWithFallback(saved ? put : del, PATH_LIBRARY, { uris: uri }, { uris: [uri] });
+    } catch (error) {
+      if (error.status === STATUS_RATE_LIMITED) break;
+      outcome = `abandonné (${error.status ?? error.name})`;
+    }
+    const left = pendingLikes();
+    delete left[uri];
+    savePendingLikes(left);
+    log(`like en attente ${outcome}`);
+  }
+  forgetLikedLibrary();
+  scheduleLikesFlush();
+}
+
+scheduleLikesFlush();
+
 // Titres, albums et playlists passent par la même route de bibliothèque ; seuls les titres comptent comme « likés ».
+// Renvoie « pending » quand un like est mis en attente d'un blocage de Spotify.
 async function setSaved(uri, saved) {
-  await sendWithFallback(saved ? put : del, PATH_LIBRARY, { uris: uri }, { uris: [uri] });
+  let state = 'sent';
+  try {
+    await sendWithFallback(saved ? put : del, PATH_LIBRARY, { uris: uri }, { uris: [uri] });
+    const left = pendingLikes();
+    if (uri in left) savePendingLikes((delete left[uri], left));
+  } catch (error) {
+    if (error.status !== STATUS_RATE_LIMITED || !isTrackUri(uri)) throw error;
+    savePendingLikes({ ...pendingLikes(), [uri]: saved });
+    scheduleLikesFlush();
+    log(`like mis en attente du blocage (${cooldownLabel()})`);
+    state = 'pending';
+  }
   if (isTrackUri(uri)) forgetLikedLibrary();
   (isTrackUri(uri) ? likedChanges : savedChanges).emit(isTrackUri(uri) ? { uri, liked: saved } : { uri, saved });
+  return state;
 }
+
+const pendingNotice = (saved) => `${saved ? 'Like gardé' : 'Retrait gardé'} : Spotify bloque l'app encore ${cooldownLabel()}, il sera envoyé ensuite.`;
 
 // Un appel par lot de 40 URI, la limite de la route.
 export async function loadSaved(uris) {
@@ -302,9 +363,13 @@ export async function loadSaved(uris) {
   const saved = new Map();
   for (let start = 0; start < unique.length; start += CONTAINS_MAX) {
     const chunk = unique.slice(start, start + CONTAINS_MAX);
-    const values = await get(PATH_LIBRARY_CONTAINS, { uris: chunk.join(',') });
+    const values = await get(PATH_LIBRARY_CONTAINS, { uris: chunk.join(',') }).catch((error) => {
+      if (error.status !== STATUS_RATE_LIMITED || !chunk.some((uri) => uri in pendingLikes())) throw error;
+      return [];
+    });
     chunk.forEach((uri, index) => saved.set(uri, Array.isArray(values) && values[index] === true));
   }
+  for (const [uri, liked] of Object.entries(pendingLikes())) if (saved.has(uri)) saved.set(uri, liked);
   return saved;
 }
 
@@ -693,8 +758,8 @@ function createActions({ navigate, toast, currentRoute, reload, playLiked }) {
     // Renvoie true si le changement a eu lieu.
     async changeLiked(uri, liked) {
       try {
-        await setSaved(uri, liked);
-        if (liked) notify(`Ajouté aux ${LIKED_NAME}`);
+        if (await setSaved(uri, liked) === 'pending') notify(pendingNotice(liked));
+        else if (liked) notify(`Ajouté aux ${LIKED_NAME}`);
         else notifyUndo(`Retiré des ${LIKED_NAME}`, () => actions.changeLiked(uri, true));
         return true;
       } catch (error) {
@@ -1561,7 +1626,7 @@ export function createMenus(host) {
     button.dataset.busy = 'true';
     showSaved(button, true);
     try {
-      await setSaved(uri, true);
+      if (await setSaved(uri, true) === 'pending') notify(pendingNotice(true));
     } catch (error) {
       showSaved(button, false);
       log(`like en échec : ${statusOf(error)}`);

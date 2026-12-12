@@ -208,6 +208,50 @@ pub fn usage() -> Value {
     })
 }
 
+// Relevé des appels réellement partis vers Spotify, par route : il dit qui consomme le quota avant un blocage.
+const TALLY_EVERY: Duration = Duration::from_secs(10 * MINUTE);
+const TALLY_TOP: usize = 8;
+
+struct Tally {
+    since: Instant,
+    total: u32,
+    routes: HashMap<String, u32>,
+}
+
+static TALLY: OnceLock<Mutex<Tally>> = OnceLock::new();
+
+fn route_of(path: &str) -> String {
+    path.split('/')
+        .map(|part| if part.len() >= 16 || part.chars().all(|c| c.is_ascii_digit()) && !part.is_empty() { ":id" } else { part })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn tally_summary(tally: &Tally) -> String {
+    let mut routes: Vec<_> = tally.routes.iter().collect();
+    routes.sort_by(|a, b| b.1.cmp(a.1));
+    let top: Vec<String> = routes.iter().take(TALLY_TOP).map(|(route, count)| format!("{count} {route}")).collect();
+    format!("{} requêtes en {} min : {}", tally.total, tally.since.elapsed().as_secs() / MINUTE, top.join(", "))
+}
+
+fn count_request(method: &str, path: &str) {
+    let lock = TALLY.get_or_init(|| Mutex::new(Tally { since: Instant::now(), total: 0, routes: HashMap::new() }));
+    let mut tally = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    tally.total += 1;
+    *tally.routes.entry(format!("{method} {}", route_of(path))).or_default() += 1;
+    if tally.since.elapsed() >= TALLY_EVERY {
+        println!("[api] relevé : {}", tally_summary(&tally));
+        *tally = Tally { since: Instant::now(), total: 0, routes: HashMap::new() };
+    }
+}
+
+fn print_tally() {
+    if let Some(lock) = TALLY.get() {
+        let tally = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        println!("[api] relevé avant le refus : {}", tally_summary(&tally));
+    }
+}
+
 fn budget_spent() -> bool {
     let (lock, _) = gate();
     let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -544,6 +588,7 @@ pub fn call(auth: &Auth, http: &reqwest::blocking::Client, request: &ApiRequest)
             None if method != reqwest::Method::GET => builder.header("Content-Length", "0"),
             None => builder,
         };
+        count_request(method.as_str(), &request.path);
         let response = match builder.send() {
             Ok(response) => response,
             Err(error) => {
@@ -597,6 +642,7 @@ pub fn call(auth: &Auth, http: &reqwest::blocking::Client, request: &ApiRequest)
                 }
                 _ => {
                     block(wait.unwrap_or(DEFAULT_BLOCK));
+                    print_tally();
                     println!(
                         "[api] trop de requêtes, délai imposé : {} s",
                         wait.map_or(0, |wait| wait.as_secs())

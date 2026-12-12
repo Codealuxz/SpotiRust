@@ -194,14 +194,14 @@
 .settings-page.is-entering .settings-page-head { animation: fx-rise 360ms var(--ease) backwards; }
 .settings-stack { display: grid; gap: 12px; }
 .settings-stack.is-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.settings-section { display: grid; align-content: start; gap: 14px; min-width: 0; padding: 20px 22px 22px; border-radius: 24px; background: var(--bg); }
+.settings-section { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; min-width: 0; padding: 20px 22px 22px; border-radius: 24px; background: var(--bg); }
 .settings-page.is-entering .settings-section { animation: fx-rise 420ms var(--ease) backwards; }
 .settings-page.is-entering .settings-section:nth-child(2) { animation-delay: 50ms; }
 .settings-page.is-entering .settings-section:nth-child(3) { animation-delay: 100ms; }
 .settings-page.is-entering .settings-section:nth-child(4) { animation-delay: 150ms; }
 .settings-page.is-entering .settings-section:nth-child(n + 5) { animation-delay: 200ms; }
 .settings-section-head { display: flex; align-items: center; gap: 10px; min-height: 20px; color: var(--muted); }
-.settings-section-head .section-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--text); }
+.settings-section-head .section-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 15px; font-weight: 700; color: var(--text); }
 .settings-section-head .settings-flag { margin-left: auto; }
 .settings-section > .settings-hint { margin-top: -8px; }
 .settings-section .thumb-row { margin: 0; gap: 8px; }
@@ -421,13 +421,15 @@ html.in-settings .main { scrollbar-gutter: stable; }
 
 .fx-karaoke { position: relative; }
 .fx-karaoke .settings-section-head .fx-karaoke-off {
+  display: none;
   margin-left: auto;
   opacity: 0;
   transform: translateX(4px);
   pointer-events: none;
   transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.fx-karaoke.is-on:not(.is-confirming) .settings-section-head .fx-karaoke-off { opacity: 1; transform: none; pointer-events: auto; }
+.fx-karaoke.is-on:not(.is-confirming) .settings-section-head .fx-karaoke-off { display: inline-flex; opacity: 1; transform: none; pointer-events: auto; animation: fx-karaoke-off-in 200ms cubic-bezier(0.22, 1, 0.36, 1); }
+@keyframes fx-karaoke-off-in { from { opacity: 0; transform: translateX(4px); } }
 
 .fx-karaoke-confirm {
   position: absolute;

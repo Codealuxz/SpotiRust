@@ -80,6 +80,11 @@ const LEVEL_RISE_SECONDS: f32 = 6.0;
 const LEVEL_GATE_DB: f32 = -45.0;
 // La mesure ignore l'extrême grave, qui pèse beaucoup en énergie et peu à l'oreille.
 const LEVEL_DETECTOR_HZ: f32 = 150.0;
+// Place gardée avant les effets pour ce que graves et égaliseur ajoutent : la hausse s'entend en entier
+// au lieu d'être reprise par le limiteur de sortie. Au-delà, le limiteur reste le filet de sécurité.
+// Les 6 premiers dB passent sans rien baisser : un titre normalisé (−16 dB en moyenne) a déjà cette marge sous ses crêtes.
+const BOOST_ALLOWANCE_DB: f32 = 6.0;
+const BOOST_ROOM_MAX_DB: f32 = 18.0;
 const UNPANNED: [f32; 4] = [1.0, 0.0, 1.0, 0.0];
 
 #[derive(Clone, Copy)]
@@ -789,6 +794,8 @@ pub struct Processor {
     bands: [Biquad; MAX_BANDS],
     bass_db: Smoothed,
     bass: Biquad,
+    boost_room_db: Smoothed,
+    boost_room: f64,
     lowpass_amount: Smoothed,
     lowpass: Biquad,
     pan_depth: Smoothed,
@@ -830,6 +837,8 @@ impl Processor {
             band_frequency: array::from_fn(|index| per_block(neutral.bands[index].frequency)),
             bands: [Biquad::BYPASSED; MAX_BANDS],
             bass_db: per_block(0.0),
+            boost_room_db: per_block(0.0),
+            boost_room: 1.0,
             bass: Biquad::BYPASSED,
             lowpass_amount: per_block(0.0),
             lowpass: Biquad::BYPASSED,
@@ -884,9 +893,10 @@ impl Processor {
         }
         self.block_position = (self.block_position + 1) % BLOCK_FRAMES;
 
+        let room = self.boost_room;
         let mut frame = self.leveler.process([left, right].map(|sample| {
             if sample.is_finite() { f64::from(sample.clamp(-INPUT_LIMIT, INPUT_LIMIT)) } else { 0.0 }
-        }));
+        })).map(|sample| sample * room);
         for band in &mut self.bands[..self.layout_count] {
             frame = band.process(frame);
         }
@@ -962,6 +972,9 @@ impl Processor {
     fn update_block(&mut self) {
         self.leveler.update(self.target.normalize);
         self.update_equalizer();
+        self.boost_room_db.target = self.wanted_boost_room();
+        self.boost_room_db.advance();
+        self.boost_room = 10f64.powf(-f64::from(self.boost_room_db.value) / 20.0);
         if self.bass_db.advance() {
             if self.bass_db.value == 0.0 {
                 self.bass.bypass();
@@ -994,6 +1007,13 @@ impl Processor {
         }
         self.pan_depth.advance();
         self.panner.retarget(self.pan_depth.value, self.target.pan8d_period, BLOCK_FRAMES as f32 / self.sample_rate);
+    }
+
+    /// Plus forte hausse demandée par les graves et l'égaliseur, comptée une fois pour toutes avant les effets.
+    fn wanted_boost_room(&self) -> f32 {
+        let count = self.target.band_count.min(self.target.bands.len());
+        let equalizer = self.target.bands[..count].iter().map(|band| band.gain_db).fold(0.0, f32::max);
+        (self.target.bass_db.max(0.0) + equalizer - BOOST_ALLOWANCE_DB).clamp(0.0, BOOST_ROOM_MAX_DB)
     }
 
     /// Le nombre de bandes fixe la forme de chaque filtre (étagère ou cloche) : pour en changer
@@ -1079,8 +1099,9 @@ mod tests {
         let at_50_hz = gain_db(&mut processor(&params), 50.0);
         let at_5_khz = gain_db(&mut processor(&params), 5_000.0);
 
-        assert!((10.0..=12.2).contains(&at_50_hz), "gain à 50 Hz : {at_50_hz} dB");
-        assert!(at_5_khz.abs() < 0.2, "gain à 5 kHz : {at_5_khz} dB");
+        let room = 12.0 - BOOST_ALLOWANCE_DB;
+        assert!((10.0..=12.2).contains(&(at_50_hz - at_5_khz)), "écart 50 Hz / 5 kHz : {} dB", at_50_hz - at_5_khz);
+        assert!((at_5_khz + room).abs() < 0.2, "gain à 5 kHz : {at_5_khz} dB, place réservée {room} dB");
     }
 
     #[test]
@@ -1096,6 +1117,8 @@ mod tests {
         let at_1_khz = gain_db(&mut processor(&params), 1_000.0);
         let at_18_khz = gain_db(&mut processor(&params), 18_000.0);
 
+        let room = 9.0 - BOOST_ALLOWANCE_DB;
+        let (at_30_hz, at_1_khz, at_18_khz) = (at_30_hz + room, at_1_khz + room, at_18_khz + room);
         assert!((-9.5..=-7.0).contains(&at_30_hz), "gain à 30 Hz : {at_30_hz} dB");
         assert!((5.0..=7.0).contains(&at_1_khz), "gain à 1 kHz : {at_1_khz} dB");
         assert!((7.0..=9.5).contains(&at_18_khz), "gain à 18 kHz : {at_18_khz} dB");
@@ -1255,6 +1278,32 @@ mod tests {
             assert!(left.is_finite() && right.is_finite(), "échantillon non fini à la trame {frame}");
             assert!(left.abs() <= CEILING && right.abs() <= CEILING, "crête dépassée à la trame {frame}");
         }
+    }
+
+    #[test]
+    fn boosted_bass_stays_louder_than_the_rest() {
+        let rate = 48_000.0;
+        let mut boosted = processor(&Params { bass_db: 12.0, normalize: 0.0, ..Params::default() });
+        let (mut low, mut mid, mut low_ref, mut mid_ref) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut neutral = processor(&Params { normalize: 0.0, ..Params::default() });
+        for frame in 0..(rate as usize * 2) {
+            let time = frame as f32 / rate;
+            let bass = 0.2 * (std::f32::consts::TAU * 50.0 * time).sin();
+            let voice = 0.2 * (std::f32::consts::TAU * 1_000.0 * time).sin();
+            let (left, _) = boosted.process(bass + voice, bass + voice);
+            let (reference, _) = neutral.process(bass + voice, bass + voice);
+            assert!(left.abs() < CEILING, "le limiteur a dû intervenir à la trame {frame}");
+            if frame > rate as usize {
+                let phase_low = (std::f32::consts::TAU * 50.0 * time).sin();
+                let phase_mid = (std::f32::consts::TAU * 1_000.0 * time).sin();
+                low += f64::from(left * phase_low);
+                mid += f64::from(left * phase_mid);
+                low_ref += f64::from(reference * phase_low);
+                mid_ref += f64::from(reference * phase_mid);
+            }
+        }
+        let gap_db = 20.0 * ((low / mid).abs() / (low_ref / mid_ref).abs()).log10();
+        assert!(gap_db > 10.0, "les graves ne passent que {gap_db:.1} dB au-dessus du reste");
     }
 
     #[test]

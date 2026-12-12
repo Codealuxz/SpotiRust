@@ -824,6 +824,8 @@ fn user_folder_name() -> Option<String> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    paths::log_to_file();
     let built_in =
         std::env::var(CLIENT_ID_VARIABLE).ok().or_else(|| BUNDLED_CLIENT_ID.map(str::to_string)).unwrap_or_default();
     let apps = Arc::new(AppStore::load(built_in.clone()));

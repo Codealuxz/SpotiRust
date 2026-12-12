@@ -125,6 +125,11 @@ const PEEK_QUEUE_RETRY_MS = 300;
 const PEEK_BUSY = 'busy';
 const PEEK_REMOTE = 'remote';
 const REMOTE_POLL_MS = 4000;
+// Sans autre appareil en lecture, l'état distant est relu de moins en moins souvent : une app en pause des heures
+// ne doit pas user le quota de Spotify toutes les 4 s.
+const REMOTE_QUIET_POLL_MS = 15000;
+const REMOTE_IDLE_POLL_MS = 60000;
+const REMOTE_QUIET_AFTER_MS = 2 * 60 * 1000;
 const REMOTE_AFTER_LOSS_MS = 1200;
 const REMOTE_SETTLE_MS = 700;
 const REMOTE_HOLD_MS = 6000;
@@ -992,7 +997,7 @@ function createPlayer(name) {
     if (!document.hidden) checkDevice('contrôle régulier');
   }, DEVICE_CHECK_MS);
   setInterval(() => {
-    if (!document.hidden) followRemote();
+    if (!document.hidden && performance.now() - lastRemotePoll >= remotePollGap()) followRemote();
   }, REMOTE_POLL_MS);
   followRemote();
 }
@@ -1227,8 +1232,21 @@ function leaveRemote() {
   notify();
 }
 
+let lastRemotePoll = 0;
+let remoteQuietSince = performance.now();
+
+function remotePollGap() {
+  if (state.remote || playsHere()) return REMOTE_POLL_MS;
+  return performance.now() - remoteQuietSince < REMOTE_QUIET_AFTER_MS ? REMOTE_QUIET_POLL_MS : REMOTE_IDLE_POLL_MS;
+}
+
 export async function followRemote() {
-  if (peek.active || warm.active || playsHere() || performance.now() < remoteHoldUntil) return;
+  if (peek.active || warm.active || performance.now() < remoteHoldUntil) return;
+  if (playsHere()) {
+    remoteQuietSince = performance.now();
+    return;
+  }
+  lastRemotePoll = performance.now();
   const turn = ++remoteTurn;
   let data;
   try {
@@ -1240,8 +1258,13 @@ export async function followRemote() {
   if (turn !== remoteTurn || playsHere() || performance.now() < remoteHoldUntil) return;
   const device = data?.device;
   const elsewhere = Boolean(device) && (!device.id || device.id !== state.deviceId);
-  if (elsewhere && TRACK_URI_PATTERN.test(data.item?.uri ?? '')) mirrorRemote(data);
-  else if (state.remote) leaveRemote();
+  if (elsewhere && TRACK_URI_PATTERN.test(data.item?.uri ?? '')) {
+    mirrorRemote(data);
+    remoteQuietSince = performance.now();
+  } else if (state.remote) {
+    leaveRemote();
+    remoteQuietSince = performance.now();
+  }
 }
 
 async function remoteCommand(send) {
