@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  Sur iPhone et Apple Watch : <a href="https://github.com/Codealuxz/SpotiRust-iPhone"><b>SpotiRust iPhone</b></a>
+  Sur iPhone, Apple Watch et Android : <a href="https://github.com/Codealuxz/SpotiRust-Mobile"><b>SpotiRust Mobile</b></a>
 </p>
 
 <p align="center">
@@ -40,13 +40,13 @@
 | **Retour haptique** (macOS) | Le trackpad répond aux boutons et aux curseurs, et vibre avec la musique : grosse caisse, caisse claire, charleston, graves tenus |
 | **Hors ligne partiel** | Les playlists déjà ouvertes s'affichent depuis le disque, puis se mettent à jour en glissant |
 | **Ressources** | Une page qui montre ce que l'app consomme réellement |
-| **iPhone et Apple Watch** | Dans un dépôt à part : [SpotiRust iPhone](https://github.com/Codealuxz/SpotiRust-iPhone), avec la reprise de la session du PC |
+| **iPhone, Apple Watch et Android** | Dans un dépôt à part : [SpotiRust Mobile](https://github.com/Codealuxz/SpotiRust-Mobile), avec la reprise de la session du PC |
 
 ## Version téléphone
 
-L'app iPhone (et sa version Apple Watch) vit dans son propre dépôt : [**SpotiRust iPhone**](https://github.com/Codealuxz/SpotiRust-iPhone). Elle se builde avec xtool ou Xcode, la marche à suivre est dans son README.
+Les apps iPhone (avec sa version Apple Watch) et Android vivent dans leur propre dépôt : [**SpotiRust Mobile**](https://github.com/Codealuxz/SpotiRust-Mobile). L'iPhone se builde avec xtool ou Xcode ; pour Android, chaque release contient une APK signée prête à installer. La marche à suivre est dans son README.
 
-Pas besoin de se reconnecter sur le téléphone : dans SpotiRust sur le PC, **Réglages > Compte > Exporter vers le téléphone** copie la session Spotify. Colle-la dans l'app iPhone, à la connexion.
+Pas besoin de se reconnecter sur le téléphone : dans SpotiRust sur le PC, **Réglages > Compte > Exporter vers le téléphone** copie la session Spotify. Colle-la dans l'app du téléphone, à la connexion.
 
 ## Comment c'est construit
 
