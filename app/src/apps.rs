@@ -65,7 +65,8 @@ impl AppStore {
         let mut apps: Vec<SpotifyApp> = Vec::new();
         for app in stored.apps.drain(..) {
             let Ok(client_id) = normalize_id(&app.client_id) else { continue };
-            if client_id == built_in || apps.iter().any(|known| known.client_id == client_id) {
+            // Celle qui double l'app fournie reste dans le fichier : une version compilée sans elle en aura besoin.
+            if apps.iter().any(|known| known.client_id == client_id) {
                 continue;
             }
             apps.push(SpotifyApp { client_id, name: normalize_name(&app.name) });
@@ -142,7 +143,7 @@ impl AppStore {
         };
         // Compilée sans identifiant, l'app n'en fournit aucune : l'utilisateur relie la sienne.
         let mut apps = if self.built_in.is_empty() { Vec::new() } else { vec![entry(&self.built_in, BUILT_IN_NAME, true)] };
-        apps.extend(stored.apps.iter().map(|app| entry(&app.client_id, &app.name, false)));
+        apps.extend(stored.apps.iter().filter(|app| app.client_id != self.built_in).map(|app| entry(&app.client_id, &app.name, false)));
         json!({ "apps": apps, "loggedIn": logged_in, "redirectUri": REDIRECT_URI, "max": MAX_EXTRA_APPS })
     }
 }

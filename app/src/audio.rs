@@ -130,6 +130,16 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(5);
 /// Laisse le temps de répondre à la demande d'autorisation de macOS avant d'abandonner. Chaque relance coupe le son
 /// un instant (le tap rend la source muette) : au-delà de trois, la musique hacherait pendant une minute.
 const SILENT_STARTS_LIMIT: u32 = 3;
+/// Le moteur compte les trames qu'il traite : en lecture, un compteur figé veut dire une chaîne morte.
+const ENGINE_STALL_LIMIT: Duration = Duration::from_secs(4);
+/// Un tour qui arrive avec ce retard veut dire que l'ordinateur sortait de veille.
+const TICK_GAP_LIMIT: Duration = Duration::from_secs(3);
+/// Après une panne, le moteur est relancé de plus en plus tard, puis abandonné jusqu'au prochain réglage.
+const FAILURE_RESTARTS_LIMIT: u32 = 6;
+const FAILURE_BACKOFF: Duration = Duration::from_secs(1);
+const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Silence en pleine lecture après avoir entendu : la liste des processus est relue tout de suite.
+const SILENCE_RELIST_AFTER: Duration = Duration::from_millis(1500);
 #[cfg(target_os = "macos")]
 fn access_denied() -> bool {
     crate::capture_access::access() == crate::capture_access::Access::Denied
@@ -447,6 +457,9 @@ struct Running {
     silent_since: Option<Instant>,
     checked_at: Instant,
     listed_at: Instant,
+    frames_seen: u64,
+    frames_moved_at: Instant,
+    watched_at: Instant,
 }
 
 struct Pilot<N> {
@@ -458,6 +471,9 @@ struct Pilot<N> {
     /// Après un refus ou une erreur, on n'insiste pas tant que l'interface n'a pas coupé puis redemandé le moteur.
     gave_up: bool,
     silent_starts: u32,
+    /// Pannes d'affilée, et heure avant laquelle on ne relance pas.
+    failures: u32,
+    restart_after: Option<Instant>,
     levels_sent: bool,
     levels_at: Option<Instant>,
     groove: Groove,
@@ -490,6 +506,8 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             state: FxState::Off,
             gave_up: false,
             silent_starts: 0,
+            failures: 0,
+            restart_after: None,
             levels_sent: false,
             levels_at: None,
             groove: Groove::new(),
@@ -636,6 +654,8 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             self.stop();
             self.gave_up = false;
             self.silent_starts = 0;
+            self.failures = 0;
+            self.restart_after = None;
             self.set_state(FxState::Off);
         } else if let Some(running) = &self.running {
             running.engine.set_params(request.params());
@@ -723,7 +743,7 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         self.drive_karaoke();
         if self.running.is_some() {
             self.watch();
-        } else if self.wanted() {
+        } else if self.wanted() && self.restart_after.is_none_or(|at| Instant::now() >= at) {
             self.start();
         } else if self.volume_check_due() {
             self.volume_checked = restore_app_volume(self.app_pid);
@@ -751,7 +771,17 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                 }
                 let now = Instant::now();
                 println!("[fx] capture lancée sur {pids:?} (t={} ms)", self.born.elapsed().as_millis());
-                self.running = Some(Running { engine, pids, heard: false, silent_since: None, checked_at: now, listed_at: now });
+                self.running = Some(Running {
+                    engine,
+                    pids,
+                    heard: false,
+                    silent_since: None,
+                    checked_at: now,
+                    listed_at: now,
+                    frames_seen: 0,
+                    frames_moved_at: now,
+                    watched_at: now,
+                });
                 // « ok » n'est annoncé qu'une fois du son réellement capté (cf. `watch`).
                 self.set_state(FxState::Waiting);
             }
@@ -762,11 +792,23 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                 self.give_up(FxState::Unsupported);
             }
             #[cfg_attr(not(any(target_os = "macos", windows)), allow(unreachable_patterns))]
-            Err(error) => {
-                eprintln!("[fx] {error}");
-                self.give_up(FxState::Failed);
-            }
+            Err(error) => self.failed(&error),
         }
+    }
+
+    /// Une panne n'est pas définitive : sortie Bluetooth lente, veille, processus audio recréé. On relance, de plus en plus tard.
+    fn failed(&mut self, error: &EngineError) {
+        self.failures += 1;
+        if self.failures > FAILURE_RESTARTS_LIMIT {
+            eprintln!("[fx] {error} : abandon après {FAILURE_RESTARTS_LIMIT} relances");
+            self.give_up(FxState::Failed);
+            return;
+        }
+        let delay = FAILURE_BACKOFF.saturating_mul(1 << (self.failures - 1)).min(FAILURE_BACKOFF_MAX);
+        eprintln!("[fx] {error} : relance dans {} s ({}/{FAILURE_RESTARTS_LIMIT})", delay.as_secs(), self.failures);
+        self.stop();
+        self.restart_after = Some(Instant::now() + delay);
+        self.set_state(FxState::Waiting);
     }
 
     fn watch(&mut self) {
@@ -779,11 +821,21 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         if stats.input_peak > SILENCE_PEAK {
             running.heard = true;
             running.silent_since = None;
-        } else if playing && !running.heard {
+        } else if playing {
             running.silent_since.get_or_insert(now);
+        } else {
+            running.silent_since = None;
         }
+        // Après une veille, le compteur n'a pas pu avancer : on repart de maintenant.
+        if now.duration_since(running.watched_at) > TICK_GAP_LIMIT || !playing || stats.frames_processed != running.frames_seen {
+            running.frames_seen = stats.frames_processed;
+            running.frames_moved_at = now;
+        }
+        running.watched_at = now;
+        let stalled = now.duration_since(running.frames_moved_at) > ENGINE_STALL_LIMIT;
         let heard = running.heard;
-        let silent_too_long = running.silent_since.is_some_and(|since| now.duration_since(since) > SILENCE_LIMIT);
+        let silent_too_long = !heard && running.silent_since.is_some_and(|since| now.duration_since(since) > SILENCE_LIMIT);
+        let silent_while_heard = heard && running.silent_since.is_some_and(|since| now.duration_since(since) > SILENCE_RELIST_AFTER);
         let check_due = now.duration_since(running.checked_at) > PROCESS_CHECK_DELAY;
         let mut failure = None;
         let mut moved = false;
@@ -794,7 +846,7 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             // WebKit recrée son processus audio après un rechargement ou un plantage : l'ancien tap n'entend plus rien.
             // En pause rien ne peut avoir bougé d'utile : la liste des processus n'est relue qu'en lecture.
             // Relire tous les processus coûte : toutes les 10 s suffisent, sauf si la capture n'entend plus rien.
-            let relist = running.silent_since.is_some() || now.duration_since(running.listed_at) > PIDS_RELIST_DELAY;
+            let relist = (!heard && running.silent_since.is_some()) || silent_while_heard || now.duration_since(running.listed_at) > PIDS_RELIST_DELAY;
             if playing && relist {
                 running.listed_at = now;
                 let mut current = find_audio_pids(self.app_pid);
@@ -814,8 +866,11 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             (self.notify)(FxEvent::SourceTrip);
         }
         if let Some(error) = failure {
-            eprintln!("[fx] {error}");
-            self.give_up(FxState::Failed);
+            self.failed(&error);
+        } else if stalled {
+            println!("[fx] moteur figé en pleine lecture, relance (t={} ms)", self.born.elapsed().as_millis());
+            self.stop();
+            self.set_state(FxState::Waiting);
         } else if (check_due || silent_too_long) && access_denied() {
             println!("[fx] autorisation refusée : lecture sans traitement");
             self.give_up(FxState::Denied);
@@ -835,6 +890,7 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         } else {
             if heard {
                 self.silent_starts = 0;
+                self.failures = 0;
                 self.set_state(FxState::Ok);
             }
             if let Some(tempo) = tempo {

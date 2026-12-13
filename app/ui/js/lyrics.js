@@ -139,6 +139,10 @@ function load(track, durationMs) {
   return pending.get(track.uri);
 }
 
+export function prefetchLyrics(track, durationMs) {
+  if (track?.uri && durationMs > 0) load(track, durationMs).catch(() => {});
+}
+
 // Faux seulement quand on sait qu'il n'y en a pas : une recherche en échec ne retire rien de l'interface.
 export function lyricsAvailable(track, durationMs) {
   return load(track, durationMs).then((result) => result.kind !== 'none' && result.kind !== 'instrumental', () => true);

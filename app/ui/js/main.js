@@ -418,7 +418,8 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
       nowDevice.hidden = !device;
       nowDeviceName.textContent = device ? `Écoute sur ${device}` : '';
     }
-    const disabled = !(state.ready || state.remote) || !state.track;
+    // Lecteur déchargé après une longue pause ou en reconnexion : le titre reste jouable, le clic le recharge.
+    const disabled = !state.track || !(state.ready || state.remote || state.pending);
     for (const button of [shuffle, previous, toggle, next, repeat]) if (button.disabled !== disabled) button.disabled = disabled;
   };
   function paintShuffle() {
@@ -432,6 +433,9 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
   }
   keepUntilLogout(onSmartShuffle(paintShuffle));
   keepUntilLogout(player.subscribe(showPlayer));
+  keepUntilLogout(player.onUpcoming((track) => {
+    import('./lyrics.js').then(({ prefetchLyrics }) => prefetchLyrics(track, track.duration_ms)).catch((error) => log(`paroles : préchargement impossible (${error.message})`));
+  }));
   keepUntilLogout(player.onTick(showPlayer));
   // Le lecteur ne donne sa position que deux fois par seconde : entre deux, la barre avance à chaque image.
   let glide = 0;

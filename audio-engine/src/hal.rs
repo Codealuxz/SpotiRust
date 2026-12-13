@@ -14,7 +14,7 @@ use objc2_core_audio::{
     CATapDescription, CATapMuteBehavior, kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceIsStackedKey,
     kAudioAggregateDeviceMainSubDeviceKey, kAudioAggregateDeviceNameKey, kAudioAggregateDeviceSubDeviceListKey,
     kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceUID,
-    kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
+    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyIOProcStreamUsage, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyStreams,
     kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyProcessObjectList,
     kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyScopeInput, kAudioObjectSystemObject, kAudioObjectUnknown, kAudioProcessPropertyBundleID,
@@ -292,6 +292,10 @@ impl AggregateDevice {
         Ok(Self { id })
     }
 
+    pub(crate) const fn id(&self) -> AudioObjectID {
+        self.id
+    }
+
     pub(crate) fn sample_rate(&self) -> Result<f64, EngineError> {
         read(self.id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, "fréquence de l'agrégat")
     }
@@ -370,46 +374,64 @@ impl Drop for IoProc {
     }
 }
 
-/// Prévient quand la sortie audio par défaut du système change (casque branché ou retiré).
-pub(crate) struct DefaultOutputListener {
+/// Prévient quand une propriété d'un objet Core Audio change : sortie par défaut, périphérique débranché,
+/// fréquence changée par une autre app, surcharge du rappel.
+pub(crate) struct PropertyListener {
+    object: AudioObjectID,
+    address: AudioObjectPropertyAddress,
     callback: NonNull<Callback>,
 }
 
 // SAFETY: le pointeur vise une fermeture `Send + Sync` dont cette valeur est seule propriétaire,
 // et aucune méthode ne la modifie.
-unsafe impl Send for DefaultOutputListener {}
-unsafe impl Sync for DefaultOutputListener {}
+unsafe impl Send for PropertyListener {}
+unsafe impl Sync for PropertyListener {}
 
-impl DefaultOutputListener {
-    pub(crate) fn install(callback: impl Fn() + Send + Sync + 'static) -> Result<Self, EngineError> {
+impl PropertyListener {
+    pub(crate) fn install(
+        object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        call: &'static str,
+        callback: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, EngineError> {
         let callback = NonNull::from(Box::leak(Box::new(Box::new(callback) as Callback)));
-        let listener = Self { callback };
+        let listener = Self { object, address: address(selector, kAudioObjectPropertyScopeGlobal), callback };
         // SAFETY: la fermeture vit jusqu'au `Drop`, qui retire d'abord cette écoute.
-        let status = unsafe {
-            AudioObjectAddPropertyListener(SYSTEM_OBJECT, NonNull::from(&Self::address()), Some(default_output_changed), callback.as_ptr().cast())
-        };
-        check("écoute de la sortie par défaut", status).map(|()| listener)
+        let status = unsafe { AudioObjectAddPropertyListener(object, NonNull::from(&listener.address), Some(property_changed), callback.as_ptr().cast()) };
+        check(call, status).map(|()| listener)
     }
 
-    fn address() -> AudioObjectPropertyAddress {
-        address(kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal)
+    pub(crate) fn default_output(callback: impl Fn() + Send + Sync + 'static) -> Result<Self, EngineError> {
+        Self::install(SYSTEM_OBJECT, kAudioHardwarePropertyDefaultOutputDevice, "écoute de la sortie par défaut", callback)
     }
 }
 
-impl Drop for DefaultOutputListener {
+impl Drop for PropertyListener {
     fn drop(&mut self) {
         // SAFETY: mêmes arguments qu'à l'installation ; la fermeture n'est libérée qu'une fois l'écoute retirée.
         unsafe {
             let client = self.callback.as_ptr().cast();
-            AudioObjectRemovePropertyListener(SYSTEM_OBJECT, NonNull::from(&Self::address()), Some(default_output_changed), client);
+            AudioObjectRemovePropertyListener(self.object, NonNull::from(&self.address), Some(property_changed), client);
             drop(Box::from_raw(self.callback.as_ptr()));
         }
     }
 }
 
-unsafe extern "C-unwind" fn default_output_changed(_: AudioObjectID, _: u32, _: NonNull<AudioObjectPropertyAddress>, client: *mut c_void) -> Status {
+unsafe extern "C-unwind" fn property_changed(_: AudioObjectID, _: u32, _: NonNull<AudioObjectPropertyAddress>, client: *mut c_void) -> Status {
     // SAFETY: `client` est la fermeture confiée à `install`, vivante tant que l'écoute existe.
     let callback = unsafe { &*client.cast::<Callback>() };
     callback();
     0
+}
+
+/// Taille des blocs que Core Audio demande au rappel. Plus grande, elle laisse plus de marge au traitement.
+pub(crate) fn buffer_frames(device: AudioObjectID) -> Result<u32, EngineError> {
+    read(device, kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, "taille des blocs")
+}
+
+pub(crate) fn set_buffer_frames(device: AudioObjectID, frames: u32) -> Result<(), EngineError> {
+    let address = address(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal);
+    // SAFETY: la propriété attend un UInt32, `frames` en est un, vivant pendant l'appel.
+    let status = unsafe { AudioObjectSetPropertyData(device, NonNull::from(&address), 0, ptr::null(), size_of::<u32>() as u32, NonNull::from(&frames).cast()) };
+    check("taille des blocs", status)
 }

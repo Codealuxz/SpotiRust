@@ -52,7 +52,7 @@ pub enum KaraokeStatus {
 pub(crate) struct Shared {
     settings: Mutex<Settings>,
     generation: AtomicU64,
-    frames: AtomicU64,
+    pub(crate) frames: AtomicU64,
     busy_nanos: AtomicU64,
     input_peak: AtomicU32,
     output_peak: AtomicU32,

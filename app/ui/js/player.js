@@ -879,7 +879,9 @@ function applySdkState(sdkState) {
   };
   const upcoming = sdkState.track_window?.next_tracks?.[0] ?? null;
   mix.nextUri = upcoming?.uri ?? null;
-  state.nextTrack = upcoming && { uri: upcoming.uri, name: upcoming.name, artists: upcoming.artists ?? [] };
+  state.nextTrack = upcoming && { uri: upcoming.uri, name: upcoming.name, artists: upcoming.artists ?? [], album: upcoming.album ?? null, duration_ms: upcoming.duration_ms ?? 0 };
+  preloadUpcoming(sdkState.track_window?.next_tracks ?? []);
+  reportSkip(sdkState, current);
   if (state.mix) {
     fetchTempo(current?.uri);
     fetchTempo(mix.nextUri);
@@ -899,6 +901,51 @@ function applySdkState(sdkState) {
   if (state.paused && (mix.fade < 1 || mix.stage) && !changingTrack()) cancelFade();
   saveResume();
   notify();
+}
+
+// Les titres suivants sont préparés pendant que le titre en cours joue : pochette décodée, paroles et tempo demandés.
+// Au passage au suivant, l'interface les a déjà et les montre sans attendre le lecteur.
+const PRELOAD_AHEAD = 2;
+const PRELOADED_LIMIT = 40;
+const preloaded = new Set();
+const upcomingListeners = new Set();
+
+export function onUpcoming(listener) {
+  upcomingListeners.add(listener);
+  return () => upcomingListeners.delete(listener);
+}
+
+function preloadCover(album) {
+  const url = album?.images?.reduce((best, image) => ((image.width ?? 0) > (best?.width ?? 0) ? image : best), null)?.url ?? album?.images?.[0]?.url;
+  if (!url) return;
+  const image = new Image();
+  image.decoding = 'async';
+  image.src = url;
+  image.decode().catch(() => {});
+}
+
+function preloadUpcoming(tracks) {
+  for (const track of tracks.slice(0, PRELOAD_AHEAD)) {
+    if (!track?.uri || preloaded.has(track.uri)) continue;
+    preloaded.add(track.uri);
+    if (preloaded.size > PRELOADED_LIMIT) preloaded.delete(preloaded.values().next().value);
+    preloadCover(track.album);
+    if (state.mix) fetchTempo(track.uri);
+    for (const listener of upcomingListeners) listener(track);
+  }
+}
+
+// Temps entre l'appui sur suivant et le son du nouveau titre, relevé dans le journal.
+let skipClock = null;
+function reportSkip(sdkState, current) {
+  if (!skipClock || !current) return;
+  if (current.uri === skipClock.from) {
+    if (performance.now() - skipClock.at > ANNOUNCE_HOLD_MS) skipClock = null;
+    return;
+  }
+  if (sdkState.paused || sdkState.loading) return;
+  log(`suivant : nouveau titre joué en ${Math.round(performance.now() - skipClock.at)} ms`);
+  skipClock = null;
 }
 
 // Spotify met 0,4 à 1 s à lancer un titre : la barre de lecture et la liste le montrent dès le clic.
@@ -1940,6 +1987,10 @@ export async function next() {
   wentBackAt = -Infinity;
   mix.skipRequested = true;
   if (!sdkPlayer) return;
+  if (!state.pending && state.nextTrack && lastSdk) {
+    skipClock = { from: currentOf(lastSdk)?.uri ?? null, at: performance.now() };
+    announce(state.nextTrack);
+  }
   if (state.pending && state.track) await skipPending(() => sdkPlayer.nextTrack());
   else await changeRecord(() => sdkPlayer.nextTrack());
 }
