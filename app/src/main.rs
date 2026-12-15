@@ -14,6 +14,8 @@ mod desk;
 mod desktop_shortcut;
 mod genres;
 mod haptic;
+#[cfg(target_os = "macos")]
+mod media_keys;
 mod karaoke_model;
 mod listenbrainz;
 mod liked;
@@ -156,7 +158,11 @@ enum AppEvent {
     /// Clic sur l'icône de la barre des menus.
     #[cfg(any(target_os = "macos", windows))]
     DeskPopup(desk::IconRect),
+    #[cfg(target_os = "macos")]
+    MediaKeys(media_keys::Hold),
 }
+
+const SPOTIFY_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard/create";
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -166,6 +172,8 @@ enum IpcMessage {
     AuthState { id: u64 },
     DeviceName { id: u64 },
     Login,
+    /// Ouvre la page de création d'app de Spotify : adresse fixe, la page ne peut pas en choisir une autre.
+    OpenSpotifyDashboard,
     Logout,
     Idle,
     Drag,
@@ -228,6 +236,7 @@ enum IpcMessage {
     ToastShow { title: String, artist: String, image: Option<String>, #[serde(default)] force: bool },
     ToastClear,
     Haptic { kind: haptic::Haptic },
+    HapticStatus { id: u64 },
     UpdateCheck { id: u64 },
     UpdateOpen,
     UpdateDownload { id: u64 },
@@ -243,6 +252,10 @@ enum IpcMessage {
     Desk(serde::de::IgnoredAny),
     #[cfg(not(any(target_os = "macos", windows)))]
     Tray(serde::de::IgnoredAny),
+    #[cfg(target_os = "macos")]
+    MediaKeys(media_keys::Hold),
+    #[cfg(not(target_os = "macos"))]
+    MediaKeys(serde::de::IgnoredAny),
     ListenbrainzState { id: u64 },
     ListenbrainzLink { id: u64, token: String },
     ListenbrainzLogout,
@@ -346,6 +359,11 @@ impl Bridge {
             IpcMessage::Idle => {
                 thread::spawn(usage::release_memory);
             }
+            IpcMessage::OpenSpotifyDashboard => {
+                if let Err(error) = paths::open_in_browser(SPOTIFY_DASHBOARD_URL) {
+                    eprintln!("[app] tableau de bord Spotify impossible à ouvrir : {error}");
+                }
+            }
             IpcMessage::Login => {
                 thread::spawn(move || {
                     if let Err(error) = bridge.auth.begin_login() {
@@ -415,6 +433,10 @@ impl Bridge {
             IpcMessage::Tray(state) => self.send(AppEvent::TrayState(state)),
             #[cfg(not(any(target_os = "macos", windows)))]
             IpcMessage::Desk(_) | IpcMessage::Tray(_) => {}
+            #[cfg(target_os = "macos")]
+            IpcMessage::MediaKeys(hold) => self.send(AppEvent::MediaKeys(hold)),
+            #[cfg(not(target_os = "macos"))]
+            IpcMessage::MediaKeys(_) => {}
             IpcMessage::ListenbrainzState { id } => {
                 thread::spawn(move || bridge.reply(id, listenbrainz::state()));
             }
@@ -498,7 +520,10 @@ impl Bridge {
             // Le trousseau peut faire attendre : rien de tout ça sur le fil de l'interface.
             IpcMessage::AppAdd { id, client_id, name } => {
                 thread::spawn(move || {
-                    let result = bridge.apps.add(&client_id, &name).and_then(|added| bridge.use_app(&added));
+                    let result = apps::normalize_id(&client_id)
+                        .and_then(|checked| auth::check_client_id(&bridge.http, &checked))
+                        .and_then(|()| bridge.apps.add(&client_id, &name))
+                        .and_then(|added| bridge.use_app(&added));
                     bridge.reply_apps(id, result);
                 });
             }
@@ -543,6 +568,9 @@ impl Bridge {
             IpcMessage::ToastConfig(config) => self.send(AppEvent::Toast(ToastEvent::Config(config))),
             IpcMessage::ToastClear => self.send(AppEvent::Toast(ToastEvent::Clear)),
             IpcMessage::Haptic { kind } => self.send(AppEvent::Haptic(kind)),
+            IpcMessage::HapticStatus { id } => {
+                thread::spawn(move || bridge.reply(id, json!({ "trackpad": haptic::available() })));
+            }
             IpcMessage::ToastShow { title, artist, image, force } => {
                 let order = TOAST_ORDER.fetch_add(1, Ordering::SeqCst) + 1;
                 thread::spawn(move || {
@@ -821,6 +849,20 @@ fn user_folder_name() -> Option<String> {
     home.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| !name.is_empty())
 }
 
+#[cfg(windows)]
+const SHOW_WINDOW_PATH: &str = "/show-window";
+#[cfg(windows)]
+const SHOW_WINDOW_HEADER: &str = "X-SpotiRust-Show";
+
+#[cfg(windows)]
+fn wake_running_instance(http: &reqwest::blocking::Client) -> bool {
+    http.post(format!("{ORIGIN}{SHOW_WINDOW_PATH}"))
+        .header(SHOW_WINDOW_HEADER, "1")
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .is_ok_and(|response| response.status().as_u16() == 204)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, not(debug_assertions)))]
     paths::log_to_file();
@@ -829,8 +871,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let apps = Arc::new(AppStore::load(built_in.clone()));
     let auth = Arc::new(Auth::new(built_in, apps.active())?);
     let http = api::new_http_client()?;
-    let server = Server::http(LOOPBACK_ADDRESS)
-        .map_err(|e| format!("port local indisponible ({LOOPBACK_ADDRESS}) : {e}"))?;
+    let server = match Server::http(LOOPBACK_ADDRESS) {
+        Ok(server) => server,
+        Err(error) => {
+            // Port pris : SpotiRust tourne sans doute déjà, caché dans la zone de notification. On le fait revenir.
+            #[cfg(windows)]
+            if wake_running_instance(&http) {
+                return Ok(());
+            }
+            return Err(format!("port local indisponible ({LOOPBACK_ADDRESS}) : {error}").into());
+        }
+    };
 
     #[cfg(any(target_os = "macos", windows))]
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
@@ -867,8 +918,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
     let route = |request: tiny_http::Request, _: &oauth2::url::Url| Some(request);
+    #[cfg(windows)]
+    let route = {
+        let proxy = bridge.proxy.clone();
+        move |request: tiny_http::Request, url: &oauth2::url::Url| {
+            if url.path() != SHOW_WINDOW_PATH {
+                return Some(request);
+            }
+            // L'en-tête maison force une requête préalable que le navigateur refuse : une page web ne peut pas l'envoyer.
+            let allowed = *request.method() == tiny_http::Method::Post
+                && request.headers().iter().any(|h| h.field.equiv(SHOW_WINDOW_HEADER) && h.value.as_str() == "1");
+            if allowed {
+                let _ = proxy.send_event(AppEvent::DeskAction(desk::SHOW.to_string()));
+            }
+            let _ = request.respond(tiny_http::Response::empty(if allowed { 204 } else { 404 }));
+            None
+        }
+    };
     #[cfg(not(any(target_os = "macos", windows)))]
     let hub = linux_shell::Hub::new()?;
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -997,6 +1065,10 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
     #[cfg(windows)]
     let mut memory_level = wry::MemoryUsageLevel::Normal;
     let mini_proxy = bridge.proxy.clone();
+    #[cfg(target_os = "macos")]
+    let mut media_keys = media_keys::MediaKeys::new();
+    #[cfg(target_os = "macos")]
+    let keys_proxy = bridge.proxy.clone();
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         #[cfg(any(target_os = "macos", windows))]
@@ -1025,7 +1097,29 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
                 ..
             } => {
                 api::flush();
-                *control_flow = ControlFlow::Exit;
+                // La croix cache la fenêtre et la musique continue : sur macOS l'app reste dans le Dock (⌘Q pour quitter),
+                // sous Windows elle passe dans la zone de notification (clic droit sur l'icône, Quitter).
+                #[cfg(target_os = "macos")]
+                {
+                    window.set_visible(false);
+                    return;
+                }
+                #[cfg(windows)]
+                if desk.hold() {
+                    window.set_visible(false);
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+            }
+            // Clic sur l'icône du Dock alors que la fenêtre est cachée.
+            #[cfg(target_os = "macos")]
+            Event::Reopen { has_visible_windows: false, .. } => {
+                window.set_visible(true);
+                window.set_focus();
                 return;
             }
             // AppKit remet les boutons de fenêtre à leur place d'origine quand il refait la barre de titre ;
@@ -1083,6 +1177,8 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
                         return;
                     }
                     if action == desk::SHOW {
+                        #[cfg(windows)]
+                        desk.release();
                         window.set_visible(true);
                         window.set_minimized(false);
                         window.set_focus();
@@ -1095,6 +1191,14 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
                     }
                 }
                 format!("window.__native.emit('desk',{})", json!({ "action": action }))
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(AppEvent::MediaKeys(hold)) => {
+                let proxy = keys_proxy.clone();
+                media_keys.apply(&hold, move |action| {
+                    let _ = proxy.send_event(AppEvent::DeskAction(action.to_string()));
+                });
+                return;
             }
             Event::UserEvent(AppEvent::Haptic(kind)) => {
                 haptic::play(kind);

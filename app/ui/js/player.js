@@ -1185,6 +1185,8 @@ function sleepPlayer() {
   // Le cadre porte tout le lecteur ; le script, rejoué au réveil, en recrée un neuf.
   for (const frame of document.querySelectorAll(SDK_FRAME_SELECTOR)) frame.remove();
   document.querySelector(`script[src="${SDK_URL}"]`)?.remove();
+  // Sans lecteur, macOS donnerait la touche Lecture à Apple Music : l'app garde la place, en pause.
+  send('media_keys', { on: true, title: state.track?.name ?? '', artist: state.track?.artists?.map((artist) => artist.name).join(', ') ?? '' });
   notify();
 }
 
@@ -1212,6 +1214,7 @@ function wakePlayer() {
       sleeping = false;
       waking = null;
       pausedSince = null;
+      send('media_keys', { on: false });
     });
   return waking;
 }

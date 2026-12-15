@@ -1633,17 +1633,36 @@ async function changeSpotifyApp(type, fields) {
   return state;
 }
 
+const CLIENT_ID_FORMAT = /^[0-9a-f]{32}$/;
+
+// Le format est vérifié avant d'envoyer, puis Spotify confirme que l'app existe : l'erreur revient dans la même fenêtre.
 export async function addSpotifyApp() {
-  const values = await openDialog({
-    title: 'Ajouter une app Spotify',
-    message: `Le Client ID se trouve dans le tableau de bord développeur de Spotify (${SPOTIFY_DASHBOARD}).`,
-    confirmLabel: 'Ajouter et utiliser',
-    fields: [
-      { name: 'clientId', label: 'Client ID', value: '', maxLength: CLIENT_ID_LENGTH, required: true },
-      { name: 'name', label: 'Nom (facultatif)', value: '', maxLength: APP_NAME_LENGTH },
-    ],
-  });
-  if (values) await changeSpotifyApp('app_add', { client_id: values.clientId, name: values.name });
+  let draft = { clientId: '', name: '' };
+  let problem = '';
+  for (;;) {
+    const values = await openDialog({
+      title: 'Ajouter une app Spotify',
+      message: problem || `Le Client ID se trouve dans le tableau de bord développeur de Spotify (${SPOTIFY_DASHBOARD}).`,
+      confirmLabel: 'Ajouter et utiliser',
+      fields: [
+        { name: 'clientId', label: 'Client ID', value: draft.clientId, maxLength: CLIENT_ID_LENGTH + 8, required: true },
+        { name: 'name', label: 'Nom (facultatif)', value: draft.name, maxLength: APP_NAME_LENGTH },
+      ],
+    });
+    if (!values) return;
+    draft = values;
+    const clientId = values.clientId.trim().toLowerCase();
+    if (!CLIENT_ID_FORMAT.test(clientId)) {
+      problem = `Ce Client ID fait ${clientId.length} caractères : il en faut 32, chiffres et lettres de a à f. Recopie-le depuis ${SPOTIFY_DASHBOARD}.`;
+      continue;
+    }
+    const state = await request('app_add', { client_id: clientId, name: values.name });
+    if (!state.error) {
+      location.reload();
+      return;
+    }
+    problem = state.error;
+  }
 }
 
 export const listSpotifyApps = () => request('apps');
@@ -1900,6 +1919,9 @@ const HAPTIC_TEXTS = {
   music: 'Son haptique',
   musicHint: 'Le trackpad vibre avec la musique, même sans le toucher : grosse caisse, caisse claire, charleston, et une vibration continue sur les graves tenus. Garde la main ou le poignet posé sur le Mac pour le sentir. Le traitement audio doit être activé dans Lecture.',
   detailHint: '« Rythme seul » ne garde que la grosse caisse.',
+  noTrackpad: 'Aucun trackpad Force Touch trouvé sur ce Mac (souris, ou ancien trackpad) : les secousses ne peuvent pas se sentir. Branche ou allume un Magic Trackpad, il sera reconnu tout seul.',
+  engineOff: 'Le traitement audio est coupé : le son haptique ne reçoit pas la musique. Active-le dans Son, Lecture.',
+  engineWaiting: 'Le moteur audio n’est pas encore actif : le son haptique démarrera avec lui.',
   delayHint: 'Avec un casque ou une enceinte sans fil le son arrive en retard : augmente jusqu’à ce que les secousses tombent sur le rythme.',
 };
 
@@ -1915,6 +1937,13 @@ function hapticPage() {
     previewHaptic();
   });
   const preview = pressable('fx-ghost', [icon('play', 15), el('span', { text: HAPTIC_TEXTS.preview })], previewHaptic);
+  const deviceText = el('p', { class: 'settings-notice-text', text: HAPTIC_TEXTS.noTrackpad });
+  const deviceNotice = el('div', { class: 'notice', attrs: { role: 'note', hidden: '' } }, [icon('alert', 18), el('div', { class: 'settings-notice-body' }, [deviceText])]);
+  const musicText = el('p', { class: 'settings-notice-text' });
+  const musicNotice = el('div', { class: 'notice', attrs: { role: 'note', hidden: '' } }, [icon('alert', 18), el('div', { class: 'settings-notice-body' }, [musicText])]);
+  request('haptic_status').then((reply) => {
+    deviceNotice.hidden = reply?.trackpad !== false;
+  }).catch(() => {});
 
   function show(prefs) {
     for (const control of [enabled, sliders, music]) control.show(prefs);
@@ -1929,10 +1958,16 @@ function hapticPage() {
   show(readHapticPrefs());
   return {
     node: el('div', { class: 'settings-stack' }, [
-      section('Trackpad', [switchRow(enabled, HAPTIC_TEXTS.enabledHint), switchRow(sliders, HAPTIC_TEXTS.slidersHint)], { hint: HAPTIC_TEXTS.deviceHint }),
+      section('Trackpad', [deviceNotice, switchRow(enabled, HAPTIC_TEXTS.enabledHint), switchRow(sliders, HAPTIC_TEXTS.slidersHint)], { hint: HAPTIC_TEXTS.deviceHint }),
       section('Force', [strengths.node, preview], { hint: HAPTIC_TEXTS.strengthHint }),
-      section('Musique', [switchRow(music, HAPTIC_TEXTS.musicHint), details.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.detailHint }), delay.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.delayHint })]),
+      section('Musique', [switchRow(music, HAPTIC_TEXTS.musicHint), musicNotice, details.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.detailHint }), delay.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.delayHint })]),
     ]),
+    // Le son haptique vit du moteur audio : s'il ne tourne pas, la page le dit au lieu de rester muette.
+    sync(settings, status) {
+      const text = !readHapticPrefs().music ? '' : !settings.engine ? HAPTIC_TEXTS.engineOff : status.audio === 'ok' ? '' : HAPTIC_TEXTS.engineWaiting;
+      musicText.textContent = text;
+      musicNotice.hidden = !text;
+    },
   };
 }
 
@@ -2771,7 +2806,7 @@ function listenbrainzPage() {
 const SETTINGS_GROUPS = [
   { id: 'sound', label: 'Son' },
   { id: 'look', label: 'Apparence' },
-  { id: 'keys', label: 'Clavier' },
+  { id: 'keys', label: IS_MAC ? 'Clavier et trackpad' : 'Clavier' },
   { id: 'plugins', label: 'Plugins' },
   { id: 'storage', label: 'Données' },
   { id: 'account', label: 'Compte' },
@@ -2792,11 +2827,11 @@ function settingsPages(onLogout, profile) {
       { title: 'Couleurs', intro: 'L’accent et l’ambiance de toute l’interface.', ...appearancePage() },
       { title: 'Plein écran', intro: 'L’affichage plein écran de la pochette et des paroles : fond, pulsation, taille du texte.', ...stagePage() },
       ...(IS_LINUX ? [] : [{ title: 'Pastille de titre', intro: 'L’annonce du titre en cours, en haut à droite de l’écran, même quand SpotiRust est en arrière-plan.', ...toastPage() }]),
-      ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface.', ...hapticPage() }] : []),
     ],
     keys: [
       { title: 'Raccourcis', intro: 'Les touches qui pilotent SpotiRust. Elles sont ignorées pendant que tu écris dans un champ.', ...shortcutsPage() },
       ...(IS_LINUX ? [] : [{ title: 'Hors de la fenêtre', intro: 'Piloter la lecture sans revenir dans SpotiRust.', ...deskPage() }]),
+      ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface, et peut vibrer avec la musique.', ...hapticPage() }] : []),
     ],
     plugins: [
       { title: 'Installés', intro: 'Des effets et des fonctions écrits par toi ou par d’autres. Un fichier modifié est rechargé aussitôt, sans redémarrer.', ...pluginsPage() },

@@ -25,7 +25,7 @@ import { isLiked, showSaved, onLikedChange } from './actions.js';
 import { isOverlayOpen, openMenu } from './menu.js';
 import { fillPlaylists } from './sidebar-playlists.js';
 import { getKaraoke, getSettings, effectiveRate } from './fx.js';
-import { createEffectsButton, addSpotifyApp, listSpotifyApps, useSpotifyApp, APP_STEPS } from './fx-ui.js';
+import { createEffectsButton, addSpotifyApp, listSpotifyApps, useSpotifyApp } from './fx-ui.js';
 import { createSidePanel } from './sidepanel.js';
 import { createFlowBackground } from './flow-bg.js';
 import { applyTheme } from './theme.js';
@@ -229,8 +229,15 @@ function renderLogin() {
   listSpotifyApps().then((data) => {
     hasApp = Boolean(data.apps?.some((entry) => entry.active));
     if (hasApp) return;
-    buttonLabel.textContent = 'Relier mon app Spotify';
-    pointsList.replaceWith(loginSetup(data.redirectUri));
+    button.hidden = true;
+    const setup = loginSetup(data.redirectUri, () => {
+      // L'app est reliée : la page redevient la page de connexion normale, et la connexion part tout de suite.
+      hasApp = true;
+      setup.replaceWith(pointsList);
+      button.hidden = false;
+      send('login');
+    });
+    pointsList.replaceWith(setup);
   });
   const points = LOGIN_POINTS.map((text) => el('li', {}, [icon('check', 16), el('span', { text })]));
   const pointsList = el('ul', { class: 'login-points' }, points);
@@ -249,8 +256,15 @@ function renderLogin() {
 
 const COPY_RESET_MS = 1600;
 
-// Sans aucune app Spotify, rien ne peut se connecter : la page dit quoi créer, avec l'adresse de retour à coller.
-function loginSetup(redirectUri) {
+const CLIENT_ID_PATTERN = /^[0-9a-f]{32}$/;
+const SETUP_STEPS = [
+  'Crée une app sur le tableau de bord de Spotify.',
+  'Colle l’adresse ci-dessous dans « Redirect URIs » et coche « Web API » et « Web Playback SDK ».',
+  'Copie son Client ID et colle-le ici.',
+];
+
+// Sans aucune app Spotify, rien ne peut se connecter : un seul champ, et la connexion part dès qu'il est validé.
+function loginSetup(redirectUri, onLinked) {
   const copy = el('button', { class: 'login-app-link', text: 'Copier', attrs: { type: 'button' } });
   copy.addEventListener('click', async () => {
     try {
@@ -261,10 +275,56 @@ function loginSetup(redirectUri) {
     }
     setTimeout(() => { copy.textContent = 'Copier'; }, COPY_RESET_MS);
   });
+  const input = el('input', {
+    class: 'login-input',
+    attrs: { type: 'text', placeholder: 'Client ID', maxlength: '40', spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off', 'aria-label': 'Client ID de ton app Spotify' },
+  });
+  const submitLabel = el('span', { text: 'Se connecter' });
+  const submit = el('button', { class: 'button login-button', attrs: { type: 'submit', disabled: '' } }, [submitLabel, icon('play', 14)]);
+  const hint = el('p', { class: 'login-hint', attrs: { role: 'status', 'aria-live': 'polite' } });
+  const cleaned = () => input.value.trim().toLowerCase();
+  const showHint = (text, error = false) => {
+    hint.textContent = text;
+    hint.classList.toggle('is-error', error);
+  };
+  input.addEventListener('input', () => {
+    const value = cleaned();
+    const valid = CLIENT_ID_PATTERN.test(value);
+    submit.disabled = !valid;
+    input.classList.toggle('is-valid', valid);
+    showHint(value && !valid ? `${value.length} caractères sur 32 (chiffres et lettres de a à f)` : '');
+  });
+  const form = el('form', { class: 'login-form' }, [input, submit]);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    input.disabled = true;
+    submit.classList.add('is-busy');
+    submitLabel.textContent = 'Connexion…';
+    const reply = await request('app_add', { client_id: cleaned(), name: '' }).catch((error) => ({ error: error.message }));
+    if (reply?.error) {
+      submit.disabled = false;
+      input.disabled = false;
+      submit.classList.remove('is-busy');
+      submitLabel.textContent = 'Se connecter';
+      showHint(reply.error, true);
+      input.focus();
+      return;
+    }
+    onLinked();
+  });
+  requestAnimationFrame(() => input.focus());
   return el('div', { class: 'login-setup' }, [
-    el('h2', { class: 'login-setup-title', text: 'Il te faut une app Spotify' }),
-    el('ol', { class: 'login-steps' }, APP_STEPS.map((text) => el('li', { text }))),
+    el('h2', { class: 'login-setup-title', text: 'Relie ton app Spotify' }),
+    el('ol', { class: 'login-steps' }, SETUP_STEPS.map((text) => el('li', { text }))),
+    el('button', { class: 'login-dashboard', attrs: { type: 'button' }, on: { click: () => send('open_spotify_dashboard') } }, [
+      el('span', { text: 'Créer l’app sur Spotify' }),
+      icon('link', 14),
+    ]),
     el('div', { class: 'login-uri' }, [el('code', { text: redirectUri }), copy]),
+    form,
+    hint,
   ]);
 }
 
@@ -276,6 +336,8 @@ function loginApp() {
   listSpotifyApps().then((data) => {
     const active = data.apps?.find((entry) => entry.active);
     const builtIn = data.apps?.find((entry) => entry.builtIn);
+    // Sans app reliée, le champ de la page fait déjà ce travail.
+    own.hidden = !active;
     if (!active || !builtIn || active.builtIn) return;
     label.textContent = `App Spotify : ${active.name}`;
     back.hidden = false;

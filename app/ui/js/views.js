@@ -231,6 +231,48 @@ async function resolvePlaylist(id, onFresh = null) {
 const ROUTE_STACK_LIMIT = 50;
 const SUGGESTION_BATCH = 12;
 
+// Squelette de la vue qui arrive, aux formes de son contenu : il n'apparaît qu'après un court délai (CSS),
+// pour qu'une vue servie par le cache ne clignote pas.
+const GRID_VIEWS = new Set(['home', 'playlists', 'archives', 'albums', 'artists', 'shows', 'search']);
+const LIST_VIEWS = new Set(['liked', 'playlist', 'album', 'artist', 'recent', 'episodes', 'show', 'radio', 'rewind', 'profile']);
+const SKELETON_CARDS = 10;
+const SKELETON_TRACKS = 12;
+const BACKGROUND_PARTS = '.view-backdrop, .home-backdrop';
+
+function viewSkeleton(name) {
+  const grid = GRID_VIEWS.has(name);
+  if (!grid && !LIST_VIEWS.has(name)) return null;
+  const headPart = el('div', { class: `view-skeleton-head${name === 'artist' || name === 'profile' ? ' is-round' : ''}${grid ? ' is-bare' : ''}` }, [el('i'), el('div', {}, [el('span'), el('span'), el('span')])]);
+  const body = grid
+    ? el('div', { class: 'view-skeleton-cards' }, Array.from({ length: SKELETON_CARDS }, () => el('div', {}, [el('i'), el('span'), el('span')])))
+    : el('div', { class: 'view-skeleton-rows' }, Array.from({ length: SKELETON_TRACKS }, () => el('div', {}, [el('i'), el('div', {}, [el('span'), el('span')]), el('span')])));
+  return el('div', { class: 'view-skeleton', attrs: { 'aria-hidden': 'true' } }, [headPart, body]);
+}
+
+// Le squelette s'efface dès que la vraie vue pose son contenu ; une en-tête posée seule ne garde que les lignes.
+function holdSkeleton(view, skeleton) {
+  if (!skeleton) return () => {};
+  view.append(skeleton);
+  const observer = new MutationObserver((records) => {
+    for (const node of records.flatMap((record) => [...record.addedNodes])) {
+      if (node === skeleton || !(node instanceof Element) || node.matches(BACKGROUND_PARTS)) continue;
+      if (node.matches('.view-head')) {
+        skeleton.firstElementChild?.remove();
+        view.append(skeleton);
+        continue;
+      }
+      done();
+      return;
+    }
+  });
+  function done() {
+    observer.disconnect();
+    skeleton.remove();
+  }
+  observer.observe(view, { childList: true });
+  return done;
+}
+
 export function createRouter(main, { toast, onRouteChange, onLogout }) {
   let renderToken = 0;
   let currentRoute = null;
@@ -2521,12 +2563,15 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const view = el('div', { class: 'view' });
     clear(main);
     main.append(view);
+    const dropSkeleton = holdSkeleton(view, viewSkeleton(route.name));
     try {
       await VIEWS[route.name](view, route, token);
     } catch (error) {
       if (isStale(token)) return;
       log(`vue ${route.name} en erreur : ${describe(error)}`);
       view.append(notice(`Chargement impossible : ${error.message ?? error}`));
+    } finally {
+      dropSkeleton();
     }
     if (isStale(token)) return;
     log(`vue ${route.name} : ${view.querySelectorAll('.track').length} titres, ${view.querySelectorAll('.card').length} cartes`);

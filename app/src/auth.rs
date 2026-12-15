@@ -244,3 +244,25 @@ impl Auth {
         self.logged_in.store(false, Ordering::Relaxed);
     }
 }
+
+/// Spotify dit si un Client ID existe : un échange de code factice répond « invalid_client » pour une app inconnue,
+/// « invalid_grant » pour une vraie. Hors ligne ou réponse imprévue, on laisse passer : la connexion le dira.
+pub fn check_client_id(http: &reqwest::blocking::Client, client_id: &str) -> Result<(), String> {
+    const PROBE_CODE: &str = "verification";
+    const PROBE_VERIFIER: &str = "spotirust-verification-du-client-id-0000000000000";
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", PROBE_CODE),
+        ("redirect_uri", REDIRECT_URI),
+        ("client_id", client_id),
+        ("code_verifier", PROBE_VERIFIER),
+    ];
+    let Ok(response) = http.post(TOKEN_URL).form(&form).timeout(TOKEN_TIMEOUT).send() else {
+        return Ok(());
+    };
+    let body: serde_json::Value = response.text().ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    if body.get("error").and_then(serde_json::Value::as_str) == Some("invalid_client") {
+        return Err("Spotify ne connaît pas ce Client ID. Recopie-le depuis la page de ton app sur le tableau de bord développeur.".to_string());
+    }
+    Ok(())
+}

@@ -38,6 +38,17 @@ pub fn pulse(kind: Haptic) {
 #[cfg(not(target_os = "macos"))]
 pub fn pulse(_kind: Haptic) {}
 
+/// Un trackpad Force Touch est-il là ? Sur un Mac de bureau à la souris, ou hors macOS, non.
+#[cfg(target_os = "macos")]
+pub fn available() -> bool {
+    actuator::available()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn available() -> bool {
+    false
+}
+
 /// La même secousse depuis n'importe quel fil ; `false` si le moteur n'est pas accessible.
 #[cfg(target_os = "macos")]
 pub fn pulse_direct(kind: Haptic) -> bool {
@@ -54,7 +65,8 @@ pub fn pulse_direct(_kind: Haptic) -> bool {
 #[cfg(target_os = "macos")]
 mod actuator {
     use std::ffi::{CStr, c_char, c_void};
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::time::{Duration, Instant};
 
     use super::Haptic;
 
@@ -62,6 +74,7 @@ mod actuator {
     type IoObject = u32;
     type Create = unsafe extern "C" fn(u64) -> CfRef;
     type Open = unsafe extern "C" fn(CfRef) -> i32;
+    type Close = unsafe extern "C" fn(CfRef) -> i32;
     type Actuate = unsafe extern "C" fn(CfRef, i32, u32, f32, f32) -> i32;
 
     const LIBRARY: &CStr = c"/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport";
@@ -74,6 +87,8 @@ mod actuator {
     const WEAK: i32 = 1;
     const MEDIUM: i32 = 4;
     const STRONG: i32 = 6;
+    /// Un Magic Trackpad branché ou rallumé après le lancement est retrouvé, sans relire le registre à chaque secousse.
+    const RESCAN_GAP: Duration = Duration::from_secs(5);
 
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
@@ -95,13 +110,21 @@ mod actuator {
         fn CFRelease(value: CfRef);
     }
 
-    // La poignée est gardée comme un entier pour pouvoir servir depuis le fil du moteur audio.
-    struct Actuator {
-        handle: usize,
+    struct Library {
+        create: Create,
+        open: Open,
+        close: Option<Close>,
         actuate: Actuate,
     }
 
-    static ACTUATOR: OnceLock<Option<Actuator>> = OnceLock::new();
+    // Les poignées sont gardées comme des entiers pour pouvoir servir depuis le fil du moteur audio.
+    struct Actuators {
+        handles: Vec<usize>,
+        scanned: Option<Instant>,
+    }
+
+    static LIBRARY_FNS: OnceLock<Option<Library>> = OnceLock::new();
+    static ACTUATORS: Mutex<Actuators> = Mutex::new(Actuators { handles: Vec::new(), scanned: None });
 
     unsafe fn property(entry: IoObject, name: &CStr) -> Option<CfRef> {
         unsafe {
@@ -115,74 +138,124 @@ mod actuator {
         }
     }
 
-    /// L'identifiant du premier trackpad qui sait vibrer (interne, ou Magic Trackpad).
-    fn device_id() -> Option<u64> {
+    /// Les identifiants de tous les trackpads qui savent vibrer : l'interne et un Magic Trackpad peuvent être là ensemble,
+    /// et la main n'est pas forcément sur le premier.
+    fn device_ids() -> Vec<u64> {
+        let mut found = Vec::new();
         unsafe {
             let matching = IOServiceMatching(DEVICE_CLASS.as_ptr());
             if matching.is_null() {
-                return None;
+                return found;
             }
             let mut iterator: IoObject = 0;
             if IOServiceGetMatchingServices(0, matching, &mut iterator) != 0 {
-                return None;
+                return found;
             }
-            let mut found = None;
             loop {
                 let entry = IOIteratorNext(iterator);
                 if entry == 0 {
                     break;
                 }
-                if found.is_none() {
-                    let supported = property(entry, KEY_SUPPORTED).is_some_and(|value| {
-                        let yes = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value) != 0;
-                        CFRelease(value);
-                        yes
-                    });
-                    if supported && let Some(value) = property(entry, KEY_DEVICE_ID) {
-                        let mut id: i64 = 0;
-                        if CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, NUMBER_SINT64, (&raw mut id).cast()) != 0 {
-                            found = Some(id as u64);
-                        }
-                        CFRelease(value);
+                let supported = property(entry, KEY_SUPPORTED).is_some_and(|value| {
+                    let yes = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value) != 0;
+                    CFRelease(value);
+                    yes
+                });
+                if supported && let Some(value) = property(entry, KEY_DEVICE_ID) {
+                    let mut id: i64 = 0;
+                    if CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, NUMBER_SINT64, (&raw mut id).cast()) != 0 {
+                        found.push(id as u64);
                     }
+                    CFRelease(value);
                 }
                 IOObjectRelease(entry);
             }
             IOObjectRelease(iterator);
-            found
+        }
+        found
+    }
+
+    fn library() -> Option<&'static Library> {
+        LIBRARY_FNS
+            .get_or_init(|| unsafe {
+                let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY);
+                if library.is_null() {
+                    return None;
+                }
+                let symbol = |name: &CStr| {
+                    let address = libc::dlsym(library, name.as_ptr());
+                    (!address.is_null()).then_some(address)
+                };
+                Some(Library {
+                    create: std::mem::transmute::<*mut c_void, Create>(symbol(c"MTActuatorCreateFromDeviceID")?),
+                    open: std::mem::transmute::<*mut c_void, Open>(symbol(c"MTActuatorOpen")?),
+                    close: symbol(c"MTActuatorClose").map(|address| std::mem::transmute::<*mut c_void, Close>(address)),
+                    actuate: std::mem::transmute::<*mut c_void, Actuate>(symbol(c"MTActuatorActuate")?),
+                })
+            })
+            .as_ref()
+    }
+
+    fn rescan(state: &mut Actuators, library: &Library) {
+        for handle in state.handles.drain(..) {
+            unsafe {
+                if let Some(close) = library.close {
+                    close(handle as CfRef);
+                }
+                CFRelease(handle as CfRef);
+            }
+        }
+        state.scanned = Some(Instant::now());
+        for device in device_ids() {
+            unsafe {
+                let handle = (library.create)(device);
+                if handle.is_null() {
+                    continue;
+                }
+                if (library.open)(handle) == 0 {
+                    state.handles.push(handle as usize);
+                } else {
+                    CFRelease(handle);
+                }
+            }
         }
     }
 
-    fn open() -> Option<Actuator> {
-        let device = device_id()?;
-        unsafe {
-            let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY);
-            if library.is_null() {
-                return None;
-            }
-            let symbol = |name: &CStr| {
-                let address = libc::dlsym(library, name.as_ptr());
-                (!address.is_null()).then_some(address)
-            };
-            let create: Create = std::mem::transmute(symbol(c"MTActuatorCreateFromDeviceID")?);
-            let open: Open = std::mem::transmute(symbol(c"MTActuatorOpen")?);
-            let actuate: Actuate = std::mem::transmute(symbol(c"MTActuatorActuate")?);
-            let handle = create(device);
-            if handle.is_null() || open(handle) != 0 {
-                return None;
-            }
-            Some(Actuator { handle: handle as usize, actuate })
+    fn fire(state: &Actuators, library: &Library, id: i32) -> bool {
+        let mut any = false;
+        for &handle in &state.handles {
+            any |= unsafe { (library.actuate)(handle as CfRef, id, 0, 0.0, 0.0) } == 0;
         }
+        any
     }
 
     pub fn actuate(kind: Haptic) -> bool {
-        let Some(actuator) = ACTUATOR.get_or_init(open) else { return false };
+        let Some(library) = library() else { return false };
         let id = match kind {
             Haptic::Light => WEAK,
             Haptic::Medium => MEDIUM,
             Haptic::Strong => STRONG,
         };
-        unsafe { (actuator.actuate)(actuator.handle as CfRef, id, 0, 0.0, 0.0) == 0 }
+        let mut state = ACTUATORS.lock().unwrap_or_else(PoisonError::into_inner);
+        if fire(&state, library, id) {
+            return true;
+        }
+        // Trackpad débranché, éteint ou pas encore vu : on relit la liste, pas plus souvent que toutes les 5 s.
+        if state.scanned.is_some_and(|at| at.elapsed() < RESCAN_GAP) {
+            return false;
+        }
+        rescan(&mut state, library);
+        fire(&state, library, id)
+    }
+
+    /// Vrai si au moins un trackpad Force Touch est là pour vibrer.
+    pub fn available() -> bool {
+        let Some(library) = library() else { return false };
+        let mut state = ACTUATORS.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.handles.is_empty() && state.scanned.is_none_or(|at| at.elapsed() >= RESCAN_GAP) {
+            rescan(&mut state, library);
+        }
+        !state.handles.is_empty()
     }
 
     #[cfg(test)]

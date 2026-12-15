@@ -35,7 +35,7 @@ pub struct AppStore {
     stored: Mutex<Stored>,
 }
 
-fn normalize_id(raw: &str) -> Result<String, String> {
+pub fn normalize_id(raw: &str) -> Result<String, String> {
     let id = raw.trim().to_ascii_lowercase();
     if id.len() == CLIENT_ID_LENGTH && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(id)

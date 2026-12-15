@@ -172,11 +172,16 @@ export async function askListenbrainzLink({ later = false } = {}) {
   }
   notify(`Relié au compte ${reply.user}`);
   sync();
+  if (reply.problem) {
+    warned = false;
+    setTimeout(warnOnce, DIALOG_SETTLE_MS);
+  }
   return reply;
 }
 
 let started = false;
 let warned = false;
+const DIALOG_SETTLE_MS = 450;
 
 // Bilan des likes envoyés, montré dans les réglages : { at, sent, unknown, since } (un ancien enregistrement ne garde que la date).
 export async function lovedStats() {

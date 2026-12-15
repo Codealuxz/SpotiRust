@@ -130,9 +130,25 @@ pub fn link(http: &reqwest::blocking::Client, token: &str) -> Value {
     crate::secrets::save(TOKEN_ACCOUNT, token);
     crate::secrets::save(USER_ACCOUNT, user);
     remember(Account { token: Some(token.into()), user: Some(user.into()) });
-    set_problem(None);
+    set_problem(probe_submit(http, token));
     println!("[listenbrainz] compte relié");
     state()
+}
+
+/// ListenBrainz contrôle l'adresse e-mail avant de lire les écoutes : une liste vide suffit à savoir si elles seront refusées,
+/// sans rien envoyer. Un compte en règle répond 400 (liste vide), un e-mail non vérifié 401.
+fn probe_submit(http: &reqwest::blocking::Client, token: &str) -> Option<String> {
+    let body = json!({ "listen_type": "single", "payload": [] }).to_string();
+    let result = call(|| {
+        http.post(format!("{API_URL}/submit-listens"))
+            .header(AUTHORIZATION, format!("Token {token}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.clone())
+    });
+    match result {
+        Err((401, message)) => Some(clip(&message)),
+        _ => None,
+    }
 }
 
 pub fn logout() {

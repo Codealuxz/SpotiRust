@@ -74,6 +74,9 @@ struct Tray {
 
 pub struct Desk {
     tray: Option<Tray>,
+    /// L'icône voulue dans les réglages, et celle gardée de force tant que la fenêtre est cachée par la croix.
+    wanted_tray: bool,
+    held: bool,
     hotkeys: Option<GlobalHotKeyManager>,
     keys: Vec<HotKey>,
 }
@@ -85,8 +88,13 @@ pub fn listen(send: Arc<dyn Fn(DeskSignal) + Send + Sync>) {
     let tray_send = send.clone();
     // Clic gauche : le mini-lecteur ; le clic droit garde le menu natif.
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        if let TrayIconEvent::Click { rect, button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-            tray_send(DeskSignal::Popup(IconRect { x: rect.position.x, y: rect.position.y, width: f64::from(rect.size.width), height: f64::from(rect.size.height) }));
+        match event {
+            TrayIconEvent::Click { rect, button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+                tray_send(DeskSignal::Popup(IconRect { x: rect.position.x, y: rect.position.y, width: f64::from(rect.size.width), height: f64::from(rect.size.height) }));
+            }
+            // Double-clic sur l'icône de Windows : la fenêtre revient, comme dans les autres apps de la zone de notification.
+            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => tray_send(DeskSignal::Action(SHOW.to_string())),
+            _ => {}
         }
     }));
     let actions: HashMap<u32, &'static str> = HOTKEYS.iter().map(|(code, action)| (hotkey(*code).id(), *action)).collect();
@@ -151,19 +159,13 @@ fn build_tray() -> Result<Tray, String> {
 
 impl Desk {
     pub fn new() -> Self {
-        Self { tray: None, hotkeys: None, keys: Vec::new() }
+        Self { tray: None, wanted_tray: false, held: false, hotkeys: None, keys: Vec::new() }
     }
 
     /// Appelée depuis la boucle d'événements : macOS exige l'icône et les raccourcis sur le fil principal.
     pub fn configure(&mut self, config: DeskConfig) {
-        match (config.tray, self.tray.is_some()) {
-            (true, false) => match build_tray() {
-                Ok(tray) => self.tray = Some(tray),
-                Err(error) => eprintln!("[barre] icône impossible : {error}"),
-            },
-            (false, true) => self.tray = None,
-            _ => {}
-        }
+        self.wanted_tray = config.tray;
+        self.apply_tray();
         if config.hotkeys == !self.keys.is_empty() {
             return;
         }
@@ -194,6 +196,32 @@ impl Desk {
                 Err(error) => eprintln!("[raccourcis] {action} non enregistré : {error}"),
             }
         }
+    }
+
+    fn apply_tray(&mut self) {
+        match (self.wanted_tray || self.held, self.tray.is_some()) {
+            (true, false) => match build_tray() {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => eprintln!("[barre] icône impossible : {error}"),
+            },
+            (false, true) => self.tray = None,
+            _ => {}
+        }
+    }
+
+    /// La fenêtre se cache dans la zone de notification : l'icône reste, même coupée dans les réglages,
+    /// pour qu'on puisse toujours la rouvrir. `false` si l'icône n'a pas pu être créée.
+    #[cfg(windows)]
+    pub fn hold(&mut self) -> bool {
+        self.held = true;
+        self.apply_tray();
+        self.tray.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn release(&mut self) {
+        self.held = false;
+        self.apply_tray();
     }
 
     pub fn update(&self, state: &TrayState) {
