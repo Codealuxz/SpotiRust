@@ -4,18 +4,28 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # SPOTIRUST_RELEASE=1 : version à distribuer, sans Client ID intégré, rangée à part du build personnel.
 RELEASE="${SPOTIRUST_RELEASE:-}"
+# SPOTIRUST_TARGET=aarch64-apple-darwin : compile pour une autre puce que celle de la machine (CI sur Mac Intel).
+TARGET="${SPOTIRUST_TARGET:-}"
 APP="$ROOT/dist/${RELEASE:+release/}SpotiRust.app"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 
 cd "$ROOT"
 # Le Client ID Spotify à intégrer se met dans .env (hors dépôt) ; sans lui, l'app le demande au premier lancement.
 if [ -n "$RELEASE" ]; then unset SPOTIFY_CLIENT_ID; elif [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
-cargo build --release
+if [ -n "$TARGET" ]; then
+  cargo build --release --target "$TARGET"
+  BINARY="$ROOT/target/$TARGET/release/spotirust"
+  ARCH="$(echo "$TARGET" | cut -d- -f1 | sed 's/aarch64/arm64/')"
+else
+  cargo build --release
+  BINARY="$ROOT/target/release/spotirust"
+  ARCH="$(uname -m)"
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/assets/SpotiRust.icns" "$APP/Contents/Resources/SpotiRust.icns"
-cp "$ROOT/target/release/spotirust" "$APP/Contents/MacOS/spotirust"
+cp "$BINARY" "$APP/Contents/MacOS/spotirust"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,7 +51,7 @@ codesign --force --sign - "$APP"
 touch "$APP"
 [ -n "$RELEASE" ] || /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
 if [ -n "$RELEASE" ]; then
-  ARCHIVE="$ROOT/dist/release/SpotiRust-$VERSION-macos-$(uname -m).zip"
+  ARCHIVE="$ROOT/dist/release/SpotiRust-$VERSION-macos-$ARCH.zip"
   rm -f "$ARCHIVE"
   ditto -c -k --keepParent "$APP" "$ARCHIVE"
   echo "$ARCHIVE"

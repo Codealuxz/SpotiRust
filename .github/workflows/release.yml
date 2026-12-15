@@ -33,15 +33,19 @@ jobs:
 
   macos:
     needs: version
-    # Image fixée : « macos-latest » est parfois resté en file d'attente sans jamais trouver de machine.
-    runs-on: macos-15
+    # Les Mac Apple Silicon de GitHub manquent souvent (job jamais pris, annulé après 15 min) :
+    # on compile pour Apple Silicon depuis un Mac Intel, bien plus disponible.
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.4'
       SPOTIRUST_RELEASE: '1'
+      SPOTIRUST_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app -> target
