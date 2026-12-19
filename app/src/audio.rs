@@ -283,6 +283,7 @@ enum Command {
     Volume(f32),
     Plugins(Vec<audiofx::PluginSpec>),
     Spin(Spin, f32),
+    Cut,
     DownloadModel,
     DeleteModel,
     ModelProgress(f32),
@@ -436,6 +437,11 @@ impl AudioFx {
 
     pub fn spin(&self, up: bool, seconds: f32) {
         self.send(Command::Spin(if up { Spin::Up } else { Spin::Down }, seconds));
+    }
+
+    /// Un autre titre ou passage est demandé : la fin de l'ancien, en réserve dans le moteur, est jetée.
+    pub fn cut(&self) {
+        self.send(Command::Cut);
     }
 
     /// Fait reposer à macOS la question de l'autorisation, puis relance la capture.
@@ -638,6 +644,11 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                         running.engine.spin(spin, seconds);
                     }
                     None => eprintln!("[fx] platine : {label} ignoré, moteur arrêté"),
+                }
+            }
+            Command::Cut => {
+                if let Some(running) = &self.running {
+                    running.engine.expect_cut();
                 }
             }
             // Sans moteur en marche, il n'y a rien à superposer : la page retombe sur un fondu simple.

@@ -160,8 +160,14 @@ enum AppEvent {
     DeskPopup(desk::IconRect),
     #[cfg(target_os = "macos")]
     MediaKeys(media_keys::Hold),
+    /// WebKit a tué la page (son bloqué par macOS, mémoire) : sans rechargement, la fenêtre resterait vide.
+    #[cfg(target_os = "macos")]
+    PageLost,
 }
 
+/// Laisse au service audio de macOS le temps de répondre avant de recharger une page perdue.
+#[cfg(target_os = "macos")]
+const PAGE_RELOAD_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 const SPOTIFY_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard/create";
 
 #[derive(Deserialize)]
@@ -194,6 +200,7 @@ enum IpcMessage {
     FxTransition(FxTransition),
     FxSource { gain: f32 },
     FxVolume { volume: f32 },
+    FxCut,
     PluginsList { id: u64 },
     PluginEnable { id: u64, plugin: String, on: bool },
     PluginParam { plugin: String, index: usize, value: f32 },
@@ -582,6 +589,7 @@ impl Bridge {
             IpcMessage::FxTransition(request) => self.fx.transition(request),
             IpcMessage::FxSource { gain } => self.fx.source_gain(gain),
             IpcMessage::FxVolume { volume } => self.fx.volume(volume),
+            IpcMessage::FxCut => self.fx.cut(),
             IpcMessage::PluginsList { id } => bridge.reply(id, plugins::list()),
             IpcMessage::PluginEnable { id, plugin, on } => bridge.reply(id, json!(plugins::set_enabled(&plugin, on))),
             IpcMessage::PluginParam { plugin, index, value } => {
@@ -1010,12 +1018,25 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
         web_builder.with_additional_browser_args(WEBVIEW2_ARGS)
     };
     #[cfg(target_os = "macos")]
-    let web_builder = WebViewBuilder::new();
+    let web_builder = {
+        use wry::WebViewBuilderExtDarwin;
+        let lost_proxy = bridge.proxy.clone();
+        WebViewBuilder::new().with_on_web_content_process_terminate_handler(move || {
+            eprintln!("[app] page perdue, rechargement dans {} s", PAGE_RELOAD_DELAY.as_secs());
+            let proxy = lost_proxy.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(PAGE_RELOAD_DELAY);
+                let _ = proxy.send_event(AppEvent::PageLost);
+            });
+        })
+    };
     let webview = web_builder
         .with_url(&allowed_prefix)
         // L'interface masque ce que cette plateforme ne sait pas encore faire.
         .with_initialization_script_for_main_only(format!("window.__platform = '{}';", std::env::consts::OS), true)
         .with_autoplay(true)
+        // Fenêtre cachée ou recouverte, la page reçoit toujours les touches média : WebKit ne doit pas la ralentir.
+        .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
         // Tous les cadres, pas seulement la page : le lecteur du SDK vit dans un cadre à part.
         .with_initialization_script_for_main_only(frame_script(), false)
         .with_background_color(BACKGROUND_COLOR)
@@ -1067,6 +1088,8 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
     let mini_proxy = bridge.proxy.clone();
     #[cfg(target_os = "macos")]
     let mut media_keys = media_keys::MediaKeys::new();
+    #[cfg(target_os = "macos")]
+    let _awake = media_keys::stay_responsive();
     #[cfg(target_os = "macos")]
     let keys_proxy = bridge.proxy.clone();
     event_loop.run(move |event, target, control_flow| {
@@ -1198,6 +1221,13 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
                 media_keys.apply(&hold, move |action| {
                     let _ = proxy.send_event(AppEvent::DeskAction(action.to_string()));
                 });
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(AppEvent::PageLost) => {
+                if let Err(error) = webview.reload() {
+                    eprintln!("[app] rechargement impossible : {error}");
+                }
                 return;
             }
             Event::UserEvent(AppEvent::Haptic(kind)) => {

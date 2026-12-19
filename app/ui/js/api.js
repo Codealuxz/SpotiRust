@@ -66,12 +66,9 @@ function pump() {
   }
 }
 
-// Les commandes passent devant les lectures : un clic sur lecture n'attend pas la fin d'un chargement.
-function schedule(task, urgent) {
+function schedule(task) {
   return new Promise((resolve, reject) => {
-    const job = () => task().then(resolve, reject);
-    if (urgent) waiting.unshift(job);
-    else waiting.push(job);
+    waiting.push(() => task().then(resolve, reject));
     pump();
   });
 }
@@ -92,7 +89,9 @@ export function onResponse(listener) {
 
 async function call(method, path, options = {}) {
   await ready;
-  return schedule(() => send(method, path, options), method !== 'GET');
+  // Une commande part tout de suite : les places peuvent être prises par des lectures que le budget retient 30 s.
+  const task = () => send(method, path, options);
+  return method === 'GET' ? schedule(task) : task();
 }
 
 // Le blocage est revérifié au moment d'envoyer : après un refus, tout ce qui attendait encore est abandonné sans toucher Spotify.

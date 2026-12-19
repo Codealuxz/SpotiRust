@@ -17,8 +17,9 @@ const AHEAD_FACTOR = 1.5;
 const FRAME_RATE_MAX = 2;
 const RATE_TOLERANCE = 0.001;
 // Chaque changement de vitesse coupe WebKit un instant : quand le moteur natif rend la vitesse, WebKit ne suit
-// le curseur qu'à cet intervalle, et la réserve du moteur couvre ses silences.
-const SOURCE_SPACING_MS = 450;
+// le curseur qu'une fois celui-ci posé, et la réserve du moteur couvre son silence. Geste qui dure : au pire toutes les SOURCE_MAX_WAIT_MS pendant un geste qui dure.
+const SOURCE_SETTLE_MS = 250;
+const SOURCE_MAX_WAIT_MS = 1500;
 // État du moteur audio natif → état affiché et, s'il est indisponible, la raison.
 const NATIVE_STATES = {
   off: { audio: 'idle', reason: null },
@@ -130,7 +131,7 @@ let vinylVolume = 1;
 // Vitesse demandée à WebKit quand le moteur natif rend celle du curseur.
 let sourceRate = 1;
 let sourceTimer = null;
-let lastSourceChange = 0;
+let sourceAskedAt = null;
 
 function zeros(count) {
   return new Array(count).fill(0);
@@ -200,16 +201,24 @@ function followSource() {
   if (!nativeSpeed()) {
     clearTimeout(sourceTimer);
     sourceTimer = null;
+    sourceAskedAt = null;
     sourceRate = state.rate;
     return;
   }
-  if (sourceRate === state.rate || sourceTimer !== null) return;
-  const wait = Math.max(0, lastSourceChange + SOURCE_SPACING_MS - performance.now());
+  clearTimeout(sourceTimer);
+  sourceTimer = null;
+  if (sourceRate === state.rate) {
+    sourceAskedAt = null;
+    return;
+  }
+  const now = performance.now();
+  sourceAskedAt ??= now;
+  const wait = Math.max(0, Math.min(SOURCE_SETTLE_MS, sourceAskedAt + SOURCE_MAX_WAIT_MS - now));
   sourceTimer = setTimeout(() => {
     sourceTimer = null;
+    sourceAskedAt = null;
     if (sourceRate === state.rate) return;
     sourceRate = state.rate;
-    lastSourceChange = performance.now();
     broadcast();
     pushNative();
   }, wait);

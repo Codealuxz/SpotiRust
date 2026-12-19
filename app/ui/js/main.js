@@ -455,6 +455,8 @@ function buildPlayerBar(router, extraControls, { onOpenNow }) {
       toggle.title = label;
       toggle.setAttribute('aria-label', label);
     }
+    toggle.classList.toggle('is-starting', state.starting);
+    toggle.setAttribute('aria-busy', String(state.starting));
     const muted = state.volume === 0;
     if (muted !== shownMuted) {
       shownMuted = muted;

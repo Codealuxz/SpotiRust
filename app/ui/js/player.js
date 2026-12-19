@@ -8,12 +8,18 @@ import { effectiveRate, engineCarriesSound, subscribe as watchFx, setVinylVolume
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
 const INITIAL_VOLUME = 0.7;
 const VOLUME_STORAGE_KEY = 'spotirust.volume';
-const VINYL_BRAKE_SECONDS = 0.9;
-const VINYL_START_SECONDS = 0.35;
+// Assez court pour que la commande paraisse immédiate, assez long pour entendre le disque ralentir.
+const VINYL_BRAKE_SECONDS = 0.3;
+const VINYL_START_SECONDS = 0.15;
 // Changement de titre en mode vinyle : le disque freine, l'aiguille se lève, le suivant repart.
-const RECORD_BRAKE_SECONDS = 0.3;
-const RECORD_START_SECONDS = 0.3;
+const RECORD_BRAKE_SECONDS = 0.2;
+const RECORD_START_SECONDS = 0.15;
 const RECORD_WAIT_MS = 3500;
+// Titre relancé alors qu'il venait de commencer : rien ne distingue son redémarrage, on n'attend pas plus.
+const RECORD_RESTART_MS = 1000;
+const RECORD_RESTART_WAIT_MS = 600;
+// Deux appuis rapprochés sur la touche média : macOS répète l'ancienne action tant que le lecteur n'a pas suivi.
+const REMOTE_REPEAT_MS = [200, 1500];
 let spinTurn = 0;
 const TICK_INTERVAL_MS = 500;
 const VOLUME_CURVE = 3;
@@ -111,7 +117,7 @@ const RECONNECT_POLL_MS = 100;
 const RECONNECT_FAILED = 'Le lecteur a perdu la connexion à Spotify. Réessaie dans un instant.';
 const RECONNECT_ATTEMPTS = 4;
 // Le lecteur du SDK pèse plus de 100 Mo : en pause depuis ce temps, il est déchargé, puis rechargé à la reprise.
-const SLEEP_AFTER_MS = 5 * 60 * 1000;
+const SLEEP_AFTER_MS = 30 * 60 * 1000;
 const SDK_FRAME_SELECTOR = 'iframe[src^="https://sdk.scdn.co/"]';
 const RECONNECT_BACKOFF_MS = 1500;
 const WATCHDOG_MS = 30000;
@@ -147,6 +153,8 @@ const state = {
   // « pending » : le titre affiché vient de la session précédente et n'est pas encore chargé dans le lecteur.
   pending: Boolean(resume),
   ready: false,
+  // Lecture demandée, son pas encore sorti : le bouton le montre et un second clic ne relance rien.
+  starting: false,
   deviceId: null,
   paused: true,
   position: resume?.position ?? 0,
@@ -176,9 +184,13 @@ const mix = { timer: null, fade: 1, muted: false, sentGain: null, trackUri: null
 // Lecture éclair : pendant qu'elle dure, l'état affiché est gelé ; « ghostUri » écarte ensuite le titre qu'elle a laissé en pause dans le lecteur.
 const peek = { active: false, overridden: false, ghostUri: null };
 const excerpts = { turn: 0, level: 1, active: false };
-const warm = { active: false, wanted: false };
+const warm = { active: false, wanted: false, done: null };
+// Lectures demandées par l'utilisateur, par opposition au préchauffage qui doit toujours leur céder la place.
+let playTurn = 0;
+let playsRunning = 0;
 const stateWaiters = new Set();
 let lastSdk = null;
+let lastSdkAt = 0;
 const listeners = new Set();
 const tickListeners = new Set();
 let sdkPlayer = null;
@@ -187,7 +199,8 @@ let needsActivation = false;
 let sleeping = false;
 // Commandes en cours : le lecteur n'est jamais déchargé sous leurs pieds.
 let commandsRunning = 0;
-const WAKE_TIMEOUT_MS = 20000;
+const WAKE_TIMEOUT_MS = 10000;
+const WAKE_ATTEMPTS = 3;
 let waking = null;
 let pausedSince = null;
 let lastResumeSave = 0;
@@ -970,6 +983,7 @@ function dropAnnounce() {
 
 function onSdkState(sdkState) {
   lastSdk = sdkState;
+  lastSdkAt = performance.now();
   if (state.backup && !sdkState?.paused && sdkState) leaveBackup();
   if (state.backup) return;
   for (const waiter of [...stateWaiters]) waiter(sdkState);
@@ -1018,7 +1032,7 @@ function attachPlayer() {
     log('sdk ready');
     notify();
     // Après une reconnexion, rien ne joue en douce : le titre repart au prochain appui sur lecture.
-    if (!reconnecting) prewarm();
+    if (!reconnecting) warm.done = prewarm();
   });
   listen('not_ready', () => {
     state.ready = false;
@@ -1062,15 +1076,19 @@ function createPlayer(name) {
   window.addEventListener('pagehide', saveResume);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
+    wakeAhead();
     checkDevice('retour sur la fenêtre');
     followRemote();
   });
+  window.addEventListener('focus', wakeAhead);
+  document.documentElement.addEventListener('mouseenter', wakeAhead);
   window.addEventListener('online', () => checkDevice('réseau revenu'));
   setInterval(() => {
     if (!state.ready) recover('lecteur toujours absent');
   }, WATCHDOG_MS);
   setInterval(() => {
-    if (!document.hidden) checkDevice('contrôle régulier');
+    // En pause, fenêtre cachée comprise : l'appareil oublié est reconnecté avant la prochaine touche média.
+    if (!document.hidden || state.paused) checkDevice('contrôle régulier');
   }, DEVICE_CHECK_MS);
   setInterval(() => {
     if (!document.hidden && performance.now() - lastRemotePoll >= remotePollGap()) followRemote();
@@ -1126,9 +1144,18 @@ function requireDevice() {
 const isDeviceLost = (error) => error?.status === STATUS_NOT_FOUND;
 
 async function waitReady(timeoutMs) {
-  const deadline = performance.now() + timeoutMs;
-  while (!state.ready && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
-  return state.ready;
+  if (state.ready) return true;
+  // Prévenu par le lecteur plutôt que par une minuterie : fenêtre cachée, WebKit les ralentit à une par seconde.
+  return new Promise((resolve) => {
+    const settle = () => {
+      clearTimeout(timer);
+      listeners.delete(check);
+      resolve(state.ready);
+    };
+    const check = () => state.ready && settle();
+    const timer = setTimeout(settle, timeoutMs);
+    listeners.add(check);
+  });
 }
 
 // Après une veille ou une longue pause, Spotify oublie l'appareil sans que le lecteur le remarque toujours.
@@ -1170,30 +1197,33 @@ function reconnect(reason) {
   return reconnecting;
 }
 
-// Le lecteur déchargé n'a rien à reconnecter : il est rechargé à la prochaine commande.
+// Le cadre porte tout le lecteur ; le script, rejoué au réveil, en recrée un neuf.
+function unloadSdk() {
+  state.ready = false;
+  state.deviceId = null;
+  sdkPlayer.disconnect();
+  for (const frame of document.querySelectorAll(SDK_FRAME_SELECTOR)) frame.remove();
+  document.querySelector(`script[src="${SDK_URL}"]`)?.remove();
+}
+
+// Le lecteur déchargé n'a rien à reconnecter : il est rechargé au retour sur l'app ou à la prochaine commande.
 function sleepPlayer() {
-  if (sleeping || commandsRunning > 0 || !sdkPlayer || reconnecting || state.remote || state.backup || !state.paused || warm.active || peek.active || mix.stage) return;
+  if (sleeping || commandsRunning > 0 || playsRunning > 0 || starting || !sdkPlayer || reconnecting || state.remote || state.backup || !state.paused || warm.active || peek.active || mix.stage) return;
   sleeping = true;
-  log('lecteur : déchargé après 5 min de pause');
+  log('lecteur : déchargé après 30 min de pause');
   if (state.track) {
     state.pending = true;
     lastSdk = null;
   }
-  state.ready = false;
-  state.deviceId = null;
-  sdkPlayer.disconnect();
-  // Le cadre porte tout le lecteur ; le script, rejoué au réveil, en recrée un neuf.
-  for (const frame of document.querySelectorAll(SDK_FRAME_SELECTOR)) frame.remove();
-  document.querySelector(`script[src="${SDK_URL}"]`)?.remove();
+  unloadSdk();
   // Sans lecteur, macOS donnerait la touche Lecture à Apple Music : l'app garde la place, en pause.
   send('media_keys', { on: true, title: state.track?.name ?? '', artist: state.track?.artists?.map((artist) => artist.name).join(', ') ?? '' });
   notify();
 }
 
-function wakePlayer() {
-  if (!sleeping) return Promise.resolve();
-  waking ??= new Promise((resolve, reject) => {
-    log('lecteur : rechargement');
+async function loadSdk() {
+  let timer;
+  await new Promise((resolve, reject) => {
     window.onSpotifyWebPlaybackSDKReady = () => {
       attachPlayer();
       sdkPlayer.connect();
@@ -1203,20 +1233,41 @@ function wakePlayer() {
     script.src = SDK_URL;
     script.addEventListener('error', () => reject(new Error('sdk_unreachable')), { once: true });
     document.head.append(script);
-    setTimeout(() => reject(new Error('sdk_timeout')), WAKE_TIMEOUT_MS);
-  })
-    .then(() => waitReady(RECONNECT_TIMEOUT_MS))
-    .catch((error) => {
-      log(`lecteur : rechargement en échec (${error.message})`);
-      throw error;
-    })
-    .finally(() => {
-      sleeping = false;
-      waking = null;
-      pausedSince = null;
-      send('media_keys', { on: false });
-    });
+    timer = setTimeout(() => reject(new Error('sdk_timeout')), WAKE_TIMEOUT_MS);
+  }).finally(() => clearTimeout(timer));
+  if (!(await waitReady(RECONNECT_TIMEOUT_MS))) throw new Error('lecteur muet');
+}
+
+// Tant que le rechargement échoue (réseau pas encore revenu), le lecteur reste déchargé : le prochain clic repart de zéro.
+function wakePlayer() {
+  if (!sleeping) return Promise.resolve();
+  waking ??= (async () => {
+    const started = performance.now();
+    for (let attempt = 1; attempt <= WAKE_ATTEMPTS; attempt += 1) {
+      log(`lecteur : rechargement (essai ${attempt})`);
+      try {
+        await loadSdk();
+        sleeping = false;
+        pausedSince = null;
+        send('media_keys', { on: false });
+        log(`lecteur : rechargé en ${Math.round(performance.now() - started)} ms`);
+        return;
+      } catch (error) {
+        log(`lecteur : rechargement en échec (${error.message})`);
+        unloadSdk();
+        if (attempt < WAKE_ATTEMPTS) await sleep(RECONNECT_BACKOFF_MS * attempt);
+      }
+    }
+    throw new Error(RECONNECT_FAILED);
+  })().finally(() => {
+    waking = null;
+  });
   return waking;
+}
+
+// Retour sur l'app : le lecteur est rechargé et préchauffé avant le clic, qui n'a plus à attendre.
+function wakeAhead() {
+  if (sleeping && !waking && playerWanted) wakePlayer().catch(() => {});
 }
 
 function recover(reason) {
@@ -1500,7 +1551,19 @@ function applyFallbackState({ track, paused, position, duration }) {
   notify();
 }
 
-export async function play({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
+export async function play(options = {}) {
+  playTurn += 1;
+  playsRunning += 1;
+  // Un titre lancé pendant le préchauffage l'emporte : le son revient et rien ne le remettra en pause.
+  if (warm.active) endWarm();
+  try {
+    await startPlay(options);
+  } finally {
+    playsRunning -= 1;
+  }
+}
+
+async function startPlay({ contextUri = null, uris = null, offsetUri = null, offsetIndex = null, positionMs = null, source = null } = {}) {
   // Un autre appareil joue : le titre choisi part sur lui, comme depuis l'app Spotify.
   const target = state.remote;
   const send = target ? (playBody) => remoteCommand(() => put('/v1/me/player/play', { query: target.id ? { device_id: target.id } : {}, body: playBody })) : sendPlay;
@@ -1533,7 +1596,7 @@ export async function play({ contextUri = null, uris = null, offsetUri = null, o
     // L'autre appareil n'est plus joignable : le titre est joué ici.
     if (target && error.status === STATUS_NOT_FOUND) {
       leaveRemote();
-      return play({ contextUri, uris, offsetUri, offsetIndex, positionMs, source });
+      return startPlay({ contextUri, uris, offsetUri, offsetIndex, positionMs, source });
     }
     // Le lecteur reconnecté refuse encore ce titre dans sa playlist (titre retiré, contexte illisible) : il est lu seul.
     if (error.status !== STATUS_NOT_FOUND || !contextUri || !offsetUri) throw error;
@@ -1745,40 +1808,56 @@ export async function restoreRemembered(before) {
 // Rien n'est fait si Spotify joue déjà ailleurs, pour ne pas lui prendre la lecture.
 const WARM_PLAY_MS = 8000;
 
+function endWarm() {
+  warm.active = false;
+  warm.wanted = false;
+  peek.active = false;
+  peek.overridden = false;
+  mix.muted = false;
+  state.starting = false;
+  sendGain();
+}
+
 async function prewarm() {
-  if (warm.active || !state.pending || !state.track || !sdkPlayer) return;
+  // Le lecteur a été rechargé par un clic : ce clic lance déjà le titre, le préchauffage le remettrait en pause.
+  if (warm.active || playsRunning > 0 || !state.pending || !state.track || !sdkPlayer) return;
   const started = performance.now();
+  const turn = playTurn;
   const { uri } = state.track;
   const position = Math.round(state.position);
+  let failed = false;
   try {
     const remote = await get('/v1/me/player');
     if (remote?.is_playing) {
       log('préchauffage : ignoré, Spotify joue sur un autre appareil');
       return;
     }
-    if (!state.pending) return;
+    if (!state.pending || turn !== playTurn) return;
     warm.active = true;
     peek.active = true;
     mix.muted = true;
     sendGain();
-    await resumePending();
+    await resumePending(startPlay);
     await waitForState((sdkState) => !sdkState.paused && playsTrack(sdkState, uri), WARM_PLAY_MS);
+    if (turn !== playTurn) return;
     if (!warm.wanted) {
       await pauseFirmly((sdkState) => sdkState.paused);
+      if (turn !== playTurn) return;
       await sdkPlayer.seek(position);
+      // Lecture demandée pendant la remise en pause : elle repart aussitôt.
+      if (warm.wanted && turn === playTurn) await sdkPlayer.resume();
     }
     log(`préchauffage : titre prêt en ${Math.round(performance.now() - started)} ms`);
   } catch (error) {
+    failed = true;
     log(`préchauffage : abandonné (${error.status ?? error.message})`);
   } finally {
-    if (warm.active) {
-      warm.active = false;
-      warm.wanted = false;
-      peek.active = false;
-      peek.overridden = false;
-      mix.muted = false;
-      sendGain();
+    if (warm.active && turn === playTurn) {
+      const { wanted } = warm;
+      endWarm();
       if (lastSdk) applySdkState(lastSdk);
+      notify();
+      if (failed && wanted) startPending().catch((error) => log(`reprise refusée (${error.status ?? error.message})`));
     }
   }
 }
@@ -1841,12 +1920,12 @@ export async function peekContext(contextUri) {
 }
 
 // Reprend le titre de la dernière session dans son contexte, à sa position ; le titre seul si le contexte est refusé.
-async function resumePending() {
+async function resumePending(launch = play) {
   const { track, context, position } = state;
   const positionMs = Math.round(position);
   if (context) {
     try {
-      await play({ contextUri: context.uri, offsetUri: track.uri, positionMs });
+      await launch({ contextUri: context.uri, offsetUri: track.uri, positionMs });
       log('reprise : dans sa playlist');
       return;
     } catch (error) {
@@ -1856,13 +1935,48 @@ async function resumePending() {
   }
   const offsetUri = playedUris?.find((uri) => uri === track.uri || uri === track.linkedUri) ?? null;
   const uris = offsetUri ? playedUris : [track.uri];
-  await play({ uris, offsetUri: offsetUri ?? track.uri, positionMs, source: offsetUri ? playedSource : null });
+  await launch({ uris, offsetUri: offsetUri ?? track.uri, positionMs, source: offsetUri ? playedSource : null });
   log(`reprise : ${offsetUri ? `dans sa liste de ${uris.length} titres` : 'titre seul, aucune liste gardée'}`);
+}
+
+const START_CONFIRM_MS = 4000;
+const isPlaying = (sdkState) => !sdkState.paused;
+
+// Spotify accepte parfois la lecture sans que le lecteur tout juste rechargé démarre : il est alors relancé sur place.
+async function confirmStart() {
+  if (state.backup || state.remote || !sdkPlayer) return;
+  try {
+    await waitForState(isPlaying, START_CONFIRM_MS);
+  } catch {
+    log('reprise : acceptée mais muette, lecteur relancé');
+    sdkPlayer.activateElement();
+    await sdkPlayer.resume();
+    await waitForState(isPlaying, START_CONFIRM_MS).catch(() => log('reprise : le lecteur ne démarre pas'));
+  }
+}
+
+let starting = null;
+function startPending() {
+  starting ??= (async () => {
+    const asked = performance.now();
+    state.starting = true;
+    notify();
+    try {
+      await resumePending();
+      await confirmStart();
+      log(`reprise : ${Math.round(performance.now() - asked)} ms entre la demande et la lecture`);
+    } finally {
+      starting = null;
+      state.starting = false;
+      notify();
+    }
+  })();
+  return starting;
 }
 
 // Suivant ou précédent sur le titre repris de la dernière session : la lecture repart dans sa playlist, puis saute.
 async function skipPending(skip) {
-  await resumePending();
+  await startPending();
   const deadline = performance.now() + RESUME_SKIP_TIMEOUT_MS;
   while (state.pending && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
   if (!state.pending) await skip();
@@ -1871,16 +1985,24 @@ async function skipPending(skip) {
 // Comme une platine : à la pause le disque freine avant de s'arrêter, à la reprise il repart de l'arrêt.
 // Le titre change pendant que le son est à l'arrêt ; la platine ne repart que lorsque le nouveau titre joue vraiment.
 async function changeRecord(change) {
+  send('fx_cut');
   const before = currentOf(lastSdk)?.uri ?? null;
   const spinning = vinylSpins() && !transitionMode() && sdkPlayer && lastSdk && !lastSdk.paused && !peek.active && !state.pending && before;
   if (!spinning) return change();
   const turn = ++spinTurn;
+  const stale = lastSdk;
+  // Position de l'ancien titre : celle de l'app vaut déjà zéro, le nouveau titre étant annoncé d'avance.
+  const from = lastSdk.position + (performance.now() - lastSdkAt) * effectiveRate();
+  const restarting = from < RECORD_RESTART_MS && state.track?.uri === before;
+  // « Précédent » ou un clic sur le titre en cours le reprend au début : même titre, mais position revenue en arrière.
+  const arrived = (sdkState) => sdkState !== stale && !sdkState.paused && Boolean(currentOf(sdkState)?.uri)
+    && (currentOf(sdkState).uri !== before || sdkState.position < from - RECORD_RESTART_MS / 2);
   // Le disque freine pendant que la demande part : le titre choisi n'attend pas la fin du freinage.
   const braking = spinVinyl(false, RECORD_BRAKE_SECONDS).catch(() => null);
   try {
     await change();
     // Même titre relancé ou lecteur lent : la platine repart quand même au bout du délai.
-    await waitForState((sdkState) => !sdkState.paused && Boolean(currentOf(sdkState)?.uri) && currentOf(sdkState).uri !== before, RECORD_WAIT_MS).catch(() => null);
+    await waitForState(arrived, restarting ? RECORD_RESTART_WAIT_MS : RECORD_WAIT_MS).catch(() => null);
   } finally {
     await braking;
     if (turn === spinTurn) spinVinyl(true, RECORD_START_SECONDS);
@@ -1900,11 +2022,18 @@ async function spinThenToggle(pausing) {
   await sdkPlayer.pause();
 }
 
+let toggledAt = -Infinity;
+
 // Lecture ou pause venues du système (touches média, AirPods) et relayées par le cadre du lecteur.
 window.addEventListener('message', (event) => {
   const action = event.data?.type === 'spotirust:remote' ? event.data.action : null;
+  if (action === 'next' || action === 'previous') {
+    (action === 'next' ? next() : previous()).catch((error) => log(`commande système refusée (${error.name})`));
+    return;
+  }
   if (action !== 'play' && action !== 'pause') return;
-  if ((action === 'pause') === state.paused) return;
+  const sinceToggle = performance.now() - toggledAt;
+  if ((action === 'pause') === state.paused && (sinceToggle < REMOTE_REPEAT_MS[0] || sinceToggle > REMOTE_REPEAT_MS[1])) return;
   toggle().catch((error) => log(`commande système refusée (${error.name})`));
 });
 
@@ -1912,8 +2041,11 @@ export async function toggle() {
   // Lecture demandée pendant le préchauffage : il se termine sans remettre en pause.
   if (warm.active) {
     warm.wanted = true;
+    state.starting = true;
+    notify();
     return;
   }
+  if (starting) return;
   if (peek.active) return;
   if (state.remote) {
     await remoteToggle();
@@ -1926,10 +2058,11 @@ export async function toggle() {
   activateIfNeeded();
   if (mix.stage) cancelFade();
   if (state.pending && state.track) {
-    await resumePending();
+    await startPending();
     return;
   }
   if (!sdkPlayer) return;
+  toggledAt = performance.now();
   // Le bouton bascule sans attendre le lecteur, qui confirme ou corrige par son prochain état.
   if (lastSdk) {
     state.position = mediaPosition();
@@ -1978,6 +2111,7 @@ export function wentBack() {
 }
 
 export async function next() {
+  if (warm.active) await warm.done;
   if (peek.active) return;
   if (state.backup) {
     await fallbackCall('next');
@@ -2006,6 +2140,7 @@ export function interceptPrevious(handler) {
 }
 
 export async function previous() {
+  if (warm.active) await warm.done;
   if (peek.active) return;
   if (state.backup) {
     await fallbackCall('previous');
@@ -2047,7 +2182,10 @@ export async function seek(milliseconds) {
   notify();
   if (mix.fade < 1 || mix.stage) cancelFade();
   if (state.pending) saveResume();
-  else await sdkPlayer.seek(milliseconds);
+  else {
+    send('fx_cut');
+    await sdkPlayer.seek(milliseconds);
+  }
 }
 
 export async function setVolume(volume) {

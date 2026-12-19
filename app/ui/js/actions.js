@@ -409,6 +409,22 @@ function sourceName(contextUri, known) {
   return knownPlaylist(PLAYLIST_URI.exec(contextUri)?.[1])?.name ?? 'Playlist';
 }
 
+// Une longue playlist pas encore lue demande plusieurs secondes : passé ce délai, la lecture part avec les titres
+// déjà affichés. La lecture complète continue et servira au prochain mélange.
+const WHOLE_WAIT_MS = 300;
+export async function wholeOrShown(whole, shown) {
+  const loaded = shown.filter(isTrackUri);
+  if (loaded.length < 2) return whole;
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      log(`aléatoire : liste complète trop lente, ${loaded.length} titres affichés mélangés`);
+      resolve(loaded);
+    }, WHOLE_WAIT_MS);
+  });
+  return Promise.race([whole.then((uris) => (uris.length ? uris : loaded)), late]).finally(() => clearTimeout(timer));
+}
+
 async function wholeSource(contextUri) {
   if (contextUri?.endsWith(':collection')) return ((await likedLibrary()) ?? []).map((track) => track.uri).filter(isTrackUri);
   const playlistId = PLAYLIST_URI.exec(contextUri ?? '')?.[1];
@@ -447,23 +463,23 @@ export async function unshuffleAround() {
 }
 
 // Titre choisi dans une source en aléatoire : il part d'abord, puis toute la source est tirée au sort.
-export async function shuffleFrom(contextUri, firstUri) {
-  const uris = await wholeSource(contextUri).catch((error) => {
+export async function shuffleFrom(contextUri, firstUri, shown = []) {
+  const uris = await wholeOrShown(wholeSource(contextUri).catch((error) => {
     log(`aléatoire : liste complète illisible (${statusOf(error)})`);
     return [];
-  });
+  }), shown);
   if (uris.length < 2) return player.play({ contextUri, offsetUri: firstUri });
   return player.play({ uris: shuffledAfter(firstUri, uris), source: { uri: contextUri, name: sourceName(contextUri, null) } });
 }
 
 // Départ sur un titre tiré au sort, puis mode aléatoire : sinon la lecture commence toujours par le premier.
-export async function shufflePlay(contextUri, total = null) {
+export async function shufflePlay(contextUri, total = null, shown = []) {
   const playlistId = PLAYLIST_URI.exec(contextUri ?? '')?.[1];
   if (playlistId) {
-    const uris = await wholePlaylist(playlistId).catch((error) => {
+    const uris = await wholeOrShown(wholePlaylist(playlistId).catch((error) => {
       log(`aléatoire : liste complète illisible (${statusOf(error)})`);
       return [];
-    });
+    }), shown);
     if (uris.length > 1) {
       log(`aléatoire : ${uris.length} titres mélangés`);
       player.setShuffleFor(contextUri, true);

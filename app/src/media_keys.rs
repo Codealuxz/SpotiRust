@@ -5,13 +5,22 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2_foundation::{NSActivityOptions, NSDictionary, NSNumber, NSProcessInfo, NSString};
 use objc2_media_player::{
     MPMediaItemPropertyArtist, MPMediaItemPropertyTitle, MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyPlaybackRate, MPNowPlayingPlaybackState,
     MPRemoteCommand, MPRemoteCommandCenter, MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
 };
 use serde::Deserialize;
+
+/// Sans cela, macOS endort l'app en arrière-plan (App Nap) et la première touche média attend son réveil.
+/// Le Mac, lui, peut toujours se mettre en veille. L'activité dure tant que la valeur rendue est gardée.
+pub fn stay_responsive() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+        NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+        &NSString::from_str("Touches média et lecture en arrière-plan"),
+    )
+}
 
 #[derive(Deserialize)]
 pub struct Hold {

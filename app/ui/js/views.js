@@ -9,7 +9,7 @@ import { STYLES, stylesOf, hasGenres, fetchGenres } from './genres.js';
 import * as player from './player.js';
 import { renderSettings } from './fx-ui.js';
 import { closeMenus, openMenu, isMenuAnchoredTo } from './menu.js';
-import { createMenus, shufflePlay, shuffleFrom, shuffledAfter, loadSaved, showSaved, onLikedChange } from './actions.js';
+import { createMenus, shufflePlay, shuffleFrom, shuffledAfter, wholeOrShown, loadSaved, showSaved, onLikedChange } from './actions.js';
 import { discoverSpotifyPlaylists } from './discover.js';
 import { playlistCover, isSpotifyGenerated } from './thumbs.js';
 import { recommend, currentRadio } from './recommend.js';
@@ -2117,8 +2117,9 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         },
         playTrack: async (track, position, list) => {
           if (!player.shuffleFor(LIKED_SOURCE.uri)) return player.play({ uris: queueFrom(list, position), source: LIKED_SOURCE });
-          const pool = styles.picked() ? tracks.shown() : await tracks.whole();
-          return player.play({ uris: shuffledAfter(track.uri, (pool.length ? pool : list).map((entry) => entry.uri)), source: LIKED_SOURCE });
+          const urisOf = (entries) => entries.map((entry) => entry.uri);
+          const uris = styles.picked() ? urisOf(tracks.shown()) : await wholeOrShown(tracks.whole().then(urisOf), urisOf(list));
+          return player.play({ uris: shuffledAfter(track.uri, uris.length ? uris : urisOf(list)), source: LIKED_SOURCE });
         },
       });
       await tracks.ready;
@@ -2238,7 +2239,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           mix: true,
           tools,
           contextUri: playlist.uri,
-          onPlay: () => (player.shuffleFor(playlist.uri) ? shufflePlay(playlist.uri, total) : player.play({ contextUri: playlist.uri })),
+          onPlay: () => (player.shuffleFor(playlist.uri) ? shufflePlay(playlist.uri, total, tracks?.all().map((track) => track.uri)) : player.play({ contextUri: playlist.uri })),
         }),
       });
       if (listable) showRuntime(view, token, playlistRuntime(route.id, playlist.snapshot_id, total));
@@ -2267,7 +2268,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           const page = await peek(itemsPath, { limit: PAGE_SIZE, offset });
           return page ? toPage(page) : null;
         },
-        playTrack: (track) => (player.shuffleFor(playlist.uri) ? shuffleFrom(playlist.uri, track.uri) : player.play({ contextUri: playlist.uri, offsetUri: track.uri })),
+        playTrack: (track) => (player.shuffleFor(playlist.uri) ? shuffleFrom(playlist.uri, track.uri, tracks.all().map((entry) => entry.uri)) : player.play({ contextUri: playlist.uri, offsetUri: track.uri })),
       });
       try {
         await tracks.ready;

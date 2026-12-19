@@ -8,6 +8,8 @@
   const STATUS = 'spotirust:fx-status';
   const REMOTE = 'spotirust:remote';
   const REMOTE_ACTIONS = ['play', 'pause'];
+  // Toujours relayées : l'app affiche le titre suivant aussitôt et jette la fin de l'ancien, comme avec ses boutons.
+  const SKIP_ACTIONS = { nexttrack: 'next', previoustrack: 'previous' };
   const MEDIA_EVENTS = ['ratechange', 'loadedmetadata', 'playing'];
   const NEUTRAL_RATE = 1;
   const RATE_LIMITS = [0.5, 2];
@@ -52,7 +54,8 @@
         ownHandlers.set(action, handler);
         if (relaying) return;
       }
-      nativeSetHandler(action, handler);
+      const skip = SKIP_ACTIONS[action];
+      nativeSetHandler(action, skip && handler ? () => window.top.postMessage({ type: REMOTE, action: skip }, APP_ORIGIN) : handler);
     };
   }
 

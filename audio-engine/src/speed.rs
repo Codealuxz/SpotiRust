@@ -7,6 +7,13 @@ const RESERVE_SECONDS: f32 = 0.6;
 /// À la reprise, le son repart dès ce peu de réserve : attendre la réserve entière retarderait chaque lecture.
 /// Elle se reconstitue ensuite doucement ; seul un vrai trou en cours de lecture la fait attendre en entier.
 const START_SECONDS: f32 = 0.08;
+/// Après un trou en pleine lecture, le son repart dès ce peu : attendre la réserve entière allongerait la coupure.
+const RESTART_SECONDS: f32 = 0.1;
+/// Plus vite que le lecteur, la lecture vide la réserve : sous ce seuil elle est bridée à la vitesse du lecteur,
+/// pour garder de quoi couvrir le silence qu'il laisse en changeant de vitesse.
+const GUARD_SECONDS: f32 = 0.3;
+/// Un titre lancé ou un saut vide la réserve au premier silence du lecteur ; passé ce délai, la demande est oubliée.
+const CUT_TIMEOUT_SECONDS: f32 = 4.0;
 /// Au-delà, la réserve saute en avant par un fondu plutôt que de laisser le retard grandir.
 const EXCESS_SECONDS: f32 = 0.5;
 const SKIP_FADE_SECONDS: f32 = 0.04;
@@ -39,6 +46,8 @@ pub(crate) struct Speed {
     quick_start: bool,
     gain: f32,
     skip: Option<(f64, u32)>,
+    /// Trames restantes pendant lesquelles le prochain silence du lecteur vide la réserve.
+    cut: u32,
 }
 
 impl Speed {
@@ -61,7 +70,20 @@ impl Speed {
             quick_start: true,
             gain: 0.0,
             skip: None,
+            cut: 0,
         }
+    }
+
+    /// L'utilisateur change de titre ou de position : la fin de l'ancien passage n'a plus à être entendue.
+    pub(crate) fn expect_cut(&mut self) {
+        self.cut = self.frames(CUT_TIMEOUT_SECONDS) as u32;
+    }
+
+    fn drop_reserve(&mut self) {
+        self.read = self.write as f64;
+        self.filling = true;
+        self.quick_start = true;
+        self.skip = None;
     }
 
     fn frames(&self, seconds: f32) -> f64 {
@@ -151,9 +173,16 @@ impl Speed {
             return input;
         }
         self.store(input);
+        if self.cut > 0 {
+            self.cut -= 1;
+            if f64::from(self.zero_run) >= self.frames(SWITCH_GAP_SECONDS) {
+                self.cut = 0;
+                self.drop_reserve();
+            }
+        }
 
         let reserve = self.frames(RESERVE_SECONDS);
-        let start = if self.quick_start { self.frames(START_SECONDS) } else { reserve };
+        let start = self.frames(if self.quick_start { START_SECONDS } else { RESTART_SECONDS });
         if self.filling && self.level() >= start {
             self.filling = false;
         }
@@ -169,9 +198,7 @@ impl Speed {
         if self.gain == 0.0 {
             if paused {
                 // En pause, ce qui restait n'est plus à jouer : la reprise repart du direct.
-                self.read = self.write as f64;
-                self.filling = true;
-                self.quick_start = true;
+                self.drop_reserve();
             }
             return [0.0; 2];
         }
@@ -184,7 +211,9 @@ impl Speed {
         self.glide += (f64::from(self.target) - self.glide) / self.frames(GLIDE_SECONDS).max(1.0);
         let produced = self.rates[(self.read.floor() as u64 % self.memory.len() as u64) as usize];
         let servo = ((excess / reserve) * 0.05).clamp(-SERVO_LIMIT, SERVO_LIMIT);
-        let step = (self.glide / f64::from(produced)) * (1.0 + servo);
+        let wanted = self.glide / f64::from(produced);
+        let guard = (self.level() / self.frames(GUARD_SECONDS)).clamp(0.0, 1.0);
+        let step = if wanted > 1.0 { 1.0 + (wanted - 1.0) * guard } else { wanted } * (1.0 + servo);
 
         let mut out = self.at(self.read);
         if let Some((ahead, elapsed)) = self.skip {
@@ -230,10 +259,11 @@ mod tests {
     #[test]
     fn a_webkit_gap_is_covered_by_the_reserve() {
         let mut speed = Speed::new(RATE);
+        // Réserve entière, comme après une minute de lecture : elle se remplit ici plus vite qu'elle n'est lue.
+        speed.configure(true, 0.5, 1.0, true);
+        run(&mut speed, 0..72_000, None);
+        assert!(speed.level() >= speed.frames(RESERVE_SECONDS));
         speed.configure(true, 1.0, 1.0, true);
-        // Réserve entière, comme après une minute de lecture.
-        speed.quick_start = false;
-        run(&mut speed, 0..48_000, None);
         speed.configure(true, 1.5, 1.5, true);
         // 300 ms de silence pendant que WebKit change de vitesse : la sortie ne doit jamais se taire.
         let out = run(&mut speed, 48_000..120_000, Some(48_000..62_400));
@@ -268,5 +298,41 @@ mod tests {
         let out = run(&mut speed, 0..6_000, Some(0..6_000));
         assert!(out[3_000..].iter().all(|sample| *sample == 0.0));
         assert!(speed.is_empty());
+    }
+
+    #[test]
+    fn a_new_track_drops_what_was_left_of_the_old_one() {
+        let mut speed = Speed::new(RATE);
+        speed.configure(true, 0.9, 1.0, true);
+        run(&mut speed, 0..240_000, None);
+        speed.expect_cut();
+        let out = run(&mut speed, 240_000..264_000, Some(240_000..264_000));
+        assert!(out[1_000..].iter().all(|sample| *sample == 0.0));
+        let resumed = run(&mut speed, 264_000..288_000, None);
+        assert!(resumed.iter().position(|sample| sample.abs() > 1e-4).is_some_and(|first| first < 6_000));
+    }
+
+    /// Curseur monté de 1,0 à 1,5 en une seconde, quelques secondes après le début d'un titre ; WebKit suit à la fin
+    /// et se tait 250 ms. Rend le plus long silence entendu, en secondes.
+    fn longest_silence_after_a_drag(gap_seconds: f32) -> f32 {
+        let mut speed = Speed::new(RATE);
+        speed.configure(true, 1.0, 1.0, true);
+        let mut out = run(&mut speed, 0..240_000, None).split_off(24_000);
+        for step in 0..20 {
+            speed.configure(true, 1.0 + 0.025 * (step + 1) as f32, 1.0, true);
+            let start = 240_000 + step * 2_400;
+            out.extend(run(&mut speed, start..start + 2_400, None));
+        }
+        out.extend(run(&mut speed, 288_000..300_000, None));
+        speed.configure(true, 1.5, 1.5, true);
+        let gap = 300_000..300_000 + (gap_seconds * RATE) as usize;
+        out.extend(run(&mut speed, 300_000..480_000, Some(gap)));
+        out.split(|sample| sample.abs() > 1e-4).map(<[f32]>::len).max().unwrap_or(0) as f32 / RATE
+    }
+
+    #[test]
+    fn the_end_of_a_drag_never_adds_to_the_player_gap() {
+        let silence = longest_silence_after_a_drag(0.25);
+        assert!(silence < 0.35, "silence de {silence} s");
     }
 }

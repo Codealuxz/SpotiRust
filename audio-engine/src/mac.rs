@@ -22,12 +22,18 @@ use crate::hal;
 
 const OUTPUT_SETTLE_DELAY: Duration = Duration::from_millis(400);
 /// Le rappel tourne sans arrêt, pause comprise : s'il ne compte plus de trames, la chaîne est morte.
-const HEARTBEAT: Duration = Duration::from_millis(500);
-const STALL_LIMIT: Duration = Duration::from_secs(2);
+/// Tant qu'elle est là, l'app est muette : l'arrêt est donc repéré vite.
+const HEARTBEAT: Duration = Duration::from_millis(200);
+const STALL_LIMIT: Duration = Duration::from_millis(700);
+/// Une sortie Bluetooth met plus longtemps à demander son premier bloc.
+const FIRST_BLOCK_LIMIT: Duration = Duration::from_secs(3);
 /// Un contrôle qui arrive avec ce retard veut dire que le Mac sortait de veille : le silence du rappel est normal.
 const SLEEP_GAP: Duration = Duration::from_secs(3);
 /// Une reconstruction ratée est retentée : un casque Bluetooth met parfois plusieurs secondes à être utilisable.
-const RETRY_DELAYS: [Duration; 6] = [
+/// Les premiers essais sont rapprochés : Core Audio refuse souvent une fois (« !obj ») juste après un arrêt.
+const RETRY_DELAYS: [Duration; 8] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
     Duration::from_millis(300),
     Duration::from_millis(700),
     Duration::from_secs(1),
@@ -102,6 +108,8 @@ struct Supervisor {
     overloads: VecDeque<Instant>,
     seen_frames: u64,
     moved_at: Instant,
+    /// La chaîne en place a déjà rendu au moins un bloc.
+    flowing: bool,
     checked_at: Instant,
     retry: Option<(Instant, usize)>,
 }
@@ -110,12 +118,13 @@ impl Supervisor {
     fn new(session: Session, pids: Vec<i32>, shared: Arc<Shared>, events: Sender<Event>) -> Self {
         let now = Instant::now();
         let seen_frames = shared.frames.load(Ordering::Relaxed);
-        Self { session: Some(session), pids, shared, events, buffer_frames: 0, overloads: VecDeque::new(), seen_frames, moved_at: now, checked_at: now, retry: None }
+        Self { session: Some(session), pids, shared, events, buffer_frames: 0, overloads: VecDeque::new(), seen_frames, moved_at: now, flowing: false, checked_at: now, retry: None }
     }
 
     fn run(mut self, inbox: &Receiver<Event>) {
         loop {
-            match inbox.recv_timeout(HEARTBEAT) {
+            let wait = self.retry.map_or(HEARTBEAT, |(due, _)| due.saturating_duration_since(Instant::now()).min(HEARTBEAT));
+            match inbox.recv_timeout(wait) {
                 Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Event::OutputChanged) => {
                     // Un branchement de casque déclenche plusieurs notifications : on attend que la sortie se stabilise.
@@ -166,7 +175,8 @@ impl Supervisor {
         if frames != self.seen_frames {
             self.seen_frames = frames;
             self.moved_at = now;
-        } else if self.session.is_some() && now.duration_since(self.moved_at) > STALL_LIMIT {
+            self.flowing = true;
+        } else if self.session.is_some() && now.duration_since(self.moved_at) > if self.flowing { STALL_LIMIT } else { FIRST_BLOCK_LIMIT } {
             self.moved_at = now;
             self.rebuild("rappel audio arrêté");
         }
@@ -190,7 +200,9 @@ impl Supervisor {
                 *lock(&self.shared.failure) = None;
                 self.shared.rebuilds.fetch_add(1, Ordering::Relaxed);
                 self.session = Some(session);
+                self.seen_frames = self.shared.frames.load(Ordering::Relaxed);
                 self.moved_at = Instant::now();
+                self.flowing = false;
             }
             Err(error) => match RETRY_DELAYS.get(attempt) {
                 Some(delay) => {

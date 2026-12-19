@@ -72,6 +72,7 @@ pub(crate) struct Shared {
     plugins: crate::plugins::PluginShared,
     spin: Mutex<Option<(Spin, f32)>>,
     spin_requests: AtomicU64,
+    cut_requests: AtomicU64,
     karaoke: Mutex<Option<(Ports, Arc<Control>)>>,
     karaoke_requests: AtomicU64,
     /// Retard réel du son séparé, en trames : ce qui a été déposé et n'est pas encore ressorti.
@@ -117,6 +118,7 @@ impl Engine {
             source_tripped: AtomicBool::new(false),
             spin: Mutex::new(None),
             spin_requests: AtomicU64::new(0),
+            cut_requests: AtomicU64::new(0),
             karaoke: Mutex::new(None),
             karaoke_requests: AtomicU64::new(0),
             karaoke_latency: AtomicU64::new(0),
@@ -172,6 +174,11 @@ impl Engine {
     pub fn spin(&self, spin: Spin, seconds: f32) {
         *lock(&self.shared.spin) = Some((spin, seconds));
         self.shared.spin_requests.fetch_add(1, Ordering::Release);
+    }
+
+    /// Un autre titre ou un autre passage arrive : la fin de l'ancien, encore en réserve, ne sera pas jouée.
+    pub fn expect_cut(&self) {
+        self.shared.cut_requests.fetch_add(1, Ordering::Release);
     }
 
     /// Branche le modèle du karaoké, ou le retire avec `None`. Sans effet tant que la sortie n'a pas démarré.
@@ -313,6 +320,7 @@ pub(crate) struct Chain {
     turntable: Turntable,
     speed: Speed,
     seen_spins: u64,
+    seen_cuts: u64,
     karaoke: Option<(Ports, Arc<Control>)>,
     seen_karaoke: u64,
     karaoke_amount: f32,
@@ -342,14 +350,18 @@ impl Chain {
         let mut processor = Processor::new(sample_rate);
         let settings = *lock(&shared.settings);
         processor.set_settings(settings);
+        // Une chaîne refaite reprend la vitesse en cours : sans cela, elle attendrait le prochain geste sur le curseur.
+        let mut speed = Speed::new(sample_rate);
+        speed.configure(settings.speed_on, settings.speed, settings.speed_source, settings.playing);
         shared.sample_rate.store(sample_rate.to_bits(), Ordering::Relaxed);
         Self {
             shared: Arc::clone(shared),
             processor,
             deck: Deck::new(sample_rate),
             turntable: Turntable::new(sample_rate),
-            speed: Speed::new(sample_rate),
+            speed,
             seen_spins: shared.spin_requests.load(Ordering::Acquire),
+            seen_cuts: shared.cut_requests.load(Ordering::Acquire),
             karaoke: None,
             seen_karaoke: 0,
             // Réglage de départ : sans lui, un karaoké demandé avant le démarrage du moteur attendrait le prochain changement.
@@ -380,6 +392,11 @@ impl Chain {
         self.adopt_new_settings();
         self.adopt_transition();
         self.adopt_spin();
+        let cuts = self.shared.cut_requests.load(Ordering::Acquire);
+        if cuts != self.seen_cuts {
+            self.seen_cuts = cuts;
+            self.speed.expect_cut();
+        }
         self.adopt_karaoke();
         self.deck.set_tracking(self.shared.tempo_tracking.load(Ordering::Relaxed));
         started
