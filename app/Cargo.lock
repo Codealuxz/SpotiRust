@@ -3193,7 +3193,7 @@ checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spotirust"
-version = "1.7.4"
+version = "1.7.5"
 dependencies = [
  "audiofx",
  "block2",
