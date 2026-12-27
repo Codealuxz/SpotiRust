@@ -2291,7 +2291,6 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
           onPlay: () => (player.shuffleFor(playlist.uri) ? shufflePlay(playlist.uri, total, tracks?.all().map((track) => track.uri)) : player.play({ contextUri: playlist.uri })),
         }),
       });
-      if (listable) showRuntime(view, token, playlistRuntime(route.id, playlist.snapshot_id, total));
       if (buildOf(route.id)) view.append(buildPanel(route.id, () => !isStale(token) && navigate(currentRoute)));
       if (!listable) {
         peeked = restricted(view, token, route.id, playlist.uri);
@@ -2327,7 +2326,9 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
         restricted(view, token, route.id, playlist.uri);
         return;
       }
-      if (!isStale(token)) recommended(view, token, entity.value, tracks);
+      if (isStale(token)) return;
+      showRuntime(view, token, playlistRuntime(route.id, playlist.snapshot_id, total));
+      recommended(view, token, entity.value, tracks);
     },
 
     async rewind(view, route, token) {
