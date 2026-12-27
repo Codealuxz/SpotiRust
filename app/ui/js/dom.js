@@ -6,6 +6,15 @@ const OVERSAMPLE = 1.25;
 // Vignettes (lignes, menu, mosaïques) : la 64 px suffit à l'œil, alors que la 300 px suivante pèse 22 fois plus une fois décodée.
 const SMALL_NEEDED = 100;
 const SMALL_TOLERANCE = 0.85;
+const HD_COVERS_KEY = 'spotirust.hdCovers';
+let hdCovers = localStorage.getItem(HD_COVERS_KEY) === '1';
+
+export const hdCoversEnabled = () => hdCovers;
+
+export function setHdCovers(on) {
+  hdCovers = on;
+  localStorage.setItem(HD_COVERS_KEY, on ? '1' : '0');
+}
 
 export function el(tag, options = {}, children = []) {
   const node = document.createElement(tag);
@@ -39,6 +48,7 @@ export function formatDuration(milliseconds) {
 // La tolérance évite de décoder du 640 px pour une vignette, ce qui pèse lourd en mémoire.
 export function pickImage(images, minimumSize) {
   if (!Array.isArray(images) || images.length === 0) return null;
+  if (hdCovers) return images.reduce((best, image) => ((image.width ?? 0) > (best.width ?? 0) ? image : best), images[0]).url ?? null;
   const needed = minimumSize <= SMALL_NEEDED ? minimumSize * SMALL_TOLERANCE : minimumSize * OVERSAMPLE;
   const fitting = images.filter((image) => !image.width || image.width >= needed);
   return (fitting.length ? fitting[fitting.length - 1] : images[0]).url ?? null;

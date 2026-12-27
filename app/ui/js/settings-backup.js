@@ -9,7 +9,7 @@ const KEYS = [
   'spotirust-smart-shuffle', 'spotirust.theme', 'spotirust.stage', 'spotirust.toast', 'spotirust.haptics', 'spotirust.shortcuts',
   'spotirust.desk', 'spotirust.sidepanel', 'spotirust.thumbStyles', 'spotirust.playlistSort', 'spotirust.folders',
   'spotirust.sidebarPins', 'spotirust.sidebarOrder', 'spotirust.likedPin', 'spotirust.pinned', 'spotirust-excluded',
-  'spotirust-archives', 'spotirust.rewind',
+  'spotirust-archives', 'spotirust.rewind', 'spotirust.hdCovers',
 ];
 const FORMAT = 'spotirust-settings';
 const VERSION = 1;
