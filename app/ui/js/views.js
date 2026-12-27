@@ -273,6 +273,55 @@ function holdSkeleton(view, skeleton) {
   return done;
 }
 
+// La zone de survol reste dans la vue pour que la molette continue à défiler au bord.
+function mountScrollbar(main, view) {
+  const thumb = el('div', { class: 'main-scroll-thumb' });
+  const edge = el('div', { class: 'main-scroll-edge' }, [thumb]);
+  main.prepend(el('div', { class: 'main-scroll', attrs: { 'aria-hidden': 'true' } }, [edge]));
+  let range = 0;
+  let travel = 0;
+  let grab = 0;
+
+  function paint() {
+    if (range > 0) thumb.style.transform = `translateY(${travel * main.scrollTop / range}px)`;
+  }
+  const resize = new ResizeObserver(() => {
+    const height = main.clientHeight;
+    const track = height - 56; // 28 px de chaque côté pour les angles et la barre de titre.
+    range = main.scrollHeight - height;
+    edge.hidden = range <= 0 || track <= 36;
+    if (edge.hidden) return;
+    const size = Math.max(36, track * height / main.scrollHeight);
+    travel = track - size;
+    edge.style.height = `${track}px`;
+    thumb.style.height = `${size}px`;
+    paint();
+  });
+  resize.observe(main);
+  resize.observe(view);
+  main.addEventListener('scroll', paint);
+
+  function drag(event) {
+    if (!edge.hasPointerCapture(event.pointerId) || !travel) return;
+    const y = event.clientY - edge.getBoundingClientRect().top - grab;
+    main.scrollTo({ top: y * range / travel, behavior: 'instant' });
+  }
+  edge.addEventListener('pointerdown', (event) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    const box = thumb.getBoundingClientRect();
+    grab = event.target === thumb ? event.clientY - box.top : box.height / 2;
+    edge.setPointerCapture(event.pointerId);
+    edge.classList.add('is-dragging');
+    drag(event);
+  });
+  edge.addEventListener('pointermove', drag);
+  edge.addEventListener('lostpointercapture', () => edge.classList.remove('is-dragging'));
+  return () => {
+    resize.disconnect();
+    main.removeEventListener('scroll', paint);
+  };
+}
+
 export function createRouter(main, { toast, onRouteChange, onLogout }) {
   let renderToken = 0;
   let currentRoute = null;
@@ -2564,6 +2613,7 @@ export function createRouter(main, { toast, onRouteChange, onLogout }) {
     const view = el('div', { class: 'view' });
     clear(main);
     main.append(view);
+    if (route.name !== 'settings') onLeave(mountScrollbar(main, view));
     const dropSkeleton = holdSkeleton(view, viewSkeleton(route.name));
     try {
       await VIEWS[route.name](view, route, token);

@@ -18,6 +18,7 @@ const RECORD_WAIT_MS = 3500;
 // Titre relancé alors qu'il venait de commencer : rien ne distingue son redémarrage, on n'attend pas plus.
 const RECORD_RESTART_MS = 1000;
 const RECORD_RESTART_WAIT_MS = 600;
+const PREVIOUS_RESTART_MS = 20_000;
 // Deux appuis rapprochés sur la touche média : macOS répète l'ancienne action tant que le lecteur n'a pas suivi.
 const REMOTE_REPEAT_MS = [200, 1500];
 let spinTurn = 0;
@@ -2142,6 +2143,10 @@ export function interceptPrevious(handler) {
 export async function previous() {
   if (warm.active) await warm.done;
   if (peek.active) return;
+  // Après 20 s, le premier appui reprend le titre. Un second appui remonte dans la file.
+  if (state.track && !state.pending && currentPosition() >= PREVIOUS_RESTART_MS && (!state.backup || typeof fallback?.seek === 'function')) {
+    return seek(0);
+  }
   if (state.backup) {
     await fallbackCall('previous');
     return;
