@@ -1,4 +1,4 @@
-import { el } from './dom.js';
+import { el, hdCoversEnabled, setHdCovers } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
 import { outputPauseEnabled, setOutputPause } from './output-pause.js';
@@ -1787,6 +1787,12 @@ function appearancePage() {
     el('span', { class: 'fx-switch-label', text: 'Couleurs de la pochette' }),
   ], () => change({ fromCover: !readTheme().fromCover }), { role: 'switch', 'aria-checked': 'false' });
 
+  const hdSwitch = switchNode('Pochettes en haute résolution', () => {
+    setHdCovers(!hdCoversEnabled());
+    hdSwitch.setAttribute('aria-checked', String(hdCoversEnabled()));
+  });
+  hdSwitch.setAttribute('aria-checked', String(hdCoversEnabled()));
+
   function show(theme) {
     coverSwitch.setAttribute('aria-checked', String(theme.fromCover));
     accents.forEach((button, index) => button.setAttribute('aria-pressed', String(ACCENTS[index].color === theme.accent)));
@@ -1808,7 +1814,7 @@ function appearancePage() {
   return {
     node: el('div', { class: 'settings-stack' }, [
       section('Aperçu', [themePreview()]),
-      section('Pochette', [switchRow({ node: coverSwitch }, 'L’accent et la teinte du fond suivent la pochette du titre en cours, en douceur à chaque changement. Les couleurs choisies plus bas reviennent dès que tu coupes l’option.')]),
+      section('Pochette', [switchRow({ node: coverSwitch }, 'L’accent et la teinte du fond suivent la pochette du titre en cours, en douceur à chaque changement. Les couleurs choisies plus bas reviennent dès que tu coupes l’option.'), switchRow({ node: hdSwitch }, 'Charge toujours la plus grande image de Spotify (640 px), plus nette partout mais plus lourde en mémoire. S’applique aux pages ouvertes ensuite.')]),
       section('Couleur d’accent', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Couleur d’accent' } }, [...accents, custom])], { hint: 'Boutons, lecture en cours et éléments actifs.' }),
       section('Ambiance du fond', [el('div', { class: 'thumb-row', attrs: { role: 'group', 'aria-label': 'Ambiance du fond' } }, [...bases, customBase])], { hint: 'La teinte sombre des panneaux et du fond. Une couleur libre est assombrie pour garder le texte lisible.' }),
     ]),
