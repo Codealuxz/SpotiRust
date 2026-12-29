@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
 
@@ -276,10 +278,154 @@ function addressOf(request) {
   return (typeof forwarded === 'string' && forwarded.trim()) || request.socket.remoteAddress || 'unknown';
 }
 
+// Compteur de téléchargements des plugins de la Boutique : un petit fichier JSON chargé au démarrage,
+// incrémenté quand l'app signale une installation, et resservi pour trier la Boutique du plus installé au moins.
+const DOWNLOADS_FILE = process.env.PLUGIN_DOWNLOADS_FILE ?? new URL('./data/plugin-downloads.json', import.meta.url).pathname;
+const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const DOWNLOAD_THROTTLE_MS = 24 * 60 * 60 * 1000;
+const MAX_RECENT_INSTALLS = 20_000;
+const MAX_BODY_BYTES = 2048;
+const SAVE_DELAY_MS = 2000;
+// Seuls les plugins publiés sont comptés : sans ça, n'importe qui remplirait le fichier de faux noms.
+const PLUGIN_CATALOG = process.env.PLUGIN_CATALOG ?? 'https://raw.githubusercontent.com/Codealuxz/SpotiRust-Plugins/dist/index.json';
+const CATALOG_FRESH_MS = 10 * 60 * 1000;
+const CATALOG_RETRY_MS = 30_000;
+
+const downloads = loadDownloads();
+const lastPing = new Map();
+let saveTimer = null;
+const catalog = { ids: new Set(), checkedAt: 0, freshFor: 0, loading: null };
+
+function loadDownloads() {
+  try {
+    const raw = JSON.parse(readFileSync(DOWNLOADS_FILE, 'utf8'));
+    const map = new Map();
+    for (const [id, count] of Object.entries(raw)) {
+      if (PLUGIN_ID.test(id) && Number.isInteger(count) && count >= 0) map.set(id, count);
+    }
+    return map;
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      console.error(`compteur plugins : lecture impossible (${error.message})`);
+      // Fichier abîmé : mis de côté, pour ne pas l'écraser à la prochaine installation.
+      try {
+        renameSync(DOWNLOADS_FILE, `${DOWNLOADS_FILE}.${Date.now()}.abime`);
+      } catch (renameError) {
+        console.error(`compteur plugins : mise de côté impossible (${renameError.message})`);
+      }
+    }
+    return new Map();
+  }
+}
+
+// Écrit à côté puis renomme : une coupure en pleine écriture ne laisse jamais un fichier à moitié vide.
+function writeDownloads() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    mkdirSync(dirname(DOWNLOADS_FILE), { recursive: true });
+    writeFileSync(`${DOWNLOADS_FILE}.tmp`, JSON.stringify(Object.fromEntries(downloads)));
+    renameSync(`${DOWNLOADS_FILE}.tmp`, DOWNLOADS_FILE);
+  } catch (error) {
+    console.error(`compteur plugins : écriture impossible (${error.message})`);
+  }
+}
+
+function saveDownloads() {
+  saveTimer ??= setTimeout(writeDownloads, SAVE_DELAY_MS);
+}
+
+async function refreshCatalog() {
+  catalog.checkedAt = Date.now();
+  try {
+    const response = await fetch(PLUGIN_CATALOG, { signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
+    if (!response.ok) throw new Error(`réponse ${response.status}`);
+    const { plugins } = await response.json();
+    catalog.ids = new Set(plugins.map((plugin) => plugin.id));
+    catalog.freshFor = CATALOG_FRESH_MS;
+  } catch (error) {
+    // GitHub injoignable : le dernier catalogue connu reste valable.
+    catalog.freshFor = CATALOG_RETRY_MS;
+    console.error(`compteur plugins : catalogue injoignable (${error.message})`);
+  }
+}
+
+async function isPublished(id) {
+  if (Date.now() - catalog.checkedAt >= catalog.freshFor) {
+    catalog.loading ??= refreshCatalog().finally(() => { catalog.loading = null; });
+  }
+  if (catalog.loading) await catalog.loading;
+  return catalog.ids.has(id);
+}
+
+// Une même adresse ne compte qu'une fois par jour et par plugin : garde-fou contre le gonflage.
+function countInstall(address, id) {
+  const now = Date.now();
+  const key = `${address}:${id}`;
+  if (now - (lastPing.get(key) ?? 0) >= DOWNLOAD_THROTTLE_MS) {
+    downloads.set(id, (downloads.get(id) ?? 0) + 1);
+    lastPing.delete(key);
+    lastPing.set(key, now);
+    if (lastPing.size > MAX_RECENT_INSTALLS) lastPing.delete(lastPing.keys().next().value);
+    saveDownloads();
+  }
+  return downloads.get(id) ?? 0;
+}
+
+function readBody(request, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    request.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('corps trop lourd'));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    request.on('error', reject);
+  });
+}
+
 const http = createServer((request, response) => {
   if (request.method === 'GET' && request.url === '/health') {
     response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     response.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+    return;
+  }
+  if (request.method === 'GET' && request.url === '/plugins/downloads') {
+    response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    response.end(JSON.stringify({ downloads: Object.fromEntries(downloads) }));
+    return;
+  }
+  if (request.method === 'POST' && request.url === '/plugins/install') {
+    readBody(request, MAX_BODY_BYTES).then(async (raw) => {
+      let id = null;
+      try {
+        id = JSON.parse(raw)?.id;
+      } catch {
+        // corps illisible : traité comme invalide
+      }
+      if (typeof id !== 'string' || !PLUGIN_ID.test(id)) {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'identifiant invalide' }));
+        return;
+      }
+      if (!(await isPublished(id))) {
+        response.writeHead(404, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'plugin inconnu' }));
+        return;
+      }
+      const count = countInstall(addressOf(request), id);
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      response.end(JSON.stringify({ id, downloads: count }));
+    }).catch(() => {
+      response.writeHead(413, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: 'corps trop lourd' }));
+    });
     return;
   }
   response.writeHead(404, { 'Content-Type': 'text/plain' });
@@ -364,6 +510,7 @@ http.listen(PORT, () => console.log(`jam: en écoute sur ${PORT}`));
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => {
+    if (saveTimer) writeDownloads();
     for (const socket of wss.clients) socket.close(1001);
     http.close(() => process.exit(0));
   });
