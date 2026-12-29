@@ -30,7 +30,7 @@ import { createSidePanel } from './sidepanel.js';
 import { createFlowBackground } from './flow-bg.js';
 import { applyTheme } from './theme.js';
 import { initToast } from './toast.js';
-import { initPlugins, pluginSlot, pluginTabs, onPluginTabs, markSlots } from './plugins.js';
+import { initPlugins, pluginSlot, pluginTabs, onPluginTabs, markSlots, sbmExpired } from './plugins.js';
 import { initHaptics } from './haptics.js';
 import { createJamButton } from './jam-ui.js';
 import { SEEK_STEP_MS, shortcutFor } from './shortcuts.js';
@@ -68,6 +68,9 @@ const PLAYER_MESSAGES = {
   authentication_error: 'Authentification du lecteur refusée.',
   initialization_error: 'Lecture protégée indisponible dans cette vue.',
   playback_error: 'Erreur de lecture.',
+  license_refused: 'Spotify refuse de lancer les titres en ce moment. Lecture arrêtée, réessaie dans quelques minutes.',
+  backup_missing: 'Spotify refuse de lancer les titres en ce moment, et celui-ci est introuvable sur Crossfade.',
+  backup_expired: 'Spotify refuse de lancer les titres, et ta connexion Crossfade a expiré. Reconnecte-toi dans Réglages, page Crossfade.',
   sdk_unreachable: 'Lecteur Spotify injoignable.',
   logged_out: 'Session expirée.',
 };
@@ -670,6 +673,10 @@ function renderShell() {
   initRoulette();
   initSmartShuffle();
   initAccountSync();
+  player.onLicenseRefused(({ missing }) => {
+    if (sbmExpired()) toast(PLAYER_MESSAGES.backup_expired);
+    else toast(missing ? PLAYER_MESSAGES.backup_missing : PLAYER_MESSAGES.license_refused);
+  });
   initOutputPause();
   initMediaPause();
   initCaptureAccess();

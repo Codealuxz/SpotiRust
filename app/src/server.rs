@@ -9,7 +9,11 @@ use tiny_http::{Header, Request, Response, Server};
 use crate::auth::Auth;
 use crate::config::{CALLBACK_PATH, LOOPBACK_ADDRESS, UI_DIRECTORY_VARIABLE};
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' https://sdk.scdn.co; frame-src https://sdk.scdn.co; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.spotify.com wss://*.spotify.com https://*.scdn.co wss://jam.codealuxz.fr; media-src 'self' https: blob:; object-src 'none'; base-uri 'none'; form-action 'none'";
+// Images et sons : seulement l'app et Spotify. Avec « https: », un script de plugin pourrait faire sortir
+// un jeton dans l'adresse d'une image.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' https://sdk.scdn.co; frame-src https://sdk.scdn.co; img-src 'self' data: https://*.scdn.co https://*.spotifycdn.com https://*.fbsbx.com; style-src 'self' 'unsafe-inline'; connect-src 'self' https://*.spotify.com wss://*.spotify.com https://*.scdn.co wss://jam.codealuxz.fr; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'";
+// Images des plugins : un SVG ouvert seul n'exécute rien et ne charge rien.
+const ART_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
@@ -18,7 +22,7 @@ const NOTICE_PAGE_START: &str = "<!doctype html><html lang=\"fr\"><meta charset=
 const NOTICE_PAGE_END: &str = "</h1></body></html>";
 const LOGIN_SUCCESS: &str = "Connexion réussie. Tu peux fermer cet onglet et revenir à SpotiRust.";
 const LOGIN_FAILURE: &str = "Connexion refusée ou invalide. Relance-la depuis SpotiRust.";
-const SBM_LOGIN_SUCCESS: &str = "SB'Music est connecté. Tu peux fermer cet onglet et revenir à SpotiRust.";
+const SBM_LOGIN_SUCCESS: &str = "Crossfade est connecté. Tu peux fermer cet onglet et revenir à SpotiRust.";
 const NOT_FOUND: &str = "Page introuvable.";
 
 struct Asset {
@@ -28,7 +32,7 @@ struct Asset {
     embedded: &'static str,
 }
 
-const ASSETS: [Asset; 73] = [
+const ASSETS: [Asset; 74] = [
     Asset { path: "/", file: "index.html", content_type: HTML, embedded: include_str!("../ui/index.html") },
     Asset { path: "/app.css", file: "app.css", content_type: CSS, embedded: include_str!("../ui/app.css") },
     Asset { path: "/js/main.js", file: "js/main.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/main.js") },
@@ -99,6 +103,7 @@ const ASSETS: [Asset; 73] = [
     Asset { path: "/js/flow-bg.js", file: "js/flow-bg.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/flow-bg.js") },
     Asset { path: "/js/recommend.js", file: "js/recommend.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/recommend.js") },
     Asset { path: "/js/lyrics.js", file: "js/lyrics.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/lyrics.js") },
+    Asset { path: "/js/lyrics-credits.js", file: "js/lyrics-credits.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/lyrics-credits.js") },
     Asset { path: "/js/menu.js", file: "js/menu.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/menu.js") },
     Asset { path: "/js/actions.js", file: "js/actions.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/actions.js") },
     Asset { path: "/js/sidebar-playlists.js", file: "js/sidebar-playlists.js", content_type: JAVASCRIPT, embedded: include_str!("../ui/js/sidebar-playlists.js") },
@@ -120,6 +125,21 @@ fn respond(request: Request, status: u16, content_type: &str, body: Vec<u8>, eta
     if let Some(etag) = etag {
         response = response.with_header(header("ETag", etag));
     }
+    if let Err(error) = request.respond(response) {
+        eprintln!("[serveur] réponse non envoyée : {error}");
+    }
+}
+
+fn respond_art(request: Request, rest: &str) {
+    let Some((body, content_type)) = crate::boutique::art(rest) else {
+        respond_notice(request, 404, NOT_FOUND);
+        return;
+    };
+    let response = Response::from_data(body)
+        .with_header(header("Content-Type", content_type))
+        .with_header(header("Content-Security-Policy", ART_POLICY))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Cache-Control", "private, max-age=86400"));
     if let Err(error) = request.respond(response) {
         eprintln!("[serveur] réponse non envoyée : {error}");
     }
@@ -251,6 +271,11 @@ pub fn serve(server: Server, auth: Arc<Auth>, on_auth_change: impl Fn(), route: 
                 Some((body, content_type)) => respond(request, 200, content_type, body, None),
                 None => respond_notice(request, 404, NOT_FOUND),
             }
+            continue;
+        }
+        if let Some(rest) = url.path().strip_prefix("/store/") {
+            let rest = rest.to_string();
+            thread::spawn(move || respond_art(request, &rest));
             continue;
         }
         let Some(request) = route(request, &url) else { continue };

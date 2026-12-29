@@ -20,7 +20,9 @@ usage() {
   cat <<TEXT
 Usage : plugin.sh <commande> [options]
 
-  new <id> [--ui] [--sans-effet]   Crée un plugin dans ./<id> (effet Rust, + script si --ui)
+  new <id> [--ui] [--sans-effet] [--pc | --mobile]
+                                   Crée un plugin dans ./<id> (effet Rust, + script si --ui)
+                                   Compatible PC et mobile, sauf --pc ou --mobile (un seul des deux)
   build [dossier]                  Compile et installe le plugin (défaut : dossier courant)
   watch [dossier]                  Recompile et réinstalle à chaque modification
   install [dossier]                Installe sans compiler (plugin d'interface seul)
@@ -42,14 +44,28 @@ cmd_new() {
   [ $# -ge 1 ] || fail "donne un identifiant : plugin.sh new mon-effet"
   id=$1; shift
   check_id "$id"
-  ui=0; effect=1
+  ui=0; effect=1; platforms=""
   for option in "$@"; do
     case $option in
       --ui) ui=1 ;;
       --sans-effet) effect=0; ui=1 ;;
+      --pc) [ -z "$platforms" ] || fail "choisis --pc ou --mobile ; sans option, le plugin vise les deux"; platforms='"desktop"' ;;
+      --mobile) [ -z "$platforms" ] || fail "choisis --pc ou --mobile ; sans option, le plugin vise les deux"; platforms='"mobile"' ;;
       *) fail "option inconnue : $option" ;;
     esac
   done
+  # Dans un terminal et sans option, la question est posée ; un script garde « les deux ».
+  if [ -z "$platforms" ] && [ -t 0 ]; then
+    printf 'Où marche ce plugin ? [1] PC et mobile (défaut)  [2] PC seulement  [3] mobile seulement : '
+    read -r answer || answer=""
+    case $answer in
+      ""|1) ;;
+      2) platforms='"desktop"' ;;
+      3) platforms='"mobile"' ;;
+      *) fail "réponds 1, 2 ou 3" ;;
+    esac
+  fi
+  platforms=${platforms:-'"desktop", "mobile"'}
   [ ! -e "$id" ] || fail "le dossier $id existe déjà"
   mkdir -p "$id"
   name=$(printf '%s' "$id" | tr '_-' '  ' | awk '{ $1 = toupper(substr($1,1,1)) substr($1,2); print }')
@@ -73,6 +89,7 @@ cmd_new() {
   "version": "0.1.0",
   "author": "",
   "description": "",
+  "platforms": [$platforms],
   $fields
 }
 JSON

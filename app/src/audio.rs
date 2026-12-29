@@ -13,7 +13,9 @@ use audiofx::{Band, Engine, EngineError, KaraokeStatus, METER_BANDS, Params, Spi
 use audiofx::SOURCE_GAIN;
 use serde::Deserialize;
 
+use crate::groove::{Groove, Pulse};
 use crate::haptic::{self, Haptic};
+use crate::trackpad;
 use crate::karaoke_model;
 
 const LATENCY_STEP_MS: u32 = 50;
@@ -25,102 +27,7 @@ const QUIET_TICK: Duration = Duration::from_millis(500);
 const BEAT_TICK: Duration = Duration::from_millis(10);
 /// Un casque sans fil joue le son en retard : les secousses peuvent être retardées d'autant, jamais plus.
 const BEAT_DELAY_MAX_MS: u32 = 500;
-const BEAT_STRONG: f32 = 1.8;
-const BEAT_AVERAGE_RATE: f32 = 0.04;
-const KICK_RULE: BeatRule = BeatRule { gap: Duration::from_millis(160), floor: 0.02, rise: 1.25, over_average: 1.4 };
-// Les médiums portent aussi la voix : la caisse claire doit vraiment ressortir pour compter.
-const SNARE_RULE: BeatRule = BeatRule { gap: Duration::from_millis(140), floor: 0.02, rise: 1.3, over_average: 1.6 };
-const HAT_RULE: BeatRule = BeatRule { gap: Duration::from_millis(90), floor: 0.008, rise: 1.25, over_average: 1.45 };
-/// Une basse tenue (808, nappe grave, drop) fait vibrer en continu au lieu de battre.
-const RUMBLE_LEVEL: f32 = 0.3;
-const RUMBLE_HOLD: f32 = 0.8;
-const RUMBLE_AFTER: Duration = Duration::from_millis(280);
-const RUMBLE_MAX: Duration = Duration::from_millis(2500);
-
-#[derive(Clone, Copy)]
-struct BeatRule {
-    gap: Duration,
-    floor: f32,
-    rise: f32,
-    over_average: f32,
-}
-
-/// Repère les attaques d'une bande de fréquences : un niveau qui bondit au-dessus de sa moyenne récente.
-struct BeatDetector {
-    rule: BeatRule,
-    average: f32,
-    previous: f32,
-    last: Option<Instant>,
-}
-
-impl BeatDetector {
-    fn new(rule: BeatRule) -> Self {
-        Self { rule, average: 0.0, previous: 0.0, last: None }
-    }
-
-    /// Rend `Some(fort)` sur une attaque.
-    fn feed(&mut self, level: f32, now: Instant) -> Option<bool> {
-        let rule = self.rule;
-        let rested = self.last.is_none_or(|last| now.duration_since(last) >= rule.gap);
-        let beat = rested && level > rule.floor && level > self.previous * rule.rise && level > self.average * rule.over_average;
-        let strong = level > self.average * BEAT_STRONG;
-        self.average += (level - self.average) * BEAT_AVERAGE_RATE;
-        self.previous = level;
-        if !beat {
-            return None;
-        }
-        self.last = Some(now);
-        Some(strong)
-    }
-}
-
-/// Traduit la musique en secousses : grosse caisse (forte), caisse claire (moyenne), charleston (légère),
-/// et une vibration continue sur les graves tenus.
-struct Groove {
-    kick: BeatDetector,
-    snare: BeatDetector,
-    hat: BeatDetector,
-    held_since: Option<Instant>,
-    held_peak: f32,
-}
-
-impl Groove {
-    fn new() -> Self {
-        Self { kick: BeatDetector::new(KICK_RULE), snare: BeatDetector::new(SNARE_RULE), hat: BeatDetector::new(HAT_RULE), held_since: None, held_peak: 0.0 }
-    }
-
-    fn feed(&mut self, levels: [f32; METER_BANDS], now: Instant, full: bool) -> Option<Haptic> {
-        let [low, mid, high] = levels;
-        let kick = self.kick.feed(low, now);
-        let snare = self.snare.feed(mid, now);
-        let hat = self.hat.feed(high, now);
-        let rumble = self.rumble(low, now);
-        if let Some(strong) = kick {
-            return Some(if strong { Haptic::Strong } else { Haptic::Medium });
-        }
-        if !full {
-            return None;
-        }
-        if snare.is_some() {
-            Some(Haptic::Medium)
-        } else if hat.is_some() || rumble {
-            Some(Haptic::Light)
-        } else {
-            None
-        }
-    }
-
-    fn rumble(&mut self, low: f32, now: Instant) -> bool {
-        if low < RUMBLE_LEVEL || low < self.held_peak * RUMBLE_HOLD {
-            self.held_since = None;
-            self.held_peak = 0.0;
-            return false;
-        }
-        self.held_peak = self.held_peak.max(low);
-        let held = now.duration_since(*self.held_since.get_or_insert(now));
-        held >= RUMBLE_AFTER && held < RUMBLE_MAX
-    }
-}
+const BEAT_POWER_MAX: f32 = 2.0;
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const IDLE_DELAY: Duration = Duration::from_secs(3600);
@@ -178,6 +85,9 @@ pub struct FxRequest {
     haptics_full: bool,
     #[serde(default)]
     haptics_delay: u32,
+    /// Intensité réglée : 1 suit la musique telle quelle.
+    #[serde(default = "unit")]
+    haptics_power: f32,
     bass: f32,
     reverb: f32,
     reverb_size: f32,
@@ -188,6 +98,8 @@ pub struct FxRequest {
     lowpass: f32,
     #[serde(default)]
     punch: f32,
+    #[serde(default)]
+    enhance: f32,
     #[serde(default)]
     karaoke: f32,
     #[serde(default)]
@@ -228,6 +140,7 @@ impl FxRequest {
             pan8d_period: self.pan8d_period,
             lowpass: self.lowpass,
             punch: self.punch,
+            enhance: self.enhance,
             karaoke: self.karaoke,
             lofi: self.lofi,
             width: self.width,
@@ -484,7 +397,7 @@ struct Pilot<N> {
     levels_at: Option<Instant>,
     groove: Groove,
     /// Secousses en attente de leur heure, quand un retard est réglé.
-    pulses: VecDeque<(Instant, Haptic)>,
+    pulses: VecDeque<(Instant, Pulse)>,
     /// Sur Windows, un arrêt brutal du moteur peut laisser l'app presque muette : c'est vérifié une fois qu'elle joue.
     volume_checked: bool,
     /// Volume d'écoute porté par le moteur, rendu à chaque redémarrage de la capture.
@@ -558,7 +471,7 @@ impl<N: Fn(FxEvent)> Pilot<N> {
     }
 
     fn beats_wanted(&self) -> bool {
-        self.request.as_ref().is_some_and(|request| request.haptics && request.playing)
+        self.request.as_ref().is_some_and(|request| request.haptics && request.playing) && !trackpad::following()
     }
 
     fn volume_check_due(&self) -> bool {
@@ -918,9 +831,16 @@ impl<N: Fn(FxEvent)> Pilot<N> {
             }
             while self.pulses.front().is_some_and(|(due, _)| *due <= now) {
                 let Some((_, pulse)) = self.pulses.pop_front() else { break };
-                // Donnée d'ici, la secousse ne passe pas par la file de l'interface ; sinon l'interface s'en charge.
-                if !haptic::pulse_direct(pulse) {
-                    (self.notify)(FxEvent::Beat(pulse));
+                let power = self.request.as_ref().map_or(1.0, |request| if request.haptics_power.is_finite() { request.haptics_power.clamp(0.0, BEAT_POWER_MAX) } else { 1.0 });
+                let (tones, level) = pulse.tones(power);
+                if haptic::play_tones(&tones, level) {
+                    continue;
+                }
+                // Moteur sans vibration sur mesure : secousse standard, donnée d'ici ou à défaut par l'interface.
+                if let Some(kind) = pulse.nearest()
+                    && !haptic::pulse_direct(kind)
+                {
+                    (self.notify)(FxEvent::Beat(kind));
                 }
             }
             let shown = self.request.as_ref().is_some_and(|request| request.meters);
@@ -933,47 +853,5 @@ impl<N: Fn(FxEvent)> Pilot<N> {
                 (self.notify)(FxEvent::Levels(if audible { levels } else { [0.0; METER_BANDS] }));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod beat_tests {
-    use super::*;
-
-    /// Une grosse caisse à 120 BPM sur un fond constant : un battement par coup, aucun entre deux.
-    #[test]
-    fn kicks_are_counted_once() {
-        let mut detector = BeatDetector::new(KICK_RULE);
-        let start = Instant::now();
-        let mut beats = 0;
-        for tick in 0..500u32 {
-            let since_kick = (tick % 25) as f32;
-            let low = 0.08 + 0.6 * (-since_kick / 4.0).exp();
-            if detector.feed(low, start + Duration::from_millis(20) * tick).is_some() {
-                beats += 1;
-            }
-        }
-        assert!((19..=20).contains(&beats), "{beats} battements");
-    }
-
-    #[test]
-    fn steady_sound_gives_no_beat() {
-        let mut detector = BeatDetector::new(KICK_RULE);
-        let start = Instant::now();
-        let beats = (0..500u32).filter(|tick| detector.feed(0.3, start + Duration::from_millis(20) * *tick).is_some()).count();
-        assert!(beats <= 1, "{beats} battements");
-    }
-
-    /// Un grave tenu vibre en continu, mais pas indéfiniment, et seulement en mode complet.
-    #[test]
-    fn held_bass_rumbles_for_a_while() {
-        let start = Instant::now();
-        let count = |full: bool| {
-            let mut groove = Groove::new();
-            (0..500u32).filter(|tick| groove.feed([0.5, 0.0, 0.0], start + Duration::from_millis(20) * *tick, full).is_some()).count()
-        };
-        let pulses = count(true);
-        assert!((100..=115).contains(&pulses), "{pulses} secousses");
-        assert!(count(false) <= 1);
     }
 }

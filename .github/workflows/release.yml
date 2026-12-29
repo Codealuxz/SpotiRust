@@ -15,6 +15,10 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# App Crossfade publique, sans secret : le même Client ID pour tout le monde.
+env:
+  CROSSFADE_CLIENT_ID: ${{ vars.CROSSFADE_CLIENT_ID }}
+
 jobs:
   version:
     runs-on: ubuntu-latest

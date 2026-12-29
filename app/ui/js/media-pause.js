@@ -4,12 +4,14 @@ import { openDialog } from './menu.js';
 
 // Pause quand une autre app joue du son (vidéo, message vocal…), reprise quand elle s'est tue.
 // Seule une pause posée ici est reprise : une pause faite à la main reste une pause.
-const STORAGE_KEY = 'spotirust-media-pause';
+// « -2 » : l'ancien réglage a pu être coupé par une fenêtre ouverte à tort, il n'est pas repris.
+const STORAGE_KEY = 'spotirust-media-pause-2';
 const POLL_MS = 1000;
 // Relevés silencieux de suite avant la reprise : un blanc dans une vidéo ne relance pas la musique.
 const QUIET_CHECKS = 2;
 // Relancer aussitôt après la pause automatique : la désactivation est proposée.
 const QUICK_RESUME_MS = 5000;
+const RESUME_CONFIRM_MS = 1000;
 
 // Seules les apps qui lisent des vidéos ou des audios comptent : un appel ou un salon vocal (Discord, Zoom,
 // mode vocal d'un assistant) ne coupe jamais la musique. Mac : début de l'identifiant ; Windows : nom du programme.
@@ -40,6 +42,7 @@ let overridden = false;
 let quiet = 0;
 let asking = false;
 let wasPaused = null;
+let resumeTimer = null;
 
 // Seuls les sons qui démarrent pendant la lecture comptent : certaines apps (Parsec, un appel en cours)
 // gardent leur sortie ouverte en silence, elles ne doivent pas bloquer la musique.
@@ -122,14 +125,22 @@ async function check() {
   }
 }
 
-// Seul un passage de la pause à la lecture compte : les états reçus avant que la pause prenne effet ne disent rien.
+// La pause s'affiche avant que le lecteur l'applique : un état en retard peut encore annoncer la lecture.
+// Seule une lecture qui tient compte comme une relance à la main.
 function onPlayer({ paused }) {
   if (pausedHere && wasPaused === true && !paused) {
-    pausedHere = false;
-    overridden = true;
-    if (Date.now() - pausedAt <= QUICK_RESUME_MS) offerDisable();
+    const quick = Date.now() - pausedAt <= QUICK_RESUME_MS;
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(() => confirmResume(quick), RESUME_CONFIRM_MS);
   }
   wasPaused = paused;
+}
+
+function confirmResume(quick) {
+  if (!pausedHere || player.getState().paused) return;
+  pausedHere = false;
+  overridden = true;
+  if (quick) offerDisable();
 }
 
 async function offerDisable() {
@@ -141,6 +152,7 @@ async function offerDisable() {
       message: 'La musique s’est mise en pause parce qu’une vidéo ou un audio joue ailleurs, et tu l’as relancée aussitôt. Tu peux couper cette pause automatique ; elle se réactive dans Réglages, Lecture.',
       confirmLabel: 'Désactiver',
       cancelLabel: 'Garder',
+      focusCancel: true,
     });
     if (answer) setMediaPause(false);
   } finally {

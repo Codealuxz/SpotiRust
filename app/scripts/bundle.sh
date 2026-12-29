@@ -46,7 +46,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$APP"
+# Sans certificat, la signature change à chaque compilation : macOS prend l'app pour une nouvelle et redemande
+# le trousseau et l'accès au son. Un certificat Apple garde la même identité d'une version à l'autre.
+IDENTITY="${SPOTIRUST_SIGN_IDENTITY:-}"
+if [ -z "$IDENTITY" ] && [ -z "$RELEASE" ]; then
+  IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Apple Development.*/\1/p' | head -1)"
+fi
+codesign --force --sign "${IDENTITY:--}" "$APP"
 # Le Dock garde l'icône en mémoire par chemin : sans cela, un paquet recréé reste avec l'icône générique.
 touch "$APP"
 [ -n "$RELEASE" ] || /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"

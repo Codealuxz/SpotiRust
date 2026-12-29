@@ -8,11 +8,13 @@ mod audio;
 mod capture_access;
 mod auth;
 mod config;
+mod confirm;
 #[cfg(any(target_os = "macos", windows))]
 mod desk;
 #[cfg(windows)]
 mod desktop_shortcut;
 mod genres;
+mod groove;
 mod haptic;
 #[cfg(target_os = "macos")]
 mod media_keys;
@@ -50,6 +52,7 @@ mod usage;
 mod usage;
 mod server;
 mod toast;
+mod trackpad;
 mod update;
 
 use std::sync::Arc;
@@ -170,6 +173,18 @@ enum AppEvent {
 const PAGE_RELOAD_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 const SPOTIFY_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard/create";
 
+const EXPORT_SESSION_TITLE: &str = "Exporter ta session Spotify ?";
+const EXPORT_SESSION_TEXT: &str = "Le texte copié donne accès à ton compte Spotify : ne le colle que dans SpotiRust sur ton téléphone, et nulle part ailleurs. Si Spotify renouvelle la connexion sur un appareil, l’autre peut devoir se reconnecter.\n\nSi tu n’as rien demandé, annule : un plugin essaie peut-être de prendre ta session.";
+const EXPORT_SBM_TITLE: &str = "Exporter ta session Crossfade ?";
+const EXPORT_SBM_TEXT: &str = "Le texte exporté donne accès à ton compte Crossfade.\n\nSi tu n’as rien demandé, annule : un plugin essaie peut-être de prendre ta session.";
+
+/// Adresses que la fenêtre et ses cadres peuvent ouvrir : l'app et le lecteur de Spotify.
+#[cfg(any(target_os = "macos", windows))]
+fn stays_in_app(address: &str) -> bool {
+    const PLAYER: &str = "https://sdk.scdn.co/";
+    address.starts_with(&format!("{ORIGIN}/")) || address.starts_with(PLAYER) || address == "about:blank" || address == "about:srcdoc"
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum IpcMessage {
@@ -212,6 +227,8 @@ enum IpcMessage {
     StoreList { id: u64, #[serde(default)] fresh: bool },
     StoreInstall { id: u64, plugin: String },
     StoreRemove { id: u64, plugin: String },
+    StoreGuide,
+    StoreAuthor { login: String },
     FxAskAccess,
     FxOpenSettings,
     FxSpin { id: Option<u64>, up: bool, seconds: f32 },
@@ -244,6 +261,8 @@ enum IpcMessage {
     ToastClear,
     Haptic { kind: haptic::Haptic },
     HapticStatus { id: u64 },
+    TrackpadPlay { id: u64, tones: Vec<[f32; 2]>, ms: f32, level: f32 },
+    TrackpadFollow { id: u64, plugin: Option<String> },
     UpdateCheck { id: u64 },
     UpdateOpen,
     UpdateDownload { id: u64 },
@@ -483,16 +502,22 @@ impl Bridge {
             IpcMessage::Apps { id } => self.reply_apps(id, Ok(())),
             IpcMessage::ApiUsage { id } => self.reply(id, api::usage()),
             IpcMessage::SessionExport { id } => {
-                let value = match self.auth.export() {
-                    // Format attendu par l'app iPhone pour une session Spotify collée.
-                    Some((client_id, access, refresh, expires_at)) => json!({
-                        "spotify": { "accessToken": access, "refreshToken": refresh, "expiresAt": expires_at, "clientId": client_id },
-                    }),
-                    None => json!({ "error": "Aucune session à exporter : connecte-toi d’abord." }),
-                };
-                self.reply(id, value);
+                thread::spawn(move || {
+                    let value = if !confirm::ask(EXPORT_SESSION_TITLE, EXPORT_SESSION_TEXT, "Copier") {
+                        json!({ "cancelled": true })
+                    } else {
+                        match bridge.auth.export() {
+                            // Format attendu par l'app iPhone pour une session Spotify collée.
+                            Some((client_id, access, refresh, expires_at)) => json!({
+                                "spotify": { "accessToken": access, "refreshToken": refresh, "expiresAt": expires_at, "clientId": client_id },
+                            }),
+                            None => json!({ "error": "Aucune session à exporter : connecte-toi d’abord." }),
+                        }
+                    };
+                    bridge.reply(id, value);
+                });
             }
-            // SB'Music passe par le trousseau et le réseau : jamais sur le fil de l'interface.
+            // Crossfade passe par le trousseau et le réseau : jamais sur le fil de l'interface.
             IpcMessage::SbmState { id } => {
                 let bridge = self.clone();
                 thread::spawn(move || bridge.reply(id, sbm::state()));
@@ -522,7 +547,10 @@ impl Bridge {
             }
             IpcMessage::SbmExport { id } => {
                 let bridge = self.clone();
-                thread::spawn(move || bridge.reply(id, sbm::export()));
+                thread::spawn(move || {
+                    let allowed = confirm::ask(EXPORT_SBM_TITLE, EXPORT_SBM_TEXT, "Exporter");
+                    bridge.reply(id, if allowed { sbm::export() } else { json!({ "error": "Export annulé" }) });
+                });
             }
             // Le trousseau peut faire attendre : rien de tout ça sur le fil de l'interface.
             IpcMessage::AppAdd { id, client_id, name } => {
@@ -575,6 +603,13 @@ impl Bridge {
             IpcMessage::ToastConfig(config) => self.send(AppEvent::Toast(ToastEvent::Config(config))),
             IpcMessage::ToastClear => self.send(AppEvent::Toast(ToastEvent::Clear)),
             IpcMessage::Haptic { kind } => self.send(AppEvent::Haptic(kind)),
+            // La recherche des trackpads lit le registre du système : jamais sur le fil de l'interface.
+            IpcMessage::TrackpadPlay { id, tones, ms, level } => {
+                thread::spawn(move || bridge.reply(id, json!(trackpad::play(&tones, ms, level))));
+            }
+            IpcMessage::TrackpadFollow { id, plugin } => {
+                thread::spawn(move || bridge.reply(id, json!(trackpad::follow(plugin))));
+            }
             IpcMessage::HapticStatus { id } => {
                 thread::spawn(move || bridge.reply(id, json!({ "trackpad": haptic::available() })));
             }
@@ -615,6 +650,12 @@ impl Bridge {
             }
             IpcMessage::StoreRemove { id, plugin } => {
                 bridge.reply(id, boutique::remove(&plugin).map_or_else(|error| json!({ "error": error }), |()| json!({ "ok": true })));
+            }
+            IpcMessage::StoreGuide => {
+                thread::spawn(boutique::open_guide);
+            }
+            IpcMessage::StoreAuthor { login } => {
+                thread::spawn(move || boutique::open_author(&login));
             }
             IpcMessage::PluginsFolder => {
                 if let Some(folder) = plugins::folder() {
@@ -916,6 +957,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fx,
     };
 
+    {
+        let http = http.clone();
+        thread::spawn(move || boutique::report_existing(&http));
+    }
+
     // Le dernier compte connu sert dès l'ouverture ; Spotify confirme ensuite que c'est bien lui.
     {
         let (auth, http) = (auth.clone(), http.clone());
@@ -1041,6 +1087,8 @@ fn run_window(event_loop: tao::event_loop::EventLoop<AppEvent>, bridge: Bridge, 
         .with_initialization_script_for_main_only(frame_script(), false)
         .with_background_color(BACKGROUND_COLOR)
         .with_new_window_req_handler(|_url, _features| NewWindowResponse::Deny)
+        // La fenêtre ne quitte jamais l'app : un script ne peut ni l'emmener ailleurs, ni sortir des données par une adresse.
+        .with_navigation_handler(|address| stays_in_app(&address))
         .with_ipc_handler(move |request| {
             // Seule la page de l'app peut parler à Rust, pas les cadres du SDK.
             if !request.uri().to_string().starts_with(&allowed_prefix) {

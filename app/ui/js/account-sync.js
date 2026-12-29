@@ -33,6 +33,7 @@ let announceTimer = null;
 let lastAnnounce = null;
 // Autres appareils SpotiRust du compte (iPhone, autres ordinateurs) et ce qu'ils jouent.
 let others = [];
+let othersPlaying = '';
 const deviceListeners = new Set();
 
 function ownDeviceId() {
@@ -61,6 +62,11 @@ function receiveDevices(devices, serverNow) {
     seenAt: receivedAt - Math.max(0, (Number(serverNow) || 0) - (Number(device.at) || 0)),
   }));
   for (const listener of deviceListeners) listener(others);
+  // Un autre ordinateur du compte change de titre ou se met en pause : relu tout de suite, sans attendre le sondage.
+  const playing = JSON.stringify(others.filter((device) => device.connectId).map((device) => [device.id, device.track?.uri ?? null, device.paused]));
+  if (playing === othersPlaying) return;
+  othersPlaying = playing;
+  if (!document.hidden) player.followRemote();
 }
 
 function clearDevices() {

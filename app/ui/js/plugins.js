@@ -96,6 +96,14 @@ export function pluginsFolder() {
   send('plugins_folder');
 }
 
+export function openPluginGuide() {
+  send('store_guide');
+}
+
+export function openPluginAuthor(login) {
+  send('store_author', { login });
+}
+
 export function storeList(fresh = false) {
   return request('store_list', { fresh });
 }
@@ -228,10 +236,34 @@ function svgIcon(markup, size) {
   return holder;
 }
 
+// Plugins dont le son est joué par le trackpad : rendu quand ils sont coupés ou rechargés.
+const followers = new Set();
+
 // Ponts natifs réservés à un plugin précis : ils donnent accès à un compte (jetons, secret), pas à l'interface.
 const NATIVE_BRIDGES = {
   'sb-music': { name: 'sbm', types: new Set(['sbm_state', 'sbm_set_app', 'sbm_backup', 'sbm_login', 'sbm_logout', 'sbm_search', 'sbm_export']) },
 };
+
+// Dernier état de Crossfade remis au plugin, qui le garde en mémoire : corrigé sur place si la connexion est perdue.
+const sbm = { state: null, expired: false };
+export const sbmExpired = () => sbm.expired;
+
+async function sbmRequest(type, fields) {
+  const reply = await request(type, fields);
+  if (typeof reply?.connected === 'boolean') {
+    sbm.state = reply;
+    if (reply.connected) sbm.expired = false;
+  }
+  if (type === 'sbm_logout') sbm.expired = false;
+  if (type === 'sbm_search' && reply?.error && sbm.state?.connected) {
+    const fresh = await request('sbm_state');
+    if (fresh && !fresh.connected) {
+      sbm.state.connected = false;
+      sbm.expired = true;
+    }
+  }
+  return reply;
+}
 
 function nativeBridges(plugin) {
   const bridge = NATIVE_BRIDGES[plugin.id];
@@ -240,7 +272,7 @@ function nativeBridges(plugin) {
     [bridge.name]: Object.freeze({
       request(type, fields = {}) {
         if (!bridge.types.has(type)) return Promise.reject(new Error(`[plugin ${plugin.id}] message « ${type} » refusé`));
-        return request(type, fields);
+        return sbmRequest(type, fields);
       },
     }),
   };
@@ -341,6 +373,23 @@ function buildApi(plugin, cleanups) {
           stopped = true;
           clearInterval(timer);
         });
+      },
+    }),
+
+    // Moteur du trackpad Force Touch (Mac) : ailleurs, tout répond « non » sans erreur.
+    trackpad: Object.freeze({
+      available: async () => Boolean((await request('haptic_status'))?.trackpad),
+      play: async ({ tones, ms = 60, level = 1 }) => Boolean(await request('trackpad_play', { tones: tones.map(([hz, amp = 1]) => [Number(hz), Number(amp)]), ms: Number(ms), level: Number(level) })),
+      async follow(on = true) {
+        const playing = Boolean(await request('trackpad_follow', { plugin: on ? plugin.id : null }));
+        if (on && playing && !followers.has(plugin.id)) {
+          followers.add(plugin.id);
+          later(() => {
+            followers.delete(plugin.id);
+            request('trackpad_follow', { plugin: null }).catch((error) => console.error(prefix, error));
+          });
+        }
+        return playing;
       },
     }),
 

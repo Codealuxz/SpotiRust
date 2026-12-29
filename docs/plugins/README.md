@@ -51,7 +51,7 @@ Le bouton **Ouvrir le dossier** de la page Plugins y mène directement. Un plugi
 
 | Commande | Effet |
 |---|---|
-| `plugin.sh new <id> [--ui] [--sans-effet]` | Crée un plugin. `--ui` ajoute un script, `--sans-effet` ne garde que le script. |
+| `plugin.sh new <id> [--ui] [--sans-effet] [--pc \| --mobile]` | Crée un plugin. `--ui` ajoute un script, `--sans-effet` ne garde que le script. Demande où il marche ; `--pc` ou `--mobile` répond d'avance. |
 | `plugin.sh build [dossier]` | Compile l'effet et installe le plugin. |
 | `plugin.sh watch [dossier]` | Pareil, à chaque modification. Une erreur de compilation n'arrête pas la surveillance. |
 | `plugin.sh install [dossier]` | Installe sans compiler (plugin sans effet). |
@@ -63,7 +63,7 @@ Sous Windows, lance-le depuis Git Bash.
 
 **Paramètres › Plugins › Boutique** liste les plugins du dépôt communautaire [SpotiRust-Plugins](https://github.com/Codealuxz/SpotiRust-Plugins) : un clic installe et active, et les mises à jour s'y proposent.
 
-Pour y publier le tien, ouvre une pull request qui ajoute son dossier dans `plugins/`. La CI vérifie la fiche, compile l'effet depuis tes sources (aucun binaire n'est accepté) et, une fois la pull request fusionnée, publie le catalogue. SpotiRust vérifie l'empreinte SHA-256 de chaque fichier téléchargé. Les règles sont dans le `CONTRIBUTING.md` du dépôt.
+Pour y publier le tien, ouvre une pull request qui ajoute son dossier dans `plugins/`. La CI vérifie la fiche, compile l'effet depuis tes sources (aucun binaire n'est accepté) et, une fois la pull request fusionnée, publie le catalogue. SpotiRust vérifie l'empreinte SHA-256 de chaque fichier téléchargé. Le [guide pas à pas](https://github.com/Codealuxz/SpotiRust-Plugins/blob/main/docs/creer-un-plugin.md) va de la création à la publication.
 
 ## Les exemples
 

@@ -117,7 +117,7 @@ const rateListeners = new Set();
 const rateShiftListeners = new Set();
 let mixEngine = false;
 let pluginEffects = false;
-let musicHaptics = { on: false, full: true, delay: 0 };
+let musicHaptics = { on: false, full: true, delay: 0, power: 1 };
 // Une app pas encore reconstruite ignore les demandes d'enchaînement : seule la réception d'un tempo prouve que le moteur les connaît.
 let transitionsSupported = false;
 const status = { linked: false, audio: 'idle', reason: null, rate: null };
@@ -125,6 +125,7 @@ const state = load();
 let saveTimer = null;
 let nativeTimer = null;
 let playing = false;
+let comparing = false;
 // Écart de tempo passager pendant un enchaînement du Mix : jamais enregistré, jamais montré dans les réglages.
 let transitionRate = 1;
 let vinylVolume = 1;
@@ -139,7 +140,8 @@ function zeros(count) {
 
 function neutralState() {
   const values = Object.fromEntries(NUMERIC_KEYS.map((key) => [key, RANGES[key].neutral]));
-  return { ...values, preservePitch: false, meters: false, engine: false, mono: false, balance: RANGES.balance.neutral, normalize: DEFAULT_NORMALIZE, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
+  // enhance (qualité du son) ne fait partie d'aucun mix : c'est un réglage d'écoute, pas un effet du son voulu.
+  return { ...values, preservePitch: false, meters: false, engine: false, mono: false, balance: RANGES.balance.neutral, normalize: DEFAULT_NORMALIZE, enhance: 0, bandCount: DEFAULT_BAND_COUNT, gains: Object.fromEntries(BAND_COUNTS.map((count) => [count, zeros(count)])) };
 }
 
 function clamp(value, range) {
@@ -160,6 +162,7 @@ function sanitize(raw) {
   if (typeof raw.mono === 'boolean') clean.mono = raw.mono;
   if ('balance' in raw) clean.balance = clamp(Number(raw.balance), RANGES.balance);
   if (NORMALIZE_LEVELS.some((level) => level.id === raw.normalize)) clean.normalize = raw.normalize;
+  if ('enhance' in raw) clean.enhance = clamp(Number(raw.enhance), { min: 0, max: 1, neutral: 0 });
   if (BAND_COUNTS.includes(raw.bandCount)) clean.bandCount = raw.bandCount;
   for (const count of BAND_COUNTS) {
     const stored = raw.gains?.[count];
@@ -240,7 +243,7 @@ function commit() {
 }
 
 function nativeRequest() {
-  const request = { enabled: state.engine && (usesAudioProcessing() || nativeSpeedWanted() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay };
+  const request = { enabled: state.engine && (usesAudioProcessing() || nativeSpeedWanted() || state.meters || mixEngine || musicHaptics.on || pulseListeners.size > 0), playing, bands: bands(), meters: (state.meters || pulseListeners.size > 0) && !document.hidden, tempo: mixEngine, haptics: musicHaptics.on, hapticsFull: musicHaptics.full, hapticsDelay: musicHaptics.delay, hapticsPower: musicHaptics.power };
   for (const key of NATIVE_KEYS) request[key] = state[key];
   request.vinylSpeed = state.rate * transitionRate;
   request.speedOn = nativeSpeed();
@@ -249,6 +252,7 @@ function nativeRequest() {
   request.vinylVolume = vinylVolume;
   request.reverb = state.reverb * REVERB_SCALE;
   request.normalize = normalizeStrength();
+  request.enhance = comparing ? 0 : state.enhance;
   request.mono = state.mono;
   request.balance = state.balance;
   return request;
@@ -592,7 +596,8 @@ export function describe() {
   if (state.lofi > 0) parts.push(`lo-fi ${percent(state.lofi)}`);
   if (state.vinyl > 0) parts.push(`vinyle ${percent(state.vinyl)}`);
   if (state.gains[state.bandCount].some((gain) => gain !== 0)) parts.push(`égaliseur ${state.bandCount} bandes`);
-  return parts.length ? parts.join(' · ') : 'Aucun effet';
+  // Espaces insécables dans chaque effet : la ligne se coupe entre deux effets, jamais entre un nom et sa valeur.
+  return parts.length ? parts.map((part) => part.replace(/\s/g, '\u00a0')).join('\u00a0· ') : 'Aucun effet';
 }
 
 const normalizeStrength = () => NORMALIZE_LEVELS.find((level) => level.id === state.normalize)?.strength ?? 0;
@@ -603,6 +608,34 @@ export function setNormalize(id) {
   if (!NORMALIZE_LEVELS.some((level) => level.id === id)) return;
   state.normalize = id;
   commit();
+}
+
+// Qualité du son : embellissement du son capté (aigus rouverts par une étagère d'air, bas-médium dégagé, exciter
+// d'harmoniques). Ce n'est pas du lossless : l'information jetée à l'encodage ne revient pas. Chaque niveau fixe
+// la force « enhance » envoyée au moteur.
+export const QUALITY_LEVELS = [
+  { id: 'normal', label: 'Normale', enhance: 0 },
+  { id: 'enhanced', label: 'Améliorée', enhance: 0.5 },
+  { id: 'max', label: 'Maximale', enhance: 1 },
+];
+
+export const getQuality = () =>
+  QUALITY_LEVELS.reduce((best, level) =>
+    Math.abs(level.enhance - state.enhance) < Math.abs(best.enhance - state.enhance) ? level : best,
+  ).id;
+
+export function setQuality(id) {
+  const level = QUALITY_LEVELS.find((entry) => entry.id === id);
+  if (!level) return;
+  state.enhance = level.enhance;
+  commit();
+}
+
+// Le temps d'un appui, le moteur reçoit le son sans la qualité ; le réglage, lui, ne bouge pas.
+export function compareOriginal(on) {
+  if (comparing === on) return;
+  comparing = on;
+  pushNative();
 }
 
 // Courbe de l'égaliseur en cours, pour la mémoriser ailleurs (par sortie audio), et son rappel.
@@ -625,7 +658,7 @@ export function setPluginEffects(active) {
 function usesAudioProcessing() {
   if (!state.engine) return false;
   if (pluginEffects) return true;
-  if (normalizeStrength() > 0 || state.mono || state.balance !== 0) return true;
+  if (normalizeStrength() > 0 || state.enhance > 0 || state.mono || state.balance !== 0) return true;
   return AUDIO_KEYS.some((key) => state[key] !== RANGES[key].neutral) || state.gains[state.bandCount].some((gain) => gain !== 0);
 }
 

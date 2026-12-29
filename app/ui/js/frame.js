@@ -8,6 +8,8 @@
   const STATUS = 'spotirust:fx-status';
   const REMOTE = 'spotirust:remote';
   const REMOTE_ACTIONS = ['play', 'pause'];
+  const LICENSE_REFUSED = 'spotirust:license-refused';
+  const LICENSE_PATH = 'fairplay-license';
   // Toujours relayées : l'app affiche le titre suivant aussitôt et jette la fin de l'ancien, comme avec ses boutons.
   const SKIP_ACTIONS = { nexttrack: 'next', previoustrack: 'previous' };
   const MEDIA_EVENTS = ['ratechange', 'loadedmetadata', 'playing'];
@@ -28,6 +30,27 @@
     const rate = Number.isFinite(data.rate) ? Math.min(RATE_LIMITS[1], Math.max(RATE_LIMITS[0], data.rate)) : NEUTRAL_RATE;
     return { rate, preservePitch: data.preservePitch !== false, remote: data.remote === true };
   }
+
+  // Licence de lecture refusée par le serveur de Spotify : le lecteur passe alors au titre suivant sans rien dire.
+  // Seul le code de réponse est regardé (0 : pas de réponse lisible), et l'app décide si elle arrête la lecture.
+  function watchLicense(url, status) {
+    if ((status === 0 || status >= 400) && String(url).includes(LICENSE_PATH)) window.top.postMessage({ type: LICENSE_REFUSED, status }, APP_ORIGIN);
+  }
+
+  const nativeFetch = window.fetch;
+  if (nativeFetch) {
+    window.fetch = function fetch(...parameters) {
+      const answer = nativeFetch.apply(this, parameters);
+      const url = parameters[0]?.url ?? parameters[0];
+      answer.then((response) => watchLicense(url, response.status), (error) => error?.name !== 'AbortError' && watchLicense(url, 0));
+      return answer;
+    };
+  }
+  const nativeOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function open(...parameters) {
+    for (const event of ['load', 'error', 'timeout']) this.addEventListener(event, () => watchLicense(parameters[1], this.status));
+    return nativeOpen.apply(this, parameters);
+  };
 
   // Touches média, AirPods, centre de contrôle : sans relais, ils mettent le lecteur en pause directement,
   // sans passer par l'app. Le relais leur fait suivre le même chemin que le bouton (freinage du vinyle compris).

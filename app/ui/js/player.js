@@ -142,6 +142,8 @@ const REMOTE_AFTER_LOSS_MS = 1200;
 const REMOTE_SETTLE_MS = 700;
 const REMOTE_HOLD_MS = 6000;
 const REMOTE_VOLUME_DELAY_MS = 250;
+const REMOTE_FRESH_MS = 3000;
+const REMOTE_CHECK_MS = 1200;
 const REMOTE_UNKNOWN = 'un autre appareil';
 const ERROR_EVENTS = ['initialization_error', 'authentication_error', 'account_error', 'playback_error'];
 
@@ -171,7 +173,7 @@ const state = {
   error: null,
   // Lecture en cours sur un autre appareil du compte : { id, name }. L'état affiché est alors le sien.
   remote: null,
-  // Titre lu par SB'Music, faute de Spotify.
+  // Titre lu par Crossfade, faute de Spotify.
   backup: false,
 };
 // Enchaînements du Mix : « fade » multiplie le volume réglé sans jamais y toucher, ni l'enregistrer.
@@ -293,7 +295,8 @@ const toGain = (position) => position ** VOLUME_CURVE;
 // avant la coupure du moteur, ne reçoit plus qu'une version. Baisser d'abord, compenser ensuite : jamais l'inverse.
 const SOURCE_SETTLE_MS = 300;
 const SOURCE_TRIPS_MAX = 3;
-const source = { offered: 1, gain: 1, turn: 0, trips: 0 };
+// `bypass` : la lecture de secours sort à plein volume, il n'y a rien à compenser.
+const source = { offered: 1, gain: 1, turn: 0, trips: 0, bypass: false };
 
 // Le son passé par le moteur arrive avec son retard (karaoké compris) : le volume d'écoute est alors appliqué
 // à la sortie du moteur, qui répond tout de suite ; le lecteur ne garde que les fondus et les coupures.
@@ -321,12 +324,21 @@ watchFx(() => {
   const carried = engineCarriesSound();
   if (carried === carriedBefore) return;
   carriedBefore = carried;
+  if (source.bypass) syncBackupVolume();
   if (sdkPlayer) sdkVolume(mix.sentGain ?? toGain(state.volume)).catch((error) => log(`volume : changement de sortie refusé (${error.name})`));
 });
 
+const syncBackupVolume = () => fallbackCall('setVolume', playerShare(toGain(state.volume)));
+
+function bypassSource(bypass) {
+  if (source.bypass === bypass) return;
+  source.bypass = bypass;
+  armSource();
+}
+
 async function armSource() {
   const turn = ++source.turn;
-  const target = source.trips < SOURCE_TRIPS_MAX ? source.offered : 1;
+  const target = !source.bypass && source.trips < SOURCE_TRIPS_MAX ? source.offered : 1;
   if (target >= 1) {
     send('fx_source', { gain: 1 });
     source.gain = 1;
@@ -349,6 +361,7 @@ on('fx_state', (payload) => {
 });
 
 on('fx_source_trip', () => {
+  if (source.bypass) return;
   source.trips += 1;
   log(`capture : son non atténué, compensation redemandée (${source.trips}/${SOURCE_TRIPS_MAX})`);
   armSource();
@@ -982,11 +995,120 @@ function dropAnnounce() {
   if (lastSdk) applySdkState(lastSdk);
 }
 
+// Licence refusée par Spotify : son lecteur saute le titre, puis le suivant, et toute la liste défile sans un son.
+// Au deuxième titre refusé de suite, la lecture s'arrête et le premier reste affiché, prêt à être relancé.
+const REFUSED_TRACKS_MAX = 2;
+// Le lecteur demande jusqu'à 3 fois la licence d'un titre : au-delà, il le relance en boucle.
+const REFUSED_ANSWERS_MAX = 5;
+// Avec un secours, le titre refusé y est lu au lieu d'être sauté : inutile d'attendre le suivant.
+const REFUSED_ANSWERS_BACKUP = 3;
+const STATUS_OUTAGE_MIN = 500;
+const REFUSED_HOLD_MS = 10000;
+// Après des refus, les lectures suivantes vont droit au secours pendant ce temps, puis Spotify est réessayé.
+const LICENSE_DOWN_MS = 5 * 60 * 1000;
+let licenseDownUntil = 0;
+const refusals = { uris: new Set(), answers: 0, first: null, halted: false, haltedAt: 0, uri: null, since: 0 };
+const refusalListeners = new Set();
+
+export function onLicenseRefused(listener) {
+  refusalListeners.add(listener);
+  return () => refusalListeners.delete(listener);
+}
+
+function resetRefusals() {
+  refusals.since = performance.now();
+  refusals.uris.clear();
+  refusals.answers = 0;
+  refusals.first = null;
+  refusals.halted = false;
+}
+
+window.addEventListener('message', (event) => {
+  if (event.data?.type !== 'spotirust:license-refused') return;
+  // Le lecteur insiste malgré l'arrêt : l'arrêt est redemandé, et tient tant que les refus continuent.
+  if (refusals.halted) {
+    refusals.haltedAt = performance.now();
+    pauseRefused();
+    return;
+  }
+  const status = Number(event.data.status);
+  const outage = !status || status >= STATUS_OUTAGE_MIN;
+  // Le lecteur de Spotify insiste derrière le secours : il ne doit ni le couper, ni changer le titre choisi.
+  if (backupHolds()) {
+    if (outage) licenseDownUntil = performance.now() + LICENSE_DOWN_MS;
+    pauseRefused();
+    return;
+  }
+  const current = currentOf(lastSdk);
+  if (!current?.uri || state.remote || (peek.active && !warm.active)) return;
+  // Le titre joue déjà depuis un moment : c'est la licence du suivant, préparé d'avance, qui est refusée.
+  if (performance.now() - refusals.since > REFUSED_HOLD_MS) return;
+  log(`licence refusée par Spotify (${status}) : ${current.name}`);
+  refusals.uris.add(current.uri);
+  refusals.answers += 1;
+  refusals.first ??= { track: state.track, context: state.context, position: state.position };
+  // Au préchauffage, rien n'a été demandé : un seul refus suffit, le titre gardé ne doit pas changer.
+  const answersMax = fallback ? REFUSED_ANSWERS_BACKUP : REFUSED_ANSWERS_MAX;
+  const known = performance.now() < licenseDownUntil;
+  if (outage && refusals.answers >= answersMax) licenseDownUntil = performance.now() + LICENSE_DOWN_MS;
+  if (warm.active || known || refusals.uris.size >= REFUSED_TRACKS_MAX || refusals.answers >= answersMax) haltRefused(outage);
+});
+
+const pauseRefused = () => sdkPlayer?.pause().catch((error) => log(`arrêt après licences refusées : ${error.name}`));
+
+function haltRefused(outage) {
+  const { track, context, position } = refusals.first;
+  refusals.halted = true;
+  refusals.haltedAt = performance.now();
+  if (mix.stage || mix.fade < 1) cancelFade();
+  announced = null;
+  lastSdk = null;
+  Object.assign(state, { track, context, pending: true, paused: true, position, starting: false });
+  pauseRefused();
+  log('lecture arrêtée : Spotify refuse les licences, les titres défilaient');
+  notify();
+  if (outage) licenseDownUntil = performance.now() + LICENSE_DOWN_MS;
+  if (warm.active && !warm.wanted) return;
+  backupAfterRefusal(track, position).catch((error) => {
+    log(`secours après licences refusées : ${error.message}`);
+    return false;
+  }).then((started) => {
+    if (!started) for (const listener of refusalListeners) listener({ missing: backupLoad.missing });
+  });
+}
+
+async function backupAfterRefusal(track, position) {
+  if (!track?.uri) return false;
+  const offsetUri = playedUris?.find((uri) => uri === track.uri || uri === track.linkedUri) ?? null;
+  return startBackup({ uris: offsetUri ? playedUris : null, offsetUri: offsetUri ?? track.uri, positionMs: Math.round(position) });
+}
+
+// Le lecteur peut encore sauter un titre avant que l'arrêt prenne effet. Vrai si l'état reçu est à ignorer.
+function ignoredWhileHalted(sdkState) {
+  if (!refusals.halted) return false;
+  if (!sdkState || sdkState.paused) return true;
+  if (performance.now() - refusals.haltedAt > REFUSED_HOLD_MS) {
+    resetRefusals();
+    return false;
+  }
+  pauseRefused();
+  return true;
+}
+
 function onSdkState(sdkState) {
+  if (ignoredWhileHalted(sdkState)) {
+    for (const waiter of [...stateWaiters]) waiter(sdkState);
+    return;
+  }
+  const uri = currentOf(sdkState)?.uri ?? null;
+  if (uri !== refusals.uri) Object.assign(refusals, { uri, since: performance.now() });
   lastSdk = sdkState;
   lastSdkAt = performance.now();
-  if (state.backup && !sdkState?.paused && sdkState) leaveBackup();
-  if (state.backup) return;
+  if (backupHolds() && sdkState && !sdkState.paused) {
+    if (backupLoad.turn !== null || performance.now() < licenseDownUntil) pauseRefused();
+    else leaveBackup();
+  }
+  if (backupHolds()) return;
   for (const waiter of [...stateWaiters]) waiter(sdkState);
   if (peek.active) return;
   if (peek.ghostUri) {
@@ -1081,7 +1203,10 @@ function createPlayer(name) {
     checkDevice('retour sur la fenêtre');
     followRemote();
   });
-  window.addEventListener('focus', wakeAhead);
+  window.addEventListener('focus', () => {
+    wakeAhead();
+    if (performance.now() - lastRemotePoll > REMOTE_FRESH_MS) followRemote();
+  });
   document.documentElement.addEventListener('mouseenter', wakeAhead);
   window.addEventListener('online', () => checkDevice('réseau revenu'));
   setInterval(() => {
@@ -1318,6 +1443,7 @@ async function withDevice(run) {
 let remoteHoldUntil = -Infinity;
 let remoteTurn = 0;
 let remoteVolumeTimer = null;
+let remoteEndTimer = null;
 let remoteCommandAt = -Infinity;
 
 const playsHere = () => Boolean(lastSdk) && !lastSdk.paused && !state.remote;
@@ -1378,13 +1504,23 @@ function mirrorRemote(data) {
   if (performance.now() - remoteCommandAt > REMOTE_SETTLE_MS * 2) state.paused = !data.is_playing;
   state.position = data.progress_ms ?? 0;
   lastSync = performance.now();
+  followRemoteEnd();
   notify();
+}
+
+// Fin de titre proche : relu juste après, pour afficher le suivant sans attendre le prochain sondage.
+function followRemoteEnd() {
+  clearTimeout(remoteEndTimer);
+  const left = state.duration - state.position;
+  if (state.paused || document.hidden || left <= 0 || left > REMOTE_POLL_MS) return;
+  remoteEndTimer = setTimeout(followRemote, left + REMOTE_SETTLE_MS);
 }
 
 // L'autre appareil s'est arrêté : son dernier titre reste affiché, prêt à reprendre ici.
 function leaveRemote() {
   if (!state.remote) return;
   state.remote = null;
+  clearTimeout(remoteEndTimer);
   clearTimeout(remoteVolumeTimer);
   remoteVolumeTimer = null;
   state.volume = readStoredVolume();
@@ -1397,6 +1533,8 @@ function leaveRemote() {
 }
 
 let lastRemotePoll = 0;
+// Dernière vraie réponse : une demande partie mais sans retour ne prouve pas que rien ne joue ailleurs.
+let lastRemoteAnswer = -Infinity;
 let remoteQuietSince = performance.now();
 
 function remotePollGap() {
@@ -1419,6 +1557,7 @@ export async function followRemote() {
     log(`lecture distante illisible (${error.status ?? error.name})`);
     return;
   }
+  lastRemoteAnswer = performance.now();
   if (turn !== remoteTurn || playsHere() || performance.now() < remoteHoldUntil) return;
   const device = data?.device;
   const elsewhere = Boolean(device) && (!device.id || device.id !== state.deviceId);
@@ -1429,6 +1568,25 @@ export async function followRemote() {
     leaveRemote();
     remoteQuietSince = performance.now();
   }
+}
+
+// Avant de reprendre l'ancien titre d'ici : si un autre appareil joue, c'est sa lecture qui s'affiche, et rien ne la coupe.
+async function playingElsewhere() {
+  if (performance.now() - lastRemoteAnswer < REMOTE_FRESH_MS) return false;
+  const turn = playTurn;
+  let data;
+  try {
+    data = await Promise.race([get('/v1/me/player'), sleep(REMOTE_CHECK_MS)]);
+  } catch (error) {
+    log(`lecture distante illisible (${error.status ?? error.name})`);
+    return false;
+  }
+  const device = data?.device;
+  if (turn !== playTurn || !data?.is_playing || !device || device.id === state.deviceId || !TRACK_URI_PATTERN.test(data.item?.uri ?? '')) return false;
+  lastRemotePoll = performance.now();
+  mirrorRemote(data);
+  log('reprise : ignorée, un autre appareil joue déjà');
+  return true;
 }
 
 async function remoteCommand(send) {
@@ -1472,13 +1630,14 @@ export function onPlayRequest(listener) {
 const STATUS_RATE_LIMITED = 429;
 const STATUS_SERVER_ERROR = 500;
 
-// Spotify bloque l'app ou ne joint plus son lecteur : SB'Music prend le relais, s'il est relié et autorisé.
+// Spotify bloque l'app ou ne joint plus son lecteur : Crossfade prend le relais, s'il est relié et autorisé.
 function backupWorthy(error) {
   const status = Number(error?.status);
   return !status || status === STATUS_RATE_LIMITED || status >= STATUS_SERVER_ERROR || error?.message === RECONNECT_FAILED;
 }
 
 async function spotifyBlocked() {
+  if (performance.now() < licenseDownUntil) return true;
   const usage = await request('api_usage').catch(() => null);
   return Boolean(usage?.blockedSeconds);
 }
@@ -1488,8 +1647,11 @@ function visibleUris() {
   return [...new Set([...document.querySelectorAll('.track[data-uri]')].map((row) => row.dataset.uri))];
 }
 
-// Lecture de secours fournie par un plugin (SB'Music) : sans plugin, Spotify reste seul et rien ne change.
+// Lecture de secours fournie par un plugin (Crossfade) : sans plugin, Spotify reste seul et rien ne change.
 let fallback = null;
+// Titre en cours de chargement sur le secours (`turn` nul : aucun), et vrai s'il n'y existe pas.
+const backupLoad = { turn: null, uri: null, missing: false };
+const backupHolds = () => state.backup || backupLoad.turn !== null;
 
 const fallbackCall = (method, ...args) => (fallback && typeof fallback[method] === 'function' ? fallback[method](...args) : undefined);
 
@@ -1517,32 +1679,88 @@ async function backupAvailable() {
 }
 
 async function startBackup({ uris, offsetUri, offsetIndex, positionMs }) {
-  if (!(await backupAvailable())) return false;
+  if (!fallback) return false;
   let list = uris ?? visibleUris();
   let index = offsetUri ? list.indexOf(offsetUri) : offsetIndex ?? 0;
   if (offsetUri && index < 0) {
     list = [offsetUri];
     index = 0;
   }
-  fallbackCall('setVolume', toGain(state.volume));
+  const turn = playTurn;
+  Object.assign(backupLoad, { turn, uri: offsetUri, missing: false });
+  try {
+    if (!(await backupAvailable())) return false;
+    return await loadBackup(turn, list, index, positionMs ?? 0);
+  } finally {
+    if (backupLoad.turn === turn) {
+      backupLoad.turn = null;
+      state.starting = false;
+      notify();
+    }
+  }
+}
+
+async function loadBackup(turn, list, index, position) {
+  bypassSource(true);
+  syncBackupVolume();
+  fallbackState = null;
   if (sdkPlayer && lastSdk && !lastSdk.paused) sdkPlayer.pause().catch(() => {});
-  const started = await fallback.play(list, index, positionMs ?? 0);
+  let started = await fallback.play(list, index, position);
+  // Le premier chargement peut être coupé avant la fin du téléchargement : le second trouve le titre déjà gardé.
+  if (!started && turn === playTurn && !backupLoad.missing && (await backupAvailable())) started = await fallback.play(list, index, position);
+  // Un autre titre a été lancé pendant le chargement : c'est lui qui compte, celui-ci ne doit plus rien envoyer.
+  if (turn !== playTurn) {
+    if (started && !state.backup && backupLoad.turn === turn && !(await spotifyBlocked())) {
+      fallbackCall('stop');
+      bypassSource(false);
+    }
+    return true;
+  }
   if (started) {
     state.backup = true;
     state.pending = false;
+    // Le secours a annoncé son titre avant d'être actif : cette annonce est reprise maintenant.
+    if (fallbackState) applyFallbackState(fallbackState);
     log('lecture de secours lancée');
+  } else {
+    leaveBackup();
+    bypassSource(false);
   }
   return started;
+}
+
+// Un bouton pressé pendant le chargement s'adresse déjà au secours, pas au lecteur de Spotify.
+function claimBackup() {
+  if (backupLoad.turn === null) return;
+  playTurn += 1;
+  backupLoad.turn = null;
+  state.backup = true;
+  state.pending = false;
+  state.starting = false;
 }
 
 function leaveBackup() {
   if (!state.backup) return;
   state.backup = false;
   fallbackCall('stop');
+  bypassSource(false);
 }
 
-function applyFallbackState({ track, paused, position, duration }) {
-  if (!state.backup) return;
+let fallbackState = null;
+
+function applyFallbackState(update) {
+  fallbackState = update;
+  if (backupLoad.turn !== null && backupLoad.uri && update.track && update.track.uri !== backupLoad.uri) {
+    // Le titre choisi n'existe pas sur le secours, qui passe au suivant : mieux vaut s'arrêter que jouer autre chose.
+    if (!backupLoad.missing) log('secours : titre choisi introuvable');
+    backupLoad.missing = true;
+    fallbackState = null;
+    fallbackCall('stop');
+    return;
+  }
+  if (!backupHolds()) return;
+  const { track, paused, position, duration } = update;
+  if (!state.backup) state.starting = true;
   state.track = track && { uri: track.uri, linkedUri: null, name: track.name, artists: track.artists, album: track.album };
   state.nextTrack = null;
   state.paused = paused;
@@ -1574,6 +1792,7 @@ async function startPlay({ contextUri = null, uris = null, offsetUri = null, off
   }
   for (const listener of playRequests) listener(contextUri);
   playAskedAt = performance.now();
+  resetRefusals();
   mix.skipRequested = true;
   // Un titre lancé pendant une lecture éclair l'emporte : elle ne restaurera pas l'ancien.
   peek.overridden = peek.active;
@@ -1963,6 +2182,7 @@ function startPending() {
     state.starting = true;
     notify();
     try {
+      if (await playingElsewhere()) return;
       await resumePending();
       await confirmStart();
       log(`reprise : ${Math.round(performance.now() - asked)} ms entre la demande et la lecture`);
@@ -1978,6 +2198,7 @@ function startPending() {
 // Suivant ou précédent sur le titre repris de la dernière session : la lecture repart dans sa playlist, puis saute.
 async function skipPending(skip) {
   await startPending();
+  if (state.remote) return;
   const deadline = performance.now() + RESUME_SKIP_TIMEOUT_MS;
   while (state.pending && performance.now() < deadline) await sleep(RECONNECT_POLL_MS);
   if (!state.pending) await skip();
@@ -2052,7 +2273,8 @@ export async function toggle() {
     await remoteToggle();
     return;
   }
-  if (state.backup) {
+  if (backupHolds()) {
+    claimBackup();
     await fallbackCall('toggle');
     return;
   }
@@ -2114,7 +2336,8 @@ export function wentBack() {
 export async function next() {
   if (warm.active) await warm.done;
   if (peek.active) return;
-  if (state.backup) {
+  if (backupHolds()) {
+    claimBackup();
     await fallbackCall('next');
     return;
   }
@@ -2147,7 +2370,8 @@ export async function previous() {
   if (state.track && !state.pending && currentPosition() >= PREVIOUS_RESTART_MS && (!state.backup || typeof fallback?.seek === 'function')) {
     return seek(0);
   }
-  if (state.backup) {
+  if (backupHolds()) {
+    claimBackup();
     await fallbackCall('previous');
     return;
   }
@@ -2202,7 +2426,7 @@ export async function setVolume(volume) {
   localStorage.setItem(VOLUME_STORAGE_KEY, String(state.volume));
   notify();
   if (mix.fade < 1) cancelFade();
-  fallbackCall('setVolume', toGain(state.volume));
+  syncBackupVolume();
   if (mix.muted) return;
   mix.sentGain = toGain(state.volume);
   if (sdkPlayer) await sdkVolume(mix.sentGain);

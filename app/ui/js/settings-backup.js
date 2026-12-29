@@ -5,7 +5,7 @@ import { el } from './dom.js';
 // ni jeton, ni compte ListenBrainz, ni cache, ni historique d'écoute.
 const KEYS = [
   'spotirust.fx', 'spotirust.fx-quick', 'spotirust.mixes', 'spotirust.eq-presets', 'spotirust.mix', 'spotirust.mix.fade',
-  'spotirust.crossfade', 'spotirust.crossfade.length', 'spotirust-output-eq', 'spotirust-output-pause', 'spotirust-media-pause',
+  'spotirust.crossfade', 'spotirust.crossfade.length', 'spotirust-output-eq', 'spotirust-output-pause-2', 'spotirust-media-pause-2',
   'spotirust-smart-shuffle', 'spotirust.theme', 'spotirust.stage', 'spotirust.toast', 'spotirust.haptics', 'spotirust.shortcuts',
   'spotirust.desk', 'spotirust.sidepanel', 'spotirust.thumbStyles', 'spotirust.playlistSort', 'spotirust.folders',
   'spotirust.sidebarPins', 'spotirust.sidebarOrder', 'spotirust.likedPin', 'spotirust.pinned', 'spotirust-excluded',

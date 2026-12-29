@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use wasmi::{CompilationMode, Config, Engine as WasmEngine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmi::{CompilationMode, Config, Engine as WasmEngine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 /// Version de l'interface attendue des plugins (`spotirust_abi`).
 pub const PLUGIN_ABI: i32 = 1;
@@ -14,6 +14,10 @@ const BLOCK_LIMIT: usize = 256;
 /// Instructions permises par bloc : de quoi faire un effet très chargé, pas assez pour figer le son sur une boucle sans fin.
 const FUEL_PER_BLOCK: u64 = 40_000_000;
 const DESCRIBE_LIMIT: usize = 64 * 1024;
+/// Mémoire permise à un plugin : sans plafond, un seul pourrait réclamer 4 Go et étouffer la machine.
+const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+const TABLE_LIMIT: usize = 100_000;
+const TABLES_LIMIT: usize = 8;
 /// Un plugin qui sort des valeurs folles est ramené à cette amplitude plutôt que d'abîmer les oreilles.
 const SAMPLE_LIMIT: f32 = 4.0;
 
@@ -72,9 +76,11 @@ impl CompiledEffect {
     }
 
     fn instantiate(&self, sample_rate: f32) -> Result<Running, PluginError> {
-        let mut store = Store::new(&self.engine, ());
+        let limits = StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).table_elements(TABLE_LIMIT).memories(1).tables(TABLES_LIMIT).instances(1).build();
+        let mut store = Store::new(&self.engine, limits);
+        store.limiter(|limits| limits);
         store.set_fuel(FUEL_PER_BLOCK).map_err(fail("carburant"))?;
-        let linker = Linker::<()>::new(&self.engine);
+        let linker = Linker::<StoreLimits>::new(&self.engine);
         let instance = linker.instantiate_and_start(&mut store, &self.module).map_err(fail("instanciation"))?;
         let memory = instance.get_memory(&store, "memory").ok_or_else(|| PluginError("le plugin n'exporte pas sa mémoire".into()))?;
         let func = |name: &str| PluginError(format!("export « {name} » absent : le plugin n'a pas été construit avec export_effect!"));
@@ -83,9 +89,9 @@ impl CompiledEffect {
         let buffer_at = instance.get_typed_func::<(), i32>(&store, "spotirust_buffer").map_err(|_| func("spotirust_buffer"))?;
         let outputs_at = instance.get_typed_func::<(), i32>(&store, "spotirust_outputs").ok();
         let mut running = Running { store, instance, memory, process, set, buffer: 0, outputs: None };
-        running.buffer = buffer_at.call(&mut running.store, ()).map_err(fail("tampon"))? as usize;
+        running.buffer = buffer_at.call(&mut running.store, ()).map_err(fail("tampon"))? as u32 as usize;
         if let Some(outputs_at) = outputs_at {
-            running.outputs = Some(outputs_at.call(&mut running.store, ()).map_err(fail("sorties"))? as usize);
+            running.outputs = Some(outputs_at.call(&mut running.store, ()).map_err(fail("sorties"))? as u32 as usize);
         }
         running.prepare(sample_rate)?;
         Ok(running)
@@ -103,7 +109,7 @@ fn count_outputs(description: &str) -> usize {
 }
 
 struct Running {
-    store: Store<()>,
+    store: Store<StoreLimits>,
     instance: Instance,
     memory: Memory,
     process: TypedFunc<i32, ()>,
@@ -156,7 +162,6 @@ impl Running {
     }
 
     fn set(&mut self, index: usize, value: f32) -> Result<(), PluginError> {
-        self.refuel();
         self.set.call(&mut self.store, (index as i32, value)).map_err(fail("spotirust_set"))
     }
 
@@ -256,6 +261,8 @@ impl Slot {
         let generation = self.values.generation.load(Ordering::Acquire);
         if generation != self.seen {
             self.seen = generation;
+            // Un seul plein pour tous les réglages : un plugin qui en déclare des milliers ne peut pas figer le son.
+            self.running.refuel();
             for index in 0..self.applied.len() {
                 let Some(value) = self.values.get(index) else { break };
                 if value.to_bits() != self.applied[index].to_bits() {
@@ -452,6 +459,32 @@ mod tests {
             rack.frame([0.1, 0.1], &shared);
         }
         assert_eq!(values.outputs(), vec![0.75, PLUGIN_BLOCK as f32]);
+    }
+
+    #[test]
+    fn a_plugin_cannot_hoard_memory() {
+        // 1 025 pages de 64 Ko : juste au-dessus du plafond, dès le départ puis en cours de route.
+        let greedy = HALF.replace("(memory (export \"memory\") 1)", "(memory (export \"memory\") 1025)");
+        assert!(CompiledEffect::compile(&wat::parse_str(&greedy).expect("module de test")).is_err());
+        let growing = HALF.replace(
+            "(func (export \"spotirust_prepare\") (param f32))",
+            "(func (export \"spotirust_prepare\") (param f32) (if (i32.ne (memory.grow (i32.const 1024)) (i32.const -1)) (then unreachable)))",
+        );
+        assert!(CompiledEffect::compile(&wat::parse_str(&growing).expect("module de test")).is_ok());
+    }
+
+    #[test]
+    fn a_wild_buffer_address_is_refused_without_a_crash() {
+        let wild = HALF.replace("(func (export \"spotirust_buffer\") (result i32) i32.const 0)", "(func (export \"spotirust_buffer\") (result i32) i32.const -4)");
+        let effect = Arc::new(CompiledEffect::compile(&wat::parse_str(&wild).expect("module de test")).expect("compilation"));
+        let shared = PluginShared::default();
+        shared.replace(vec![PluginSpec { id: "hors-piste".into(), effect, values: PluginValues::new(&[1.0]) }], 48_000.0);
+        let mut rack = Rack::new(Vec::new());
+        rack.adopt(&shared);
+        for _ in 0..PLUGIN_BLOCK * 2 {
+            rack.frame([0.25, 0.25], &shared);
+        }
+        assert_eq!(shared.take_failures().len(), 1);
     }
 
     #[test]

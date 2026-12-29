@@ -13,6 +13,9 @@
 | `effect` | non | Chemin du `.wasm`, relatif au dossier (`effect.wasm`). |
 | `script` | non | Chemin du module JavaScript (`plugin.js`). |
 | `style` | non | Chemin d'une feuille CSS (`style.css`). |
+| `icon` | non | Icône carrée (`icon.svg`), affichée à côté du nom. 64 Ko au plus pour la Boutique. |
+| `image` | non | Image 16:9 (`cover.svg`), en haut de la carte de la Boutique. 512 Ko au plus. |
+| `platforms` | non | Où le plugin marche : `["desktop", "mobile"]`, `["desktop"]` (PC seulement) ou `["mobile"]` (iPhone et Android). Sans le champ : partout. La Boutique l'affiche et n'installe pas sur PC un plugin mobile seulement. |
 
 Un plugin a au moins un `effect` ou un `script`. Le fichier fait 64 Ko au plus.
 

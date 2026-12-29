@@ -2,6 +2,7 @@ import { request, log } from './bridge.js';
 import { el } from './dom.js';
 import { icon } from './icons.js';
 import * as player from './player.js';
+import { withoutCredits } from './lyrics-credits.js';
 
 const CACHE_LIMIT = 40;
 const LINE_LIMIT = 600;
@@ -16,6 +17,11 @@ const TIMESTAMP = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 // Certaines paroles portent un horodatage par mot, entre chevrons ; sinon le rythme des mots est estimé.
 const WORD_STAMP = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/;
 const WORD_STAMPS = new RegExp(WORD_STAMP.source, 'g');
+const CJK = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+// Sans espaces dans la source, ces signes se collent quand même au mot qui précède.
+const CLOSING = /^[,.…)’']/;
+const CLOSING_GAP = /\s+(?=[,.…)’'])/g;
+const SPACED_RATIO = 0.15;
 const WORD_PADDING = 2;
 const SECONDS_PER_WEIGHT = 0.085;
 const MIN_LINE_SECONDS = 1.2;
@@ -54,20 +60,28 @@ function remember(uri, result) {
   if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
 }
 
-function parseSynced(text) {
+// Mot par mot, la plupart des sources gardent leurs espaces (« Gimme|, |gimme ») ; quelques-unes les perdent tous.
+function keepsSpaces(text) {
+  const stamps = text.match(WORD_STAMPS)?.length ?? 0;
+  const spaces = text.replace(TIMESTAMP, '').replace(WORD_STAMPS, '').match(/ /g)?.length ?? 0;
+  return CJK.test(text) || spaces >= stamps * SPACED_RATIO;
+}
+
+export function parseSynced(text) {
   const lines = [];
+  const spaced = keepsSpaces(text);
   for (const raw of text.split('\n')) {
     const stamps = [...raw.matchAll(TIMESTAMP)];
     if (stamps.length === 0) continue;
     const body = raw.replace(TIMESTAMP, '').trim().slice(0, LINE_TEXT_LIMIT);
-    const words = body.replace(WORD_STAMPS, ' ').replace(/\s+/g, ' ').trim();
+    const words = (spaced ? body.replace(WORD_STAMPS, '') : body.replace(WORD_STAMPS, ' ').replace(CLOSING_GAP, '')).replace(/\s+/g, ' ').trim();
     for (const [, minutes, seconds, fraction = '0'] of stamps) {
       lines.push({ time: toSeconds(minutes, seconds, fraction), text: words, body });
     }
   }
   const sorted = lines.sort((first, second) => first.time - second.time).slice(0, LINE_LIMIT);
   sorted.forEach((line, index) => {
-    line.words = timedWords(line, sorted[index + 1]?.time ?? line.time + LAST_LINE_SECONDS);
+    line.words = timedWords(line, sorted[index + 1]?.time ?? line.time + LAST_LINE_SECONDS, spaced);
   });
   return sorted;
 }
@@ -86,7 +100,23 @@ function spread(words, from, to) {
   });
 }
 
-function timedWords(line, nextTime) {
+// Recolle les morceaux d'un même mot (« Gimme » et « , »), qui sinon pourraient aussi se séparer en fin de ligne.
+// Les idéogrammes restent un par un : collés, toute la ligne ne ferait qu'un seul mot.
+function joinPieces(words) {
+  const joined = [];
+  for (const word of words) {
+    const previous = joined.at(-1);
+    if (previous && word.glued && !(CJK.test(previous.text.at(-1)) && CJK.test(word.text[0]))) {
+      previous.text += word.text;
+      previous.end = word.end;
+    } else {
+      joined.push(word);
+    }
+  }
+  return joined;
+}
+
+function timedWords(line, nextTime, spaced) {
   const gap = Math.max(nextTime - line.time, 0);
   const pieces = line.body.split(WORD_STAMPS);
   if (pieces.length === 1) {
@@ -96,24 +126,32 @@ function timedWords(line, nextTime) {
     return spread(words, line.time, line.time + sung);
   }
   // split avec groupes capturants : texte, minutes, secondes, fraction, texte, …
-  const passages = [{ time: line.time, words: pieces[0].split(/\s+/).filter(Boolean) }];
+  const passages = [{ time: line.time, raw: pieces[0], words: pieces[0].split(/\s+/).filter(Boolean) }];
   for (let index = 1; index < pieces.length; index += 4) {
-    passages.push({ time: toSeconds(pieces[index], pieces[index + 1], pieces[index + 2]), words: pieces[index + 3].split(/\s+/).filter(Boolean) });
+    passages.push({ time: toSeconds(pieces[index], pieces[index + 1], pieces[index + 2]), raw: pieces[index + 3], words: pieces[index + 3].split(/\s+/).filter(Boolean) });
   }
-  return passages.flatMap((passage, index) => spread(passage.words, passage.time, passages[index + 1]?.time ?? nextTime));
+  let open = false;
+  return joinPieces(passages.flatMap((passage, index) => {
+    const words = spread(passage.words, passage.time, passages[index + 1]?.time ?? nextTime);
+    if (words.length) words[0].glued = open && !/^\s/.test(passage.raw) && (spaced || CLOSING.test(passage.raw));
+    if (passage.raw) open = !/\s$/.test(passage.raw);
+    return words;
+  }));
 }
 
 function parsePlain(text) {
   return text.split('\n').map((line) => line.trim().slice(0, LINE_TEXT_LIMIT)).slice(0, LINE_LIMIT);
 }
 
-function interpret(reply) {
+function interpret(reply, track) {
   if (reply?.status === 'none') return { kind: 'none' };
   if (reply?.status !== 'ok') return { kind: 'error' };
   const source = typeof reply.source === 'string' ? reply.source : null;
-  const synced = typeof reply.synced === 'string' ? parseSynced(reply.synced) : [];
-  if (synced.length) return { kind: 'synced', lines: synced, source };
-  if (typeof reply.plain === 'string') return { kind: 'plain', lines: parsePlain(reply.plain), source };
+  const synced = typeof reply.synced === 'string' ? withoutCredits(parseSynced(reply.synced), track) : [];
+  if (synced.some((line) => line.text)) return { kind: 'synced', lines: synced, source };
+  const plain = typeof reply.plain === 'string' ? withoutCredits(parsePlain(reply.plain).map((text) => ({ text })), track).map((line) => line.text) : [];
+  while (plain.length && !plain[0]) plain.shift();
+  if (plain.length) return { kind: 'plain', lines: plain, source };
   return { kind: reply.instrumental === true ? 'instrumental' : 'none' };
 }
 
@@ -124,7 +162,7 @@ async function fetchLyrics(track, durationMs) {
     album: String(track.album?.name ?? ''),
     duration: durationMs / 1000,
   });
-  const result = interpret(reply);
+  const result = interpret(reply, track);
   log(`paroles : ${result.kind}${result.lines ? `, ${result.lines.length} lignes` : ''}`);
   if (result.kind !== 'error') remember(track.uri, result);
   return result;
@@ -291,7 +329,7 @@ export function createLyricsPane({ getScroller, isLive = () => true, compact = f
 
   function syncedRow(line) {
     const gap = line.text === '';
-    const content = gap ? [] : line.words.flatMap((word, index) => [index ? ' ' : null, el('span', { class: 'lyrics-word', text: word.text })]).filter(Boolean);
+    const content = gap ? [] : line.words.flatMap((word, index) => [index && !word.glued ? ' ' : null, el('span', { class: 'lyrics-word', text: word.text })]).filter(Boolean);
     return el('button', {
       class: gap ? 'lyrics-line is-gap' : 'lyrics-line',
       ...(gap ? { text: TEXTS.gap } : {}),

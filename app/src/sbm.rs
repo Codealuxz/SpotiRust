@@ -1,4 +1,4 @@
-//! SB'Music : catalogue de secours quand l'API Spotify ne répond plus. Connexion facultative, depuis les réglages.
+//! Crossfade (l'ancien SB'Music, d'où les noms en « sbm ») : catalogue de secours quand l'API Spotify ne répond plus. Connexion facultative, depuis les réglages.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -17,9 +17,11 @@ use tiny_http::{Header, Request, Response};
 
 use crate::{paths, secrets};
 
-const AUTHORIZE_URL: &str = "https://sb-music.com/oauth/authorize";
-const TOKEN_URL: &str = "https://sb-music.com/oauth/token";
-const API_URL: &str = "https://sb-music.com/api/v1";
+const AUTHORIZE_URL: &str = "https://cf-music.fr/oauth/authorize";
+const TOKEN_URL: &str = "https://cf-music.fr/oauth/token";
+const API_URL: &str = "https://cf-music.fr/api/v1";
+/// App Crossfade publique fournie avec le build, sans secret : l'utilisateur n'a que son compte à connecter.
+const BUNDLED_CLIENT_ID: Option<&str> = option_env!("CROSSFADE_CLIENT_ID");
 pub const CALLBACK_PATH: &str = "/sbm-callback";
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/sbm-callback";
 pub const STREAM_PREFIX: &str = "/sbm/stream/";
@@ -29,11 +31,13 @@ const REFRESH_ACCOUNT: &str = "sbm-refresh-token";
 const SETTINGS_FILE: &str = "sbm.json";
 const STREAM_FOLDER: &str = "sbm-streams";
 const STREAM_CACHE_FILES: usize = 150;
-/// Limite annoncée par SB'Music.
+/// Limite annoncée par Crossfade.
 const RATE_REQUESTS: usize = 36;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+/// Réponse OAuth d'un jeton de rafraîchissement expiré ou révoqué : il ne marchera plus jamais.
+const DEAD_TOKEN: &str = "invalid_grant";
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(3600);
 const CLIENT_ID_LENGTH: usize = 32;
@@ -91,7 +95,7 @@ fn http() -> &'static reqwest::blocking::Client {
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("client HTTP SB'Music")
+            .expect("client HTTP Crossfade")
     })
 }
 
@@ -102,7 +106,7 @@ fn stream_http() -> &'static reqwest::blocking::Client {
             .timeout(STREAM_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
-            .expect("client HTTP des flux SB'Music")
+            .expect("client HTTP des flux Crossfade")
     })
 }
 
@@ -135,10 +139,23 @@ fn settings() -> Settings {
         .clone()
 }
 
+fn bundled_client_id() -> Option<&'static str> {
+    BUNDLED_CLIENT_ID.filter(|id| valid_client_id(id))
+}
+
+fn valid_client_id(id: &str) -> bool {
+    id.len() == CLIENT_ID_LENGTH && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// L'app personnelle si elle est renseignée, sinon celle du build.
+fn client_id() -> Option<String> {
+    settings().client_id.or_else(|| bundled_client_id().map(String::from))
+}
+
 fn save_settings(next: Settings) -> Result<(), String> {
     let path = settings_path().ok_or("dossier des réglages introuvable")?;
     let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-    paths::write_private(&path, &bytes).map_err(|e| format!("réglages SB'Music non enregistrés : {e}"))?;
+    paths::write_private(&path, &bytes).map_err(|e| format!("réglages Crossfade non enregistrés : {e}"))?;
     *lock(&SETTINGS) = Some(next);
     Ok(())
 }
@@ -156,6 +173,7 @@ pub fn state() -> Value {
     let settings = settings();
     json!({
         "clientId": settings.client_id,
+        "bundledApp": bundled_client_id().is_some(),
         "hasSecret": secrets::load(SECRET_ACCOUNT).is_some(),
         "connected": session().refresh.is_some(),
         "backup": settings.backup,
@@ -164,9 +182,11 @@ pub fn state() -> Value {
     })
 }
 
+/// Relie une app personnelle ; un Client ID vide revient à l'app du build.
 pub fn set_app(client_id: &str, secret: Option<&str>) -> Result<Value, String> {
     let client_id = client_id.trim().to_ascii_lowercase();
-    if client_id.len() != CLIENT_ID_LENGTH || !client_id.chars().all(|c| c.is_ascii_hexdigit()) {
+    let bundled = client_id.is_empty() && bundled_client_id().is_some();
+    if !bundled && !valid_client_id(&client_id) {
         return Err("Client ID invalide : 32 caractères hexadécimaux".to_string());
     }
     let secret = secret.map(str::trim).filter(|secret| !secret.is_empty());
@@ -176,12 +196,15 @@ pub fn set_app(client_id: &str, secret: Option<&str>) -> Result<Value, String> {
         return Err("Client secret invalide".to_string());
     }
     let mut next = settings();
-    if next.client_id.as_deref() != Some(client_id.as_str()) {
+    let client_id = (!bundled).then_some(client_id);
+    // Une session et un secret n'ont de valeur que pour l'app qui les a donnés.
+    if next.client_id != client_id {
         logout();
+        secrets::forget(SECRET_ACCOUNT);
     }
-    next.client_id = Some(client_id);
+    next.client_id = client_id;
     save_settings(next)?;
-    if let Some(secret) = secret {
+    if let Some(secret) = secret.filter(|_| !bundled) {
         secrets::save(SECRET_ACCOUNT, secret);
     }
     Ok(state())
@@ -195,7 +218,7 @@ pub fn set_backup(enabled: bool) -> Result<Value, String> {
 }
 
 pub fn begin_login() -> Result<(), String> {
-    let client_id = settings().client_id.ok_or("ajoute d’abord le Client ID SB'Music")?;
+    let client_id = client_id().ok_or("ajoute d’abord le Client ID Crossfade")?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let csrf = CsrfToken::new_random();
     let mut url = Url::parse(AUTHORIZE_URL).map_err(|e| e.to_string())?;
@@ -220,8 +243,8 @@ struct Token {
 }
 
 fn post_token(fields: &[(&str, &str)]) -> Result<Token, String> {
-    let client_id = settings().client_id.ok_or("Client ID SB'Music absent")?;
-    let secret = secrets::load(SECRET_ACCOUNT);
+    let client_id = client_id().ok_or("Client ID Crossfade absent")?;
+    let secret = settings().client_id.and_then(|_| secrets::load(SECRET_ACCOUNT));
     let mut form = form_urlencoded::Serializer::new(String::new());
     for (key, value) in fields {
         form.append_pair(key, value);
@@ -235,14 +258,14 @@ fn post_token(fields: &[(&str, &str)]) -> Result<Token, String> {
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(form.finish())
         .send()
-        .map_err(|e| format!("SB'Music injoignable : {e}"))?;
+        .map_err(|e| format!("Crossfade injoignable : {e}"))?;
     let status = response.status();
     let body = response.text().map_err(|e| e.to_string())?;
     if !status.is_success() {
         let reason = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_default();
-        return Err(format!("jeton SB'Music refusé ({} {reason})", status.as_u16()));
+        return Err(format!("jeton Crossfade refusé ({} {reason})", status.as_u16()));
     }
-    serde_json::from_str(&body).map_err(|e| format!("réponse SB'Music illisible : {e}"))
+    serde_json::from_str(&body).map_err(|e| format!("réponse Crossfade illisible : {e}"))
 }
 
 fn keep(session: &mut Session, token: Token) {
@@ -255,7 +278,7 @@ fn keep(session: &mut Session, token: Token) {
 }
 
 pub fn finish_login(code: &str, state: &str) -> Result<(), String> {
-    let pending = session().pending.take().ok_or("aucune connexion SB'Music en attente")?;
+    let pending = session().pending.take().ok_or("aucune connexion Crossfade en attente")?;
     if state != pending.state {
         return Err("paramètre state inattendu".to_string());
     }
@@ -266,7 +289,7 @@ pub fn finish_login(code: &str, state: &str) -> Result<(), String> {
         ("code_verifier", &pending.verifier),
     ])?;
     if token.refresh_token.is_none() {
-        return Err("SB'Music n'a pas renvoyé de jeton de rafraîchissement".to_string());
+        return Err("Crossfade n'a pas renvoyé de jeton de rafraîchissement".to_string());
     }
     keep(&mut session(), token);
     Ok(())
@@ -289,8 +312,14 @@ fn access_token(force: bool) -> Result<String, String> {
     {
         return Ok(token.clone());
     }
-    let refresh = session.refresh.clone().ok_or("SB'Music n'est pas connecté")?;
-    let token = post_token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])?;
+    let refresh = session.refresh.clone().ok_or("Crossfade n'est pas connecté")?;
+    let token = post_token(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)]).inspect_err(|error| {
+        if error.contains(DEAD_TOKEN) {
+            session.access = None;
+            session.refresh = None;
+            secrets::forget(REFRESH_ACCOUNT);
+        }
+    })?;
     keep(&mut session, token);
     session.access.as_ref().map(|(token, _)| token.clone()).ok_or_else(|| "jeton absent".to_string())
 }
@@ -322,17 +351,17 @@ fn get(path: &str) -> Result<Value, String> {
             .get(format!("{API_URL}{path}"))
             .bearer_auth(token)
             .send()
-            .map_err(|e| format!("SB'Music injoignable : {e}"))?;
+            .map_err(|e| format!("Crossfade injoignable : {e}"))?;
         let status = response.status().as_u16();
         if status == 401 && !force {
             force = true;
             continue;
         }
         if status != 200 {
-            return Err(format!("SB'Music a refusé la requête ({status})"));
+            return Err(format!("Crossfade a refusé la requête ({status})"));
         }
         let text = response.text().map_err(|e| e.to_string())?;
-        return serde_json::from_str(&text).map_err(|e| format!("réponse SB'Music illisible : {e}"));
+        return serde_json::from_str(&text).map_err(|e| format!("réponse Crossfade illisible : {e}"));
     }
 }
 
@@ -362,16 +391,17 @@ pub fn export() -> Value {
     };
     let session = session();
     let (Some(refresh), Some((_, expiry))) = (session.refresh.clone(), session.access.as_ref()) else {
-        return json!({ "error": "SB'Music n'est pas connecté" });
+        return json!({ "error": "Crossfade n'est pas connecté" });
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let expires_at = (now + expiry.saturating_duration_since(Instant::now())).as_millis() as u64;
     let mut sbm = json!({ "accessToken": access, "refreshToken": refresh, "expiresAt": expires_at });
-    if let Some(client_id) = settings().client_id {
+    let own_app = settings().client_id.is_some();
+    if let Some(client_id) = client_id() {
         sbm["clientId"] = json!(client_id);
     }
     let mut payload = json!({ "sbm": sbm });
-    if let Some(secret) = secrets::load(SECRET_ACCOUNT) {
+    if own_app && let Some(secret) = secrets::load(SECRET_ACCOUNT) {
         payload["sbmSecret"] = json!(secret);
     }
     payload
@@ -413,21 +443,21 @@ fn download(id: &str, path: &std::path::Path) -> Result<(), String> {
             .get(format!("{API_URL}/streams/{id}"))
             .bearer_auth(token)
             .send()
-            .map_err(|e| format!("flux SB'Music injoignable : {e}"))?;
+            .map_err(|e| format!("flux Crossfade injoignable : {e}"))?;
         let status = response.status().as_u16();
         if status == 401 && !force {
             force = true;
             continue;
         }
         if status != 200 {
-            return Err(format!("flux SB'Music refusé ({status})"));
+            return Err(format!("flux Crossfade refusé ({status})"));
         }
-        break response.bytes().map_err(|e| format!("flux SB'Music coupé : {e}"))?;
+        break response.bytes().map_err(|e| format!("flux Crossfade coupé : {e}"))?;
     };
     if bytes.is_empty() {
-        return Err("flux SB'Music vide".to_string());
+        return Err("flux Crossfade vide".to_string());
     }
-    paths::write_private(path, &bytes).map_err(|e| format!("flux SB'Music non gardé : {e}"))?;
+    paths::write_private(path, &bytes).map_err(|e| format!("flux Crossfade non gardé : {e}"))?;
     if let Some(folder) = path.parent() {
         prune(folder);
     }

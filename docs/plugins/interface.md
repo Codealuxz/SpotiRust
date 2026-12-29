@@ -45,7 +45,7 @@ export function activate(spotirust) {
 | `toggle()`, `next()`, `previous()` | Commandes de base. |
 | `seek(ms)` | Aller à une position. |
 | `setVolume(v)` | Volume de 0 à 1. |
-| `registerFallback(lecteur)` | Lecture de secours quand Spotify refuse de lancer un titre (blocage, erreur serveur, lecteur injoignable). `lecteur` fournit `play(uris, index, positionMs)` (promesse : vrai si la lecture part), et au choix `available()`, `stop()`, `toggle()`, `next()`, `previous()`, `seek(ms)`, `setVolume(gain)`, `onState(fn)` ; il appelle `fn({ track, paused, position, duration })` pour que la barre de lecture suive. Un seul à la fois. Le plugin **SB'Music en secours** en est l'exemple complet. |
+| `registerFallback(lecteur)` | Lecture de secours quand Spotify refuse de lancer un titre (blocage, erreur serveur, lecteur injoignable). `lecteur` fournit `play(uris, index, positionMs)` (promesse : vrai si la lecture part), et au choix `available()`, `stop()`, `toggle()`, `next()`, `previous()`, `seek(ms)`, `setVolume(gain)`, `onState(fn)` ; il appelle `fn({ track, paused, position, duration })` pour que la barre de lecture suive. Un seul à la fois. Le plugin **Crossfade en secours** en est l'exemple complet. |
 
 ### `spotify` : l'API Web de Spotify
 
@@ -99,6 +99,16 @@ spotirust.player.onTick(() => {
   spotirust.effect.set('cutoff', 400 + 3000 * (0.5 - 0.5 * Math.cos(phase * Math.PI * 2)));
 });
 ```
+
+### `trackpad` : le moteur du trackpad (Mac)
+
+| Membre | Description |
+|---|---|
+| `available()` | Promesse : vrai si un trackpad Force Touch est là. |
+| `play({ tones, ms, level })` | Joue ensemble jusqu'à 4 notes `[hz, force]` (40 à 4 000 Hz) pendant `ms` (1 000 au plus), à la force `level` (0 à 1). |
+| `follow(on)` | Joue en continu ce que publie l'effet du plugin : ses sorties doivent s'appeler `hz1`, `amp1`, `hz2`, `amp2`, `level` et `tick` (un compteur qui avance à chaque mesure : figé, le trackpad se tait). Coupé tout seul avec le plugin. La musique tactile laisse la place pendant ce temps. |
+
+La somme des forces est ramenée à 1 : le moteur n'est jamais poussé au-delà de sa force normale. Une ancienne version de SpotiRust n'a pas cet objet : teste `spotirust.trackpad`.
 
 ### `ui` : l'interface
 

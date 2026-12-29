@@ -16,6 +16,7 @@ use crate::paths;
 
 const FOLDER: &str = "plugins";
 const MANIFEST: &str = "plugin.json";
+const PLATFORMS: [&str; 2] = ["desktop", "mobile"];
 const STATE_FILE: &str = "plugins.json";
 const SCAN_EVERY: Duration = Duration::from_millis(1200);
 const MANIFEST_LIMIT: u64 = 64 * 1024;
@@ -53,6 +54,39 @@ struct Manifest {
     style: Option<String>,
     #[serde(default)]
     homepage: Option<String>,
+    /// Images du plugin, relatives à son dossier : pictogramme carré et grande image de la Boutique.
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    /// Où le plugin fonctionne (« desktop », « mobile ») ; sans le champ, partout.
+    #[serde(default)]
+    platforms: Option<Vec<String>>,
+}
+
+/// Compatibilité lue dans une fiche : toujours une liste, dans l'ordre. Un champ absent ou vide vaut « partout ».
+pub(crate) fn platforms(declared: &Value) -> Vec<&'static str> {
+    let listed = declared.as_array();
+    let kept: Vec<&'static str> = PLATFORMS.into_iter().filter(|name| listed.is_none_or(|list| list.iter().any(|entry| entry == name))).collect();
+    if kept.is_empty() { PLATFORMS.to_vec() } else { kept }
+}
+
+/// Notes publiées par l'effet d'un plugin activé, pour le trackpad.
+pub struct Voice {
+    pub tones: [[f32; 2]; 2],
+    pub level: f32,
+    pub tick: f32,
+}
+
+pub fn voice(id: &str) -> Option<Voice> {
+    let registry = lock();
+    if !registry.saved.get(id)?.enabled {
+        return None;
+    }
+    let effect = registry.entries.get(id)?.effect.as_ref()?;
+    let values = effect.values.outputs();
+    let read = |name: &str| effect.outputs.iter().position(|output| output["id"] == name).and_then(|index| values.get(index).copied());
+    Some(Voice { tones: [[read("hz1")?, read("amp1")?], [read("hz2")?, read("amp2")?]], level: read("level")?, tick: read("tick")? })
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -156,6 +190,11 @@ fn stamp(path: &Path) -> u128 {
         .map_or(0, |time| time.as_nanos())
 }
 
+/// Identifiant déclaré par le `plugin.json` d'un dossier.
+pub(crate) fn declared_id(folder: &Path) -> Result<String, String> {
+    read_manifest(folder).map(|manifest| manifest.id)
+}
+
 fn read_manifest(folder: &Path) -> Result<Manifest, String> {
     let path = folder.join(MANIFEST);
     let size = std::fs::metadata(&path).map_err(|_| "plugin.json absent".to_string())?.len();
@@ -173,7 +212,7 @@ fn read_manifest(folder: &Path) -> Result<Manifest, String> {
 fn fingerprint(folder: &Path, manifest: Option<&Manifest>) -> u128 {
     let mut total = stamp(&folder.join(MANIFEST));
     if let Some(manifest) = manifest {
-        for file in [&manifest.effect, &manifest.script, &manifest.style].into_iter().flatten() {
+        for file in [&manifest.effect, &manifest.script, &manifest.style, &manifest.icon, &manifest.image].into_iter().flatten() {
             total = total.wrapping_mul(31).wrapping_add(stamp(&folder.join(file)));
         }
     }
@@ -194,12 +233,17 @@ fn load_effect(folder: &Path, file: &str) -> Result<(Arc<CompiledEffect>, Vec<Va
     Ok((Arc::new(compiled), params, outputs))
 }
 
+/// `clamp` panique si le plugin déclare un minimum au-dessus du maximum : ici, le maximum l'emporte.
+fn bounded(value: f32, min: f32, max: f32) -> f32 {
+    value.max(min).min(max)
+}
+
 fn param_value(param: &Value, saved: Option<&Saved>) -> f32 {
     let id = param.get("id").and_then(Value::as_str).unwrap_or_default();
     let default = param.get("default").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let min = param.get("min").and_then(Value::as_f64).unwrap_or(f64::MIN) as f32;
     let max = param.get("max").and_then(Value::as_f64).unwrap_or(f64::MAX) as f32;
-    saved.and_then(|saved| saved.values.get(id)).copied().filter(|value| value.is_finite()).map_or(default, |value| value.clamp(min, max))
+    saved.and_then(|saved| saved.values.get(id)).copied().filter(|value| value.is_finite()).map_or(default, |value| bounded(value, min, max))
 }
 
 fn build_entry(folder: &Path, saved: &BTreeMap<String, Saved>, revision: u64) -> Result<Entry, (Option<Manifest>, String)> {
@@ -303,7 +347,11 @@ fn entry_json(entry: &Entry, saved: Option<&Saved>) -> Value {
         "revision": entry.revision,
         "script": url(&entry.manifest.script),
         "style": url(&entry.manifest.style),
+        "icon": url(&entry.manifest.icon),
+        "image": url(&entry.manifest.image),
+        "platforms": platforms(&json!(entry.manifest.platforms)),
         "folder": entry.folder.display().to_string(),
+        "fromStore": entry.folder.join(crate::boutique::MARKER).is_file(),
         "position": saved.and_then(|saved| saved.position),
         "effect": entry.effect.as_ref().map(|effect| json!({
             "params": effect.params,
@@ -373,7 +421,7 @@ pub fn set_param(id: &str, index: usize, value: f32) -> bool {
     let Some(param) = effect.params.get(index) else { return false };
     let min = param.get("min").and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let max = param.get("max").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-    let value = if value.is_finite() { value.clamp(min, max) } else { return false };
+    let value = if value.is_finite() { bounded(value, min, max) } else { return false };
     effect.values.set(index, value);
     let key = param.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     registry.saved.entry(id.to_string()).or_default().values.insert(key, value);
@@ -468,6 +516,13 @@ mod tests {
         assert!(!valid_id("../etc"));
         assert!(!valid_id("Majuscule"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn inverted_bounds_do_not_crash() {
+        let param = json!({ "id": "g", "min": 5, "max": 1, "default": 2 });
+        let saved = Saved { values: BTreeMap::from([("g".to_string(), 3.0)]), ..Saved::default() };
+        assert_eq!(param_value(&param, Some(&saved)), 1.0);
     }
 
     #[test]

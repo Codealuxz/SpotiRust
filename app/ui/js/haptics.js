@@ -14,7 +14,8 @@ export const MUSIC_DETAILS = [
   { id: 'beat', label: 'Rythme seul' },
 ];
 export const MUSIC_DELAY = { min: 0, max: 400, neutral: 0, step: 10 };
-const DEFAULTS = { enabled: true, sliders: true, strength: 'medium', music: false, musicDetail: 'full', musicDelay: MUSIC_DELAY.neutral };
+export const MUSIC_POWER = { min: 0.2, max: 2, neutral: 1, step: 0.05 };
+const DEFAULTS = { enabled: true, sliders: true, strength: 'medium', music: false, musicDetail: 'full', musicDelay: MUSIC_DELAY.neutral, musicPower: MUSIC_POWER.neutral };
 const PRESSABLE = 'button, [role="button"], [role="switch"], [role="tab"], [role="menuitem"], a[href]';
 const SLIDER = '.scale, [role="slider"], input[type="range"]';
 const MIN_GAP_MS = 16;
@@ -34,6 +35,7 @@ function sanitize(raw) {
     music: typeof stored.music === 'boolean' ? stored.music : DEFAULTS.music,
     musicDetail: MUSIC_DETAILS.some((entry) => entry.id === stored.musicDetail) ? stored.musicDetail : DEFAULTS.musicDetail,
     musicDelay: Number.isFinite(stored.musicDelay) ? Math.min(MUSIC_DELAY.max, Math.max(MUSIC_DELAY.min, Math.round(stored.musicDelay))) : DEFAULTS.musicDelay,
+    musicPower: Number.isFinite(stored.musicPower) ? Math.min(MUSIC_POWER.max, Math.max(MUSIC_POWER.min, stored.musicPower)) : DEFAULTS.musicPower,
     strength: HAPTIC_STRENGTHS.some((entry) => entry.id === stored.strength) ? stored.strength : DEFAULTS.strength,
   };
 }
@@ -57,7 +59,7 @@ export function writeHapticPrefs(patch) {
 
 function pushMusic() {
   const current = readHapticPrefs();
-  setMusicHaptics({ on: IS_MAC && current.music, full: current.musicDetail === 'full', delay: current.musicDelay });
+  setMusicHaptics({ on: IS_MAC && current.music, full: current.musicDetail === 'full', delay: current.musicDelay, power: current.musicPower });
 }
 
 function pulse(kind) {

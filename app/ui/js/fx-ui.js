@@ -7,16 +7,16 @@ import { outputEqEnabled, setOutputEq, knownOutputs, outputCurve, setOutputCurve
 import { autoUpdateEnabled, setAutoUpdate, checkForUpdate, installUpdate } from './update.js';
 import { accountSyncEnabled, setAccountSync } from './account-sync.js';
 import { exportSettings, importSettings } from './settings-backup.js';
-import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset, eqPresetCurve, NORMALIZE_LEVELS, getNormalize, setNormalize } from './fx.js';
+import { BAND_COUNTS, RANGES, EQ_PRESETS, PRESETS, subscribe, update, setBandGain, setBandCount, applyEqPreset, applyPreset, reset, generateMix, describe, setPlaying, retryAudio, onLevels, listMixes, canSaveMix, saveMix, overwriteMix, removeMix, applyMix, getKaraoke, onKaraoke, downloadKaraoke, getSettings, listEqPresets, canSaveEqPreset, saveEqPreset, removeEqPreset, eqPresetCurve, NORMALIZE_LEVELS, getNormalize, setNormalize, QUALITY_LEVELS, getQuality, setQuality, compareOriginal } from './fx.js';
 import { ACCENTS, BASES, CUSTOM_BASE, readTheme, writeTheme } from './theme.js';
 import { BACKDROPS, BACKDROP_COVER, TEXT_SIZES, STAGE_RANGES, readStagePrefs, writeStagePrefs, resetStagePrefs } from './stage-prefs.js';
 import { readToastPrefs, writeToastPrefs, previewToast } from './toast.js';
-import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, readHapticPrefs, writeHapticPrefs, previewHaptic } from './haptics.js';
+import { HAPTIC_STRENGTHS, MUSIC_DETAILS, MUSIC_DELAY, MUSIC_POWER, readHapticPrefs, writeHapticPrefs, previewHaptic } from './haptics.js';
 import { openDialog, openMenu, notify } from './menu.js';
 import { request, send } from './bridge.js';
 import { writeClipboard } from './actions.js';
 import { IS_LINUX, IS_MAC, THIS_DEVICE } from './platform.js';
-import { listPlugins, onPluginsChange, setPluginEnabled, setPluginParam, resetPluginParams, pluginsFolder, pluginSettingsPages, openPluginsSettings, setPluginOrder, storeList, storeInstall, storeRemove } from './plugins.js';
+import { listPlugins, onPluginsChange, setPluginEnabled, setPluginParam, resetPluginParams, pluginsFolder, pluginSettingsPages, openPluginsSettings, setPluginOrder, storeList, storeInstall, storeRemove, openPluginGuide, openPluginAuthor } from './plugins.js';
 import { listenbrainzState, askListenbrainzLink, logoutListenbrainz, readListenbrainzPrefs, writeListenbrainzPrefs, syncListenbrainz, forgetListenbrainzHistory, listenbrainzHistorySize, listenbrainzSyncedAt, problemText, lovedStats, listenbrainzRecommendations, openListenbrainzPlaylist } from './listenbrainz.js';
 import { readDeskPrefs, writeDeskPrefs, GLOBAL_SHORTCUTS, GLOBAL_PREFIX } from './desk.js';
 import { SHORTCUTS, FIXED_SHORTCUTS, comboOf, comboFor, keysOf, assign, clear as clearShortcut, resetAll, isCustom } from './shortcuts.js';
@@ -118,7 +118,7 @@ function signed(value) {
   return '0';
 }
 
-// « tag » : nom court repris dans le résumé d'un préréglage ; absent pour les réglages secondaires.
+// « tag » : nom court repris dans le résumé d'un préréglage ; absent pour les réglages secondaires.
 const KNOBS = {
   rate: { label: 'Vitesse', step: 0.01, format: formatRate, tag: '' },
   bass: { label: 'Graves', step: 0.5, format: formatDecibels, tag: 'graves' },
@@ -601,7 +601,7 @@ function equalizerSection() {
     mineButtons = list.map((preset) => {
       const apply = pressable('fx-chip fx-eq-chip', [document.createTextNode(preset.name)], () => applyEqPreset(preset.id));
       const remove = pressable('fx-eq-remove', [icon('close', 11)], async () => {
-        const confirmed = await openDialog({ title: `Supprimer « ${preset.name} » ?`, message: 'La courbe enregistrée disparaît. Les mix qui l’utilisent gardent leur propre copie.', confirmLabel: 'Supprimer', danger: true });
+        const confirmed = await openDialog({ title: `Supprimer « ${preset.name} » ?`, message: 'La courbe enregistrée disparaît. Les mix qui l’utilisent gardent leur propre copie.', confirmLabel: 'Supprimer', danger: true });
         if (confirmed) removeEqPreset(preset.id);
       }, { 'aria-label': `Supprimer la courbe ${preset.name}`, title: 'Supprimer' });
       return { node: el('span', { class: 'fx-eq-mine-item' }, [apply, remove]), buttons: [apply, remove] };
@@ -689,6 +689,18 @@ function playbackPage() {
   const syncCard = section('Entre ordinateurs', [
     switchRow({ node: accountSync }, 'Sur chaque ordinateur relié au même compte Spotify, SpotiRust garde les mêmes réglages : vitesse, effets, aléatoire de chaque playlist, Mix et fondu. L’égaliseur, le mono et la balance restent propres à chaque machine. Les réglages passent par le serveur de SpotiRust, qui vérifie ton compte auprès de Spotify sans garder ton jeton.'),
   ]);
+  const qualityPicker = choiceRow('Qualité du son', QUALITY_LEVELS, setQuality);
+  const compare = compareButton();
+  const qualityCard = section('Qualité du son', [qualityPicker.node, compare.node], {
+    audio: true,
+    hint: 'Rouvre les aigus et dégage le bas-médium que la compression de Spotify écrase, et ravive les harmoniques, à volume égal. C’est un embellissement du son capté, pas du lossless : l’information perdue à l’encodage ne revient pas. Passe par le moteur audio, qui doit être activé dans les options.',
+  });
+  const quality = {
+    sync: (settings) => {
+      qualityPicker.show(getQuality());
+      compare.setReady(settings.engine && getQuality() !== 'normal');
+    },
+  };
   const levels = choiceRow('Normalisation du volume', NORMALIZE_LEVELS, setNormalize);
   const normalizeCard = section('Normaliser le volume', [levels.node], {
     audio: true,
@@ -701,7 +713,7 @@ function playbackPage() {
     audio: true,
     hint: 'Pour un seul écouteur ou une oreille qui entend moins bien. Ces réglages ne font partie d’aucun mix et passent par le moteur audio, qui doit être activé dans les options.',
   });
-  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, normalizeCard, listeningCard, outputCard, syncCard]), [speed, processing, pitch, meters, quick, fade, normalize, mono, balance]);
+  return combine(el('div', { class: 'settings-stack' }, [speedCard, fade.node, optionsCard, qualityCard, normalizeCard, listeningCard, outputCard, syncCard]), [speed, processing, pitch, meters, quick, fade, quality, normalize, mono, balance]);
 }
 
 const sameCurve = (first, second) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
@@ -952,7 +964,6 @@ function pluginWidget(plugin) {
   const node = section(plugin.name, params.length ? params : [el('p', { class: 'settings-hint', text: 'Cet effet n’a pas de réglage.' })], { audio: true, hint: plugin.description || null, className: 'fx-unit fx-plugin' });
   const head = node.querySelector('.settings-section-head');
   head.prepend(icon('sparkle', 17));
-  head.querySelector('.section-title').after(el('span', { class: 'plugin-tag', text: 'Plugin' }));
   return asWidget(node, `${PLUGIN_WIDGET_PREFIX}${plugin.id}`, plugin.name);
 }
 
@@ -1280,7 +1291,7 @@ async function askEqName() {
   }
   const values = await openDialog({ title: 'Enregistrer la courbe', message: 'La forme actuelle de l’égaliseur, rejouable sur 4, 8 ou 12 bandes.', fields: [{ name: 'name', label: 'Nom de la courbe', maxLength: '32', required: true }], confirmLabel: 'Enregistrer' });
   if (!values) return;
-  if (saveEqPreset(values.name)) notify(`Courbe « ${values.name.trim()} » enregistrée`);
+  if (saveEqPreset(values.name)) notify(`Courbe « ${values.name.trim()} » enregistrée`);
 }
 
 async function askMixName() {
@@ -1290,7 +1301,7 @@ async function askMixName() {
   }
   const values = await openDialog({ title: 'Enregistrer le mix', message: describe(), fields: [{ name: 'name', label: 'Nom du mix', maxLength: '32', required: true }], confirmLabel: 'Enregistrer' });
   if (!values) return;
-  if (saveMix(values.name)) notify(`Mix « ${values.name.trim()} » enregistré`);
+  if (saveMix(values.name)) notify(`Mix « ${values.name.trim()} » enregistré`);
   else notify('Donne un nom au mix.');
 }
 
@@ -1410,7 +1421,7 @@ function mixPage() {
   let mineKey = null;
 
   async function confirmRemoval(mix) {
-    const confirmed = await openDialog({ title: `Supprimer « ${mix.name} » ?`, message: 'Le mix est retiré de la liste. Les effets en cours ne changent pas.', confirmLabel: 'Supprimer', danger: true });
+    const confirmed = await openDialog({ title: `Supprimer « ${mix.name} » ?`, message: 'Le mix est retiré de la liste. Les effets en cours ne changent pas.', confirmLabel: 'Supprimer', danger: true });
     if (confirmed) removeMix(mix.id);
   }
 
@@ -1473,6 +1484,7 @@ function enginePage() {
   const linked = factRow('Lecteur');
   const rate = factRow('Vitesse appliquée');
   const effects = factRow('Effets en cours');
+  effects.node.classList.add('is-long');
   return {
     node: el('div', { class: 'settings-stack' }, [
       section('État', [line, notice]),
@@ -1559,13 +1571,15 @@ function accountPage(onLogout, profile) {
 }
 
 async function exportSession() {
-  const confirmed = await openDialog({
+  // Ailleurs que sous Linux, l'app demande elle-même par une fenêtre du système, qu'aucun plugin ne peut valider.
+  const confirmed = !IS_LINUX || await openDialog({
     title: 'Exporter la session ?',
     message: 'Le texte copié donne accès à ton compte Spotify : ne le colle que dans SpotiRust sur ton téléphone, et nulle part ailleurs. Si Spotify renouvelle la connexion sur un appareil, l’autre peut devoir se reconnecter.',
     confirmLabel: 'Copier',
   });
   if (!confirmed) return;
   const reply = await request('session_export');
+  if (reply?.cancelled) return;
   if (reply?.error || !reply?.spotify?.refreshToken) {
     notify(reply?.error ?? 'Export impossible');
     return;
@@ -1585,9 +1599,9 @@ const APP_ID_EDGE = [6, 4];
 const SPOTIFY_DASHBOARD = 'developer.spotify.com/dashboard';
 export const APP_STEPS = [
   `Ouvre ${SPOTIFY_DASHBOARD} dans ton navigateur et crée une app.`,
-  'Dans « Redirect URIs », colle l’adresse ci-dessous.',
-  'Coche « Web API » et « Web Playback SDK », puis enregistre.',
-  'Copie le « Client ID » de l’app et ajoute-le ici. Aucun secret n’est demandé.',
+  'Dans « Redirect URIs », colle l’adresse ci-dessous.',
+  'Coche « Web API » et « Web Playback SDK », puis enregistre.',
+  'Copie le « Client ID » de l’app et ajoute-le ici. Aucun secret n’est demandé.',
 ];
 
 const QUOTA_REFRESH_MS = 1000;
@@ -1675,7 +1689,7 @@ function spotifyAppRow(app, index) {
   if (!app.builtIn) {
     actions.push(pressable('mix-action', [icon('trash', 14)], async () => {
       const confirmed = await openDialog({
-        title: `Retirer « ${app.name} » ?`,
+        title: `Retirer « ${app.name} » ?`,
         message: app.active ? `Sa session est effacée de ${THIS_DEVICE} et SpotiRust repasse sur l’app fournie.` : `Sa session est effacée de ${THIS_DEVICE}.`,
         confirmLabel: 'Retirer',
         danger: true,
@@ -1830,6 +1844,44 @@ const STAGE_TEXTS = {
   dimHint: 'Plus le fond est sombre, plus les paroles sont lisibles.',
 };
 
+// Maintenu, le bouton fait entendre le son d'origine ; relâché, la qualité choisie revient.
+function compareButton() {
+  const label = el('span', { text: 'Maintenir pour comparer' });
+  const node = el('button', { class: 'fx-ghost compare-button', attrs: { type: 'button', 'aria-pressed': 'false', title: 'Maintenir pour entendre le son d’origine' } }, [icon('volume', 15), label]);
+  const hold = (on) => {
+    if (on && node.disabled) return;
+    compareOriginal(on);
+    node.setAttribute('aria-pressed', String(on));
+    label.textContent = on ? 'Son d’origine' : 'Maintenir pour comparer';
+  };
+  const isHoldKey = (event) => event.key === ' ' || event.key === 'Enter';
+  node.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    node.setPointerCapture(event.pointerId);
+    hold(true);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture', 'blur']) node.addEventListener(type, () => hold(false));
+  node.addEventListener('keydown', (event) => {
+    if (!isHoldKey(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) hold(true);
+  });
+  node.addEventListener('keyup', (event) => {
+    if (!isHoldKey(event)) return;
+    event.preventDefault();
+    hold(false);
+  });
+  window.addEventListener('blur', () => hold(false));
+  return {
+    node,
+    setReady(ready) {
+      if (!ready) hold(false);
+      node.disabled = !ready;
+    },
+  };
+}
+
 function choiceRow(label, options, onPick) {
   const buttons = options.map((option) => pressable('fx-chip', [document.createTextNode(option.label)], () => onPick(option.id), { 'aria-pressed': 'false' }));
   return {
@@ -1922,12 +1974,13 @@ const HAPTIC_TEXTS = {
   strengthHint: 'macOS ne propose que trois secousses, assez proches : la différence reste subtile.',
   deviceHint: 'Ne se sent que sur un trackpad Force Touch (celui du MacBook ou un Magic Trackpad), le doigt posé dessus.',
   preview: 'Tester',
-  music: 'Son haptique',
-  musicHint: 'Le trackpad vibre avec la musique, même sans le toucher : grosse caisse, caisse claire, charleston, et une vibration continue sur les graves tenus. Garde la main ou le poignet posé sur le Mac pour le sentir. Le traitement audio doit être activé dans Lecture.',
-  detailHint: '« Rythme seul » ne garde que la grosse caisse.',
+  music: 'Musique tactile',
+  musicHint: 'Le trackpad suit la musique, même sans le toucher : chaque coup a sa force et sa texture (grosse caisse profonde, caisse claire sèche, charleston léger), les graves tenus vibrent en continu et les passages calmes restent doux. Garde la main ou le poignet posé sur le Mac pour le sentir. Le traitement audio doit être activé dans Lecture.',
+  detailHint: '« Rythme seul » ne garde que la grosse caisse.',
+  powerHint: 'À 100 %, la force suit la musique telle quelle. Au-dessus, les coups légers ressortent davantage ; le moteur ne dépasse jamais sa force normale.',
   noTrackpad: 'Aucun trackpad Force Touch trouvé sur ce Mac (souris, ou ancien trackpad) : les secousses ne peuvent pas se sentir. Branche ou allume un Magic Trackpad, il sera reconnu tout seul.',
-  engineOff: 'Le traitement audio est coupé : le son haptique ne reçoit pas la musique. Active-le dans Son, Lecture.',
-  engineWaiting: 'Le moteur audio n’est pas encore actif : le son haptique démarrera avec lui.',
+  engineOff: 'Le traitement audio est coupé : la musique tactile ne reçoit pas la musique. Active-le dans Son, Lecture.',
+  engineWaiting: 'Le moteur audio n’est pas encore actif : la musique tactile démarrera avec lui.',
   delayHint: 'Avec un casque ou une enceinte sans fil le son arrive en retard : augmente jusqu’à ce que les secousses tombent sur le rythme.',
 };
 
@@ -1938,6 +1991,7 @@ function hapticPage() {
   const music = stageSwitch(HAPTIC_TEXTS.music, 'music', change);
   const details = choiceRow('Détail', MUSIC_DETAILS, (musicDetail) => change({ musicDetail }));
   const delay = createSlider({ label: 'Retard', ariaLabel: 'Retard des secousses', ...MUSIC_DELAY, format: (value) => `${value}${NBSP}ms`, onChange: (musicDelay) => change({ musicDelay }) });
+  const power = createSlider({ label: 'Intensité', ariaLabel: 'Intensité de la musique tactile', ...MUSIC_POWER, format: (value) => `${Math.round(value * 100)}${NBSP}%`, onChange: (musicPower) => change({ musicPower }) });
   const strengths = choiceRow('Force', HAPTIC_STRENGTHS, (strength) => {
     change({ strength });
     previewHaptic();
@@ -1956,6 +2010,8 @@ function hapticPage() {
     strengths.show(prefs.strength);
     setLocked([sliders.node, preview, ...strengths.node.children], !prefs.enabled);
     details.show(prefs.musicDetail);
+    power.set(prefs.musicPower);
+    power.setDisabled(!prefs.music);
     delay.set(prefs.musicDelay);
     delay.setDisabled(!prefs.music);
     setLocked([...details.node.children], !prefs.music);
@@ -1966,9 +2022,9 @@ function hapticPage() {
     node: el('div', { class: 'settings-stack' }, [
       section('Trackpad', [deviceNotice, switchRow(enabled, HAPTIC_TEXTS.enabledHint), switchRow(sliders, HAPTIC_TEXTS.slidersHint)], { hint: HAPTIC_TEXTS.deviceHint }),
       section('Force', [strengths.node, preview], { hint: HAPTIC_TEXTS.strengthHint }),
-      section('Musique', [switchRow(music, HAPTIC_TEXTS.musicHint), musicNotice, details.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.detailHint }), delay.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.delayHint })]),
+      section('Musique', [switchRow(music, HAPTIC_TEXTS.musicHint), musicNotice, details.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.detailHint }), power.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.powerHint }), delay.node, el('p', { class: 'settings-hint', text: HAPTIC_TEXTS.delayHint })]),
     ]),
-    // Le son haptique vit du moteur audio : s'il ne tourne pas, la page le dit au lieu de rester muette.
+    // La musique tactile vit du moteur audio : s'il ne tourne pas, la page le dit au lieu de rester muette.
     sync(settings, status) {
       const text = !readHapticPrefs().music ? '' : !settings.engine ? HAPTIC_TEXTS.engineOff : status.audio === 'ok' ? '' : HAPTIC_TEXTS.engineWaiting;
       musicText.textContent = text;
@@ -1989,7 +2045,7 @@ const SPARK_HEIGHT = 44;
 const SPARK_PAD = 4;
 const SPARK_POINTS = 40;
 const FULL_LOAD = 100;
-// Ce que l'app garde dans son stockage local, clé par clé. Les clés absentes de la liste sont regroupées en « Petits réglages ».
+// Ce que l'app garde dans son stockage local, clé par clé. Les clés absentes de la liste sont regroupées en « Petits réglages ».
 const STORED_ITEMS = [
   { key: 'spotirust.api-cache', label: 'Réponses de Spotify gardées en cache', clearable: true },
   { key: 'spotirust.peeks', label: 'Aperçus des playlists Spotify', clearable: true },
@@ -2012,16 +2068,16 @@ const STORED_ITEMS = [
 // Les dossiers de l'app sur le disque, mesurés par Rust.
 const DISK_ITEMS = [
   {
-    id: 'cache', label: 'Pochettes et cache web', hint: 'pochettes, lecteur Spotify, scripts : macOS le vide seul si la place manque',
+    id: 'cache', label: 'Pochettes et cache', hint: 'pochettes, lecteur Spotify, scripts : macOS le vide seul si la place manque',
     clear: { label: 'Vider', title: 'Vider le cache web ?', message: 'Les pochettes et le lecteur seront téléchargés de nouveau au fil de la navigation : les pages seront un peu plus lentes à s’afficher au début. Ta session et tes réglages restent.' },
   },
   { id: 'web', label: 'Données web', hint: 'session du lecteur et réglages listés plus bas' },
   {
-    id: 'responses', label: 'Réponses Spotify gardées', hint: 'playlists, albums et titres likés lus récemment, pour un affichage immédiat',
+    id: 'responses', label: 'Réponses Spotify', hint: 'playlists, albums et titres likés lus récemment, pour un affichage immédiat',
     clear: { label: 'Vider', title: 'Vider les réponses gardées ?', message: 'Tout sera redemandé à Spotify : l’app fera plus de requêtes pendant un moment, et la page artiste devra relire tes titres likés.' },
   },
   {
-    id: 'model', label: 'Modèle IA du karaoké', hint: 'retéléchargé depuis la carte Karaoké si tu le réactives',
+    id: 'model', label: 'Modèle karaoké', hint: 'retéléchargé depuis la carte Karaoké si tu le réactives',
     clear: { label: 'Supprimer', title: 'Supprimer le modèle IA ?', message: 'Le karaoké ne marchera plus jusqu’à ce que tu retélécharges le modèle (67 Mo) depuis la carte Karaoké.' },
   },
   { id: 'settings', label: 'Données de l’app', hint: 'apps Spotify reliées, historique ListenBrainz, mix enregistrés' },
@@ -2056,6 +2112,9 @@ const PLUGIN_TEXTS = {
   script: 'Interface',
   engineOff: 'Le traitement audio est coupé : l’effet ne s’entendra qu’une fois activé dans Son › Lecture.',
   reset: 'Réglages d’origine',
+  remove: 'Désinstaller',
+  removeStore: 'Tu pourras le réinstaller depuis la Boutique.',
+  removeByHand: 'Tu l’as ajouté toi-même : son dossier est mis de côté dans « plugins-backup », rien n’est effacé.',
   sandbox: 'Les effets audio tournent isolés : ils ne voient que le son. Un script d’interface, lui, a les mêmes droits que SpotiRust : n’installe que ceux dont tu connais l’auteur.',
 };
 const PLUGIN_SLIDER_STEPS = 200;
@@ -2106,7 +2165,48 @@ function pluginParamControl(plugin, param, index) {
   return slider.node;
 }
 
-function pluginCard(plugin, engineOn) {
+// Image d'un plugin ; sans image ou si elle ne se charge pas, une tuile porte l'initiale de son nom.
+function pluginArt(source, name, className) {
+  const node = el('span', { class: `plugin-art ${className}`, attrs: { 'aria-hidden': 'true' } }, [
+    el('span', { class: 'plugin-art-letter', text: [...String(name).trim()][0]?.toUpperCase() ?? '?' }),
+  ]);
+  if (!source) return node;
+  const image = el('img', { attrs: { src: source, alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' } });
+  image.addEventListener('load', () => node.classList.add('is-loaded'));
+  image.addEventListener('error', () => image.remove());
+  node.append(image);
+  return node;
+}
+
+// Compte GitHub lu par la CI au moment de la publication : contrairement au champ « author », il ne se déclare pas.
+function publisherLink(login) {
+  return el('button', {
+    class: 'plugin-author',
+    attrs: { type: 'button', title: `Publié par ${login} : ouvrir son profil GitHub`, 'aria-label': `Publié par ${login}, ouvrir son profil GitHub` },
+    on: { click: () => openPluginAuthor(login) },
+  }, [pluginArt(`/store/@/${login}`, login, 'plugin-avatar'), el('span', { class: 'plugin-author-name', text: login })]);
+}
+
+// Vrai si le plugin a bien été retiré.
+async function uninstallPlugin(plugin) {
+  const confirmed = await openDialog({
+    title: `Désinstaller « ${plugin.name} » ?`,
+    message: plugin.fromStore ? PLUGIN_TEXTS.removeStore : PLUGIN_TEXTS.removeByHand,
+    confirmLabel: PLUGIN_TEXTS.remove,
+    danger: true,
+  });
+  if (!confirmed) return false;
+  try {
+    await storeRemove(plugin.id);
+    notify(`${plugin.name} désinstallé`);
+    return true;
+  } catch (error) {
+    notify(`${plugin.name} : ${error?.message ?? error}`);
+    return false;
+  }
+}
+
+function pluginCard(plugin, engineOn, listing, onRemoved = () => {}) {
   const problem = plugin.error ?? plugin.scriptError ?? null;
   const toggle = pressable('fx-switch', [
     el('span', { class: 'fx-switch-track' }, [el('span', { class: 'fx-switch-thumb' })]),
@@ -2125,12 +2225,17 @@ function pluginCard(plugin, engineOn) {
       ])
     : null;
   const custom = pages.length ? el('div', { class: 'plugin-params plugin-custom' }, pages.map(pluginInlinePage)) : null;
-  const byline = [plugin.version && `v${plugin.version}`, plugin.author].filter(Boolean).join(' · ');
+  const publisher = listing?.fromStore ? listing.publisher : null;
+  const byline = [publisher ? null : plugin.author, plugin.version && `v${plugin.version}`].filter(Boolean).join(' · ');
   return el('article', { class: `plugin-card${plugin.enabled ? ' is-on' : ''}${problem ? ' has-problem' : ''}` }, [
     el('header', { class: 'plugin-card-head' }, [
+      pluginArt(plugin.icon ?? listing?.icon, plugin.name, 'plugin-card-icon'),
       el('div', { class: 'plugin-card-title' }, [
         el('h3', { text: plugin.name }),
-        el('span', { class: 'plugin-card-byline', text: byline }),
+        el('div', { class: 'plugin-card-meta' }, [
+          publisher ? publisherLink(publisher) : null,
+          el('span', { class: 'plugin-card-byline', text: byline }),
+        ]),
       ]),
       toggle,
     ]),
@@ -2140,6 +2245,11 @@ function pluginCard(plugin, engineOn) {
     plugin.enabled && plugin.effect && !engineOn ? el('p', { class: 'settings-hint', text: PLUGIN_TEXTS.engineOff }) : null,
     controls,
     custom,
+    el('footer', { class: 'plugin-card-foot' }, [
+      pressable('fx-ghost plugin-remove', [icon('trash', 15), el('span', { text: PLUGIN_TEXTS.remove })], async () => {
+        if (await uninstallPlugin(plugin)) onRemoved();
+      }, { 'aria-label': `Désinstaller ${plugin.name}` }),
+    ]),
   ]);
 }
 
@@ -2159,6 +2269,7 @@ function pluginsPage() {
   const list = el('div', { class: 'plugin-list' });
   let engineOn = getSettings().engine;
   let shown = false;
+  let listings = new Map();
 
   function render(plugins) {
     if (!plugins.length) {
@@ -2170,7 +2281,7 @@ function pluginsPage() {
       return;
     }
     list.replaceChildren(...plugins.map((plugin, index) => {
-      const card = pluginCard(plugin, engineOn);
+      const card = pluginCard(plugin, engineOn, listings.get(plugin.id));
       card.style.setProperty('--index', index);
       return card;
     }));
@@ -2189,6 +2300,12 @@ function pluginsPage() {
     headAction: pressable('fx-ghost', [icon('folder', 15), el('span', { text: PLUGIN_TEXTS.folder })], pluginsFolder),
     onShow() {
       shown = true;
+      // Le catalogue complète les fiches (icône, auteur) ; sans réseau, elles restent telles quelles.
+      if (listings.size) return;
+      storeList().then((result) => {
+        listings = new Map((result?.plugins ?? []).map((item) => [item.id, item]));
+        if (listings.size) render(listPlugins());
+      }).catch((error) => console.error('[plugins] catalogue', error));
     },
     sync(settings) {
       if (settings.engine === engineOn) return;
@@ -2206,36 +2323,92 @@ const STORE_TEXTS = {
   install: 'Installer',
   update: 'Mettre à jour',
   installed: 'Installé',
+  byHand: 'Ajouté à la main',
+  byHandHint: 'Tu as posé ce plugin toi-même.',
   remove: 'Désinstaller',
+  elsewhere: 'S’installe depuis SpotiRust sur ton téléphone.',
+  edit: 'Modifier',
+  editTitle: 'Modifier le plugin',
+  done: 'Terminé',
+  noSettings: 'Ce plugin n’a pas de réglage : il s’active ou se coupe.',
+  turnOn: 'Active ce plugin pour voir ses réglages.',
+  missing: 'SpotiRust n’a pas encore chargé ce plugin. Réessaie dans un instant.',
   refresh: 'Actualiser',
-  contribute: 'Ton plugin a sa place ici : une pull request sur le dépôt SpotiRust-Plugins suffit. La CI le vérifie, le compile et le publie.',
+  contributeTitle: 'Crée ton propre plugin',
+  contribute: 'Un effet audio, un bouton, un onglet ou un thème : le guide part de zéro et va jusqu’à la publication dans la Boutique, à ton nom GitHub. Tu choisis s’il marche sur PC, sur mobile ou sur les deux.',
+  guide: 'Créer et publier un plugin',
 };
+const PLATFORM_LABELS = { 'desktop,mobile': 'PC et mobile', desktop: 'PC seulement', mobile: 'Mobile seulement' };
+const platformLabel = ({ platforms }) => PLATFORM_LABELS[(platforms ?? []).join()] ?? PLATFORM_LABELS['desktop,mobile'];
 const STORE_KINDS = [['effet', 'Effets audio'], ['interface', 'Interface']];
+
+const formatInstalls = (value) => {
+  const count = Math.max(0, Math.round(Number(value) || 0));
+  if (count >= 10_000) return `${Math.round(count / 1000)}k`;
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+  return String(count);
+};
+
+// Tous les réglages d'un plugin installé, sans quitter la Boutique : la même fiche que dans « Installés », tenue à jour.
+async function editPlugin(item, onRemoved) {
+  const body = el('div', { class: 'store-editor' });
+  const render = (plugins) => {
+    const plugin = plugins.find((entry) => entry.id === item.id);
+    if (!plugin) {
+      body.replaceChildren(el('p', { class: 'settings-hint', text: STORE_TEXTS.missing }));
+      return;
+    }
+    const card = pluginCard(plugin, getSettings().engine, item, onRemoved);
+    const bare = !card.querySelector('.plugin-params');
+    body.replaceChildren(card, ...(bare ? [el('p', { class: 'settings-hint', text: plugin.enabled ? STORE_TEXTS.noSettings : STORE_TEXTS.turnOn })] : []));
+  };
+  const stop = onPluginsChange(render);
+  render(listPlugins());
+  await openDialog({ title: STORE_TEXTS.editTitle, body, confirmLabel: STORE_TEXTS.done, cancelLabel: null });
+  stop();
+}
+
+// Une version installée à la main peut être en avance sur la boutique : ne jamais proposer de revenir en arrière.
+const isNewer = (candidate, current) => candidate.localeCompare(current, 'en', { numeric: true }) > 0;
 
 function storeCard(item, onAction) {
   const busy = el('span', { class: 'store-busy', attrs: { 'aria-hidden': 'true' } });
-  const outdated = item.installed && item.installed !== item.version;
-  const primary = !item.installed
+  // Nul quand le serveur du compteur ne répond pas : on ne montre alors rien, plutôt qu'un faux zéro.
+  const installs = item.downloads ?? null;
+  const outdated = item.installed && isNewer(item.version, item.installed);
+  const elsewhere = !item.installed && !(item.platforms ?? ['desktop']).includes('desktop');
+  const primary = elsewhere
+    ? el('p', { class: 'settings-hint store-elsewhere', text: STORE_TEXTS.elsewhere })
+    : !item.installed
     ? pressable('button store-action', [icon('download', 15), el('span', { text: STORE_TEXTS.install })], () => onAction('install', item))
     : outdated
-      ? pressable('button store-action', [icon('download', 15), el('span', { text: `${STORE_TEXTS.update} (${item.version})` })], () => onAction('install', item))
-      : el('span', { class: 'store-installed' }, [icon('check', 14), el('span', { text: STORE_TEXTS.installed })]);
-  const remove = item.installed && item.fromStore
-    ? pressable('fx-ghost store-remove', [el('span', { text: STORE_TEXTS.remove })], () => onAction('remove', item))
+      ? pressable('button store-action', [icon('download', 15), el('span', { text: STORE_TEXTS.update })], () => onAction('install', item), { title: `Passer de la version ${item.installed} à la ${item.version}` })
+      : pressable('button store-action', [icon('sliders', 15), el('span', { text: STORE_TEXTS.edit })], () => editPlugin(item, () => onAction('reload', item)));
+  const edit = outdated ? pressable('store-icon store-edit', [icon('sliders', 16)], () => editPlugin(item, () => onAction('reload', item)), { title: STORE_TEXTS.edit, 'aria-label': `${STORE_TEXTS.edit} ${item.name}` }) : null;
+  const state = item.installed
+    ? el('span', { class: 'store-installed', attrs: item.fromStore ? {} : { title: STORE_TEXTS.byHandHint } }, [icon('check', 14), el('span', { text: item.fromStore ? STORE_TEXTS.installed : STORE_TEXTS.byHand })])
     : null;
-  const kinds = (item.kinds ?? []).map((kind) => el('span', { class: 'plugin-tag', text: kind === 'effet' ? PLUGIN_TEXTS.effect : PLUGIN_TEXTS.script }));
+  const remove = item.installed
+    ? pressable('store-icon store-remove', [icon('trash', 16)], () => onAction('remove', item), { title: STORE_TEXTS.remove, 'aria-label': `${STORE_TEXTS.remove} ${item.name}` })
+    : null;
+  const facts = [...(item.kinds ?? []).map((kind) => (kind === 'effet' ? PLUGIN_TEXTS.effect : PLUGIN_TEXTS.script)), platformLabel(item)].join(' · ');
   return el('article', { class: 'plugin-card store-card', attrs: { 'data-id': item.id } }, [
+    pluginArt(item.image, item.name, 'store-cover'),
+    state,
     el('div', { class: 'plugin-card-head' }, [
+      pluginArt(item.icon, item.name, 'plugin-card-icon'),
       el('div', { class: 'plugin-card-title' }, [
         el('h3', { text: item.name }),
-        el('span', { class: 'plugin-card-byline', text: [item.author, item.version].filter(Boolean).join(' · ') }),
+        el('div', { class: 'plugin-card-meta' }, [
+          item.publisher ? publisherLink(item.publisher) : null,
+          el('span', { class: 'plugin-card-byline', text: [item.publisher ? null : item.author, `v${item.version}`].filter(Boolean).join(' · ') }),
+          installs === null ? null : el('span', { class: 'plugin-card-downloads', attrs: { title: `${installs} installation${installs > 1 ? 's' : ''} depuis la Boutique` } }, [icon('download', 12), el('span', { text: formatInstalls(installs) })]),
+        ]),
       ]),
-      remove,
-      primary,
-      busy,
     ]),
-    item.description ? el('p', { class: 'plugin-card-text', text: item.description }) : null,
-    el('div', { class: 'plugin-tags' }, kinds),
+    item.description ? el('p', { class: 'plugin-card-text', text: item.description, attrs: { title: item.description } }) : null,
+    el('p', { class: 'store-facts', text: facts }),
+    el('footer', { class: 'store-card-foot' }, [primary, edit, busy, remove]),
   ]);
 }
 
@@ -2258,7 +2431,7 @@ function storePage() {
   function render() {
     const query = search.value.trim().toLowerCase();
     const shown = items.filter((item) => (!kind || item.kinds?.includes(kind))
-      && (!query || `${item.name} ${item.description} ${item.author}`.toLowerCase().includes(query)));
+      && (!query || `${item.name} ${item.description} ${item.author} ${item.publisher ?? ''}`.toLowerCase().includes(query)));
     status.hidden = Boolean(shown.length);
     if (!shown.length && loaded) status.textContent = STORE_TEXTS.empty;
     list.replaceChildren(...shown.map((item, index) => {
@@ -2290,9 +2463,8 @@ function storePage() {
       if (action === 'install') {
         const version = await storeInstall(item.id);
         notify(`${item.name} ${version} installé et activé`);
-      } else {
-        await storeRemove(item.id);
-        notify(`${item.name} désinstallé`);
+      } else if (action === 'remove') {
+        await uninstallPlugin(item);
       }
     } catch (error) {
       notify(`${item.name} : ${error?.message ?? error}`);
@@ -2306,9 +2478,14 @@ function storePage() {
       el('div', { class: 'store-bar' }, [search, el('div', { class: 'fx-chips' }, chips)]),
       status,
       list,
-      el('p', { class: 'settings-hint plugin-sandbox', text: STORE_TEXTS.contribute }),
+      el('section', { class: 'store-create' }, [
+        el('div', { class: 'store-create-text' }, [el('h3', { text: STORE_TEXTS.contributeTitle }), el('p', { text: STORE_TEXTS.contribute })]),
+        pressable('button store-action', [icon('edit', 15), el('span', { text: STORE_TEXTS.guide })], openPluginGuide),
+      ]),
     ]),
     headAction: pressable('fx-ghost', [icon('refresh', 15), el('span', { text: STORE_TEXTS.refresh })], () => load(true)),
+    // Le catalogue se charge aussi dès qu'on cherche un réglage, pour y trouver les plugins.
+    prepareSearch: () => (loaded ? null : load()),
     onShow() {
       if (!loaded) load();
     },
@@ -2465,7 +2642,7 @@ function storagePage() {
     }));
     list.replaceChildren(...rows, keyRow('Petits réglages', others, others / largest, { hint: `${small.length} valeurs : volume, tri, dernière page…` }));
     const total = keys.reduce((sum, key) => sum + sizeOf(key), 0);
-    keysNote.textContent = `${formatSize(total)} dans ${keys.length} réglages, déjà comptés dans « Données web ».`;
+    keysNote.textContent = `${formatSize(total)} dans ${keys.length} réglages, déjà comptés dans « Données web ».`;
   }
 
   const reset = pressable('fx-ghost is-danger', [icon('reset', 16), el('span', { text: 'Tout réinitialiser…' })], async () => {
@@ -2625,7 +2802,7 @@ function shortcutsPage() {
       if (combo === null && event.key !== 'Backspace' && event.key !== 'Delete') return;
       try {
         const taken = combo === null ? clearShortcut(shortcut.id) : assign(shortcut.id, combo);
-        status.textContent = taken ? `« ${taken.label} » n’a plus de raccourci : sa combinaison vient d’être reprise.` : '';
+        status.textContent = taken ? `« ${taken.label} » n’a plus de raccourci : sa combinaison vient d’être reprise.` : '';
         if (taken) paint(taken);
       } catch (error) {
         status.textContent = error.message;
@@ -2825,7 +3002,7 @@ function settingsPages(onLogout, profile) {
     sound: [
       { title: 'Lecture', intro: 'Vitesse de lecture, hauteur et jauges de la barre de lecture.', ...playbackPage() },
       { title: 'Effets', intro: 'Graves, réverbération, écho, 8D et filtre, appliqués en direct.', ...effectsPage() },
-      { title: 'Égaliseur', intro: 'Le niveau de chaque bande de fréquences, avec des courbes prêtes, et une courbe par sortie audio.', ...equalizerPage() },
+      { title: 'Égaliseur', intro: 'Le niveau de chaque bande, des courbes prêtes et une par sortie audio.', ...equalizerPage() },
       { title: 'Mix', intro: 'Des ensembles d’effets prêts à l’emploi, et les tiens.', ...mixPage() },
       { title: 'Moteur audio', intro: 'L’état du moteur qui applique les effets au son du lecteur.', ...enginePage() },
     ],
@@ -2840,7 +3017,7 @@ function settingsPages(onLogout, profile) {
       ...(IS_MAC ? [{ title: 'Retour haptique', intro: 'Le trackpad répond sous ton doigt quand tu utilises l’interface, et peut vibrer avec la musique.', ...hapticPage() }] : []),
     ],
     plugins: [
-      { title: 'Installés', intro: 'Des effets et des fonctions écrits par toi ou par d’autres. Un fichier modifié est rechargé aussitôt, sans redémarrer.', ...pluginsPage() },
+      { title: 'Installés', intro: 'Tes effets et fonctions en plus. Un fichier modifié est rechargé aussitôt.', ...pluginsPage() },
       { title: 'Boutique', intro: 'Les plugins publiés par la communauté, vérifiés et compilés depuis leur code source.', ...storePage() },
     ],
     storage: [
@@ -2891,6 +3068,11 @@ function settingsTree(groups, onPick) {
   return { node, show };
 }
 
+// Comparaison insensible aux accents et à la casse, pour la recherche dans les réglages.
+const SEARCHED_CARDS = '.settings-section, .plugin-card';
+const MAX_SEARCH_HITS = 40;
+const settingsPlain = (text) => String(text ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+
 // Paramètres : catégories à gauche, une seule page affichée à droite.
 export function renderSettings(view, { onLogout, tab = null, page: startPage = 0, profile = null } = {}) {
   const groups = settingsPages(onLogout, profile);
@@ -2918,8 +3100,72 @@ export function renderSettings(view, { onLogout, tab = null, page: startPage = 0
   }
 
   const tree = settingsTree(groups, pick);
+
+  // Recherche globale : chaque carte de chaque page, avec le texte qu'elle affiche au moment où on cherche.
+  const searchInput = el('input', { class: 'settings-search-input', attrs: { type: 'search', placeholder: 'Rechercher', 'aria-label': 'Chercher un réglage ou un plugin', spellcheck: 'false', autocomplete: 'off' } });
+  const searchField = el('div', { class: 'settings-search' }, [icon('search', 16), searchInput]);
+  const results = el('div', { class: 'settings-search-results', attrs: { hidden: 'hidden' } });
+
+  function searchHits(words) {
+    const hits = [];
+    const matches = (text) => words.every((word) => text.includes(word));
+    for (const { id, label } of SETTINGS_GROUPS) {
+      (groups[id] ?? []).forEach((entry, index) => {
+        const pageTitle = settingsPlain(entry.title);
+        const cards = [...entry.node.querySelectorAll(SEARCHED_CARDS)]
+          .filter((card) => !card.hidden && !card.querySelector(SEARCHED_CARDS) && matches(settingsPlain(card.textContent)));
+        if (matches(settingsPlain(`${entry.title} ${entry.intro}`)) || (!cards.length && matches(settingsPlain(entry.node.textContent)))) {
+          hits.push({ id, index, title: entry.title, place: label, card: null, rank: matches(pageTitle) ? 0 : 2 });
+        }
+        for (const card of cards) {
+          const cardTitle = card.querySelector('.section-title, h3')?.textContent || entry.title;
+          hits.push({ id, index, title: cardTitle, place: `${label} · ${entry.title}`, card, rank: matches(settingsPlain(cardTitle)) ? 1 : 3 });
+        }
+      });
+    }
+    return hits.sort((first, second) => first.rank - second.rank).slice(0, MAX_SEARCH_HITS);
+  }
+
+  function openHit(hit) {
+    searchInput.value = '';
+    runSearch();
+    pick(hit.id, hit.index);
+    if (!hit.card?.isConnected) return;
+    hit.card.scrollIntoView({ block: 'center' });
+    replay(hit.card, 'is-found');
+  }
+
+  function runSearch() {
+    const typed = searchInput.value.trim();
+    const words = settingsPlain(typed).split(/\s+/).filter(Boolean);
+    tree.node.hidden = words.length > 0;
+    results.hidden = words.length === 0;
+    if (!words.length) {
+      results.replaceChildren();
+      return;
+    }
+    const hits = searchHits(words);
+    results.replaceChildren(...(hits.length
+      ? hits.map((hit) => pressable('settings-search-hit', [
+        el('span', { class: 'settings-search-hit-title', text: hit.title }),
+        el('span', { class: 'settings-search-hit-group', text: hit.place }),
+      ], () => openHit(hit)))
+      : [el('p', { class: 'settings-search-empty', text: `Aucun réglage pour « ${typed} »` })]));
+  }
+  searchInput.addEventListener('input', runSearch);
+  searchInput.addEventListener('focus', () => {
+    for (const entry of pages) entry.prepareSearch?.()?.then(() => { if (searchInput.value) runSearch(); });
+  });
+  searchInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && searchInput.value) {
+      event.stopPropagation();
+      searchInput.value = '';
+      runSearch();
+    }
+  });
+
   const root = el('div', { class: 'settings' }, [
-    el('aside', { class: 'settings-side' }, [el('div', { class: 'settings-side-title', text: 'Paramètres' }), tree.node]),
+    el('aside', { class: 'settings-side' }, [el('div', { class: 'settings-side-title', text: 'Paramètres' }), searchField, results, tree.node]),
     page,
   ]);
   view.replaceChildren(root);

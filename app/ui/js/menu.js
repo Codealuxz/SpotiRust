@@ -417,8 +417,9 @@ function trapDialogKeys(event, form) {
 
 // Fenêtre modale : résout avec les valeurs des champs (objet vide s'il n'y en a pas), ou null si elle est annulée.
 // « body » est un contenu libre, placé avant les boutons, pour les dialogues qui ne se résument pas à des champs de texte.
+// « focusCancel » : dialogue ouvert sans clic, un appui sur Espace ou Entrée destiné à l'app ne doit rien valider.
 // window.prompt et window.confirm ne sont pas fiables dans la vue web de l'app.
-export function openDialog({ title, message = null, fields = [], body = null, confirmLabel, cancelLabel = CANCEL_LABEL, danger = false }) {
+export function openDialog({ title, message = null, fields = [], body = null, confirmLabel, cancelLabel = CANCEL_LABEL, danger = false, focusCancel = false }) {
   closeMenus({ refocus: false });
   closeDialog(null);
   return new Promise((resolve) => {
@@ -430,7 +431,7 @@ export function openDialog({ title, message = null, fields = [], body = null, co
       ...fields.map(dialogField),
       body,
       el('div', { class: 'dialog-actions' }, [
-        el('button', { class: 'dialog-button', text: cancelLabel, attrs: { type: 'button' }, on: { click: () => closeDialog(null) } }),
+        cancelLabel === null ? null : el('button', { class: 'dialog-button', text: cancelLabel, attrs: { type: 'button' }, on: { click: () => closeDialog(null) } }),
         el('button', { class: danger ? 'dialog-button is-confirm is-danger' : 'dialog-button is-confirm', text: confirmLabel, attrs: { type: 'submit' } }),
       ]),
     ]);
@@ -446,7 +447,7 @@ export function openDialog({ title, message = null, fields = [], body = null, co
     document.addEventListener('keydown', (event) => trapDialogKeys(event, form), { capture: true, signal: controller.signal });
     dialog = { node, origin, resolve, release: () => controller.abort() };
     document.body.append(node);
-    const first = form.querySelector('.dialog-input') ?? form.querySelector('.is-confirm');
+    const first = form.querySelector('.dialog-input') ?? form.querySelector(focusCancel ? '.dialog-button:not(.is-confirm)' : '.is-confirm');
     first.focus();
     if (first.select) first.select();
   });
