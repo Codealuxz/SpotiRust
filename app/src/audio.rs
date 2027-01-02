@@ -584,6 +584,11 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         } else if let Some(running) = &self.running {
             running.engine.set_params(request.params());
             running.engine.set_tempo_tracking(request.tempo);
+        } else if self.state == FxState::Failed && request.playing && !self.request.as_ref().is_some_and(|before| before.playing) {
+            // La sortie perdue a pu revenir depuis : relancer la lecture suffit à redonner sa chance au moteur.
+            self.gave_up = false;
+            self.failures = 0;
+            self.restart_after = None;
         }
         self.request = Some(request);
     }
@@ -798,10 +803,15 @@ impl<N: Fn(FxEvent)> Pilot<N> {
         } else if (check_due || silent_too_long) && access_denied() {
             println!("[fx] autorisation refusée : lecture sans traitement");
             self.give_up(FxState::Denied);
-        } else if silent_too_long {
+        } else if silent_too_long && !(cfg!(windows) && self.silent_starts >= SILENT_STARTS_LIMIT) {
             self.silent_starts += 1;
             if self.silent_starts >= SILENT_STARTS_LIMIT {
-                self.give_up(FxState::Denied);
+                // Windows ne demande aucune autorisation : ce silence vient du volume à zéro, et le moteur attend le son.
+                if cfg!(windows) {
+                    println!("[fx] rien à capter, volume sans doute à zéro : le moteur attend");
+                } else {
+                    self.give_up(FxState::Denied);
+                }
             } else {
                 println!("[fx] capture muette, relance (t={} ms)", self.born.elapsed().as_millis());
                 self.stop();

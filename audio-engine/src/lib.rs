@@ -20,6 +20,9 @@ mod transition;
 mod turntable;
 mod separator;
 mod speed;
+// Sans appel système : ses tests tournent partout, pas seulement sur Windows.
+#[cfg(any(windows, test))]
+mod takeover;
 #[cfg(windows)]
 mod win;
 #[cfg(not(any(target_os = "macos", windows)))]

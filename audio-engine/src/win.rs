@@ -21,6 +21,7 @@ use windows::core::Interface;
 
 use crate::EngineError;
 use crate::engine::{Chain, Shared, lock};
+use crate::takeover::{ATTENUATION, Output, Takeover, playing_output};
 
 /// Processus navigateur de WebView2 : c'est lui, avec ses enfants, qui rend le son de la page.
 const WEBVIEW_PROCESS: &str = "msedgewebview2.exe";
@@ -40,24 +41,20 @@ const HOUSEKEEPING: Duration = Duration::from_secs(1);
 /// Relire tous les processus depuis le fil audio coûte : le volume de l'app n'est surveillé que toutes les 5 s.
 const VOLUME_WATCH: Duration = Duration::from_secs(5);
 /// Tant que la session de l'app n'est pas trouvée, le moteur ne peut pas reprendre son son : il la cherche chaque seconde.
+/// Même rythme juste après un changement de sortie ou une reprise du son, quand l'app a pu changer de sortie.
 const VOLUME_SEARCH: Duration = Duration::from_secs(1);
+const OUTPUT_HURRY: Duration = Duration::from_secs(3);
+/// L'app rouvre son flux en changeant de sortie : ce trou dans le son capté le signale.
+const STREAM_GAP_MS: u32 = 50;
 const REBUILD_DELAY: Duration = Duration::from_millis(400);
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// Volume laissé au son d'origine : inaudible (−60 dB), mais assez haut pour être remonté sans bruit si la capture le subit.
-const ATTENUATION: f32 = 0.001;
 /// Un volume aussi bas ne vient pas de l'utilisateur : c'est le reste d'un arrêt brutal du moteur.
 const LEFTOVER_CEILING: f32 = ATTENUATION * 1.5;
 const VOLUME_TOLERANCE: f32 = 1e-4;
-/// Niveau à partir duquel un bloc sert de référence pour la mesure.
-const PROBE_FLOOR: f32 = 0.02;
-const PROBE_LISTEN: Duration = Duration::from_millis(60);
-const PROBE_SETTLE: Duration = Duration::from_millis(200);
-const PROBE_MEASURE: Duration = Duration::from_millis(120);
-/// La capture a suivi le volume si son niveau est tombé sous cette part du niveau d'avant.
-const PROBE_DROP: f32 = 0.03;
-/// Un signal réellement atténué puis remonté ne dépasse pas la pleine échelle : au-delà, la mesure s'est trompée.
-const COMPENSATED_PEAK_LIMIT: f32 = 4.0;
+/// La capture d'une app a déjà marché : ce Windows la connaît, un refus plus tard n'est qu'une panne passagère
+/// (service audio relancé par VoiceMeeter, pilote en cours de changement).
+static LOOPBACK_WORKS: AtomicBool = AtomicBool::new(false);
 
 fn failed(call: &'static str) -> impl Fn(wasapi::WasapiError) -> EngineError {
     move |error| EngineError::Wasapi { call, detail: error.to_string() }
@@ -171,40 +168,44 @@ fn render_devices(enumerator: &DeviceEnumerator) -> Vec<Device> {
     (&collection).into_iter().filter_map(Result::ok).collect()
 }
 
-/// Sortie où l'app joue vraiment : avec VoiceMeeter ou un réglage « sortie par app » de Windows, ce n'est pas
-/// forcément la sortie par défaut. Une session en cours de lecture l'emporte sur une session simplement ouverte.
-fn app_device(enumerator: &DeviceEnumerator, tree: &HashSet<u32>) -> Option<Device> {
-    let mut opened = None;
-    for device in render_devices(enumerator) {
-        match app_session_state(&device, tree) {
-            Some(true) => return Some(device),
-            Some(false) if opened.is_none() => opened = Some(device),
-            _ => {}
-        }
-    }
-    opened
+fn default_device_id(enumerator: &DeviceEnumerator) -> Option<String> {
+    enumerator.get_default_device(Direction::Render).and_then(|device| device.get_id()).ok()
 }
 
-/// `Some(true)` si un processus de `tree` joue sur `device`, `Some(false)` s'il y a seulement une session ouverte.
-fn app_session_state(device: &Device, tree: &HashSet<u32>) -> Option<bool> {
-    let mut found = None;
+/// Sortie où l'app joue vraiment : avec VoiceMeeter ou un réglage « sortie par app » de Windows, ce n'est pas
+/// forcément la sortie par défaut. `current` : identifiant de la sortie où le moteur joue déjà.
+fn app_device(enumerator: &DeviceEnumerator, tree: &HashSet<u32>, current: Option<&str>) -> Option<Device> {
+    let default = default_device_id(enumerator);
+    let mut devices = render_devices(enumerator);
+    let outputs: Vec<Output> = devices
+        .iter()
+        .map(|device| {
+            let id = device.get_id().ok();
+            let (active, audible) = app_playback(device, tree);
+            Output { audible, active, current: id.is_some() && id.as_deref() == current, default: id.is_some() && id == default }
+        })
+        .collect();
+    playing_output(&outputs).map(|index| devices.swap_remove(index))
+}
+
+/// Un flux d'un processus de `tree` est-il en lecture sur `device`, et du son en sort-il ?
+fn app_playback(device: &Device, tree: &HashSet<u32>) -> (bool, bool) {
+    let (mut active, mut audible) = (false, false);
     // SAFETY: appels COM ordinaires sur un périphérique valide, depuis un fil où COM est ouvert.
     unsafe {
-        let manager = device.as_immdevice().Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok()?;
-        let sessions = manager.GetSessionEnumerator().ok()?;
+        let Ok(manager) = device.as_immdevice().Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return (false, false) };
+        let Ok(sessions) = manager.GetSessionEnumerator() else { return (false, false) };
         for index in 0..sessions.GetCount().unwrap_or(0) {
             let Ok(session) = sessions.GetSession(index) else { continue };
             let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
-            if !control.GetProcessId().is_ok_and(|pid| tree.contains(&pid)) {
+            if !control.GetProcessId().is_ok_and(|pid| tree.contains(&pid)) || !session.GetState().is_ok_and(|state| state == AudioSessionStateActive) {
                 continue;
             }
-            if session.GetState().is_ok_and(|state| state == AudioSessionStateActive) {
-                return Some(true);
-            }
-            found = Some(false);
+            active = true;
+            audible |= session.cast::<IAudioMeterInformation>().and_then(|meter| meter.GetPeakValue()).is_ok_and(|peak| peak > 0.0);
         }
     }
-    found
+    (active, audible)
 }
 
 /// Réglages de volume, dans le mélangeur de Windows, des sessions audio ouvertes par les processus de `tree`.
@@ -336,16 +337,6 @@ enum Pump {
     OutputChanged,
 }
 
-/// Où en est la reprise du son de l'app par le moteur.
-enum Stage {
-    /// L'app joue son son normal ; le moteur écoute sans rien émettre.
-    Dry { loud_since: Option<Instant>, level: f32 },
-    /// Le volume de l'app vient d'être baissé : on mesure si la capture a suivi.
-    Probing { before: f32, since: Instant, after: f32 },
-    /// Le moteur joue le son traité. `follows_volume` : la capture subit le volume de l'app, `gain` le compense.
-    Live { gain: f32, follows_volume: bool },
-}
-
 struct AppVolume {
     controls: Vec<ISimpleAudioVolume>,
     /// Volume choisi par l'utilisateur pour l'app, rendu à l'arrêt et appliqué au son traité.
@@ -369,24 +360,33 @@ struct Session {
     input: Vec<u8>,
     output: Vec<u8>,
     volume: Option<AppVolume>,
-    stage: Stage,
+    takeover: Takeover,
     quiet_waits: u32,
+    silent_frames: u32,
+    default_id: Option<String>,
+    /// Sortie par défaut à l'ouverture : sinon, l'app joue sur une sortie choisie pour elle seule.
+    on_default: bool,
     checked_at: Instant,
     volume_watched_at: Instant,
+    hurry_until: Instant,
 }
 
 impl Session {
     fn open(pid: u32, shared: &Arc<Shared>) -> Result<Self, EngineError> {
         let enumerator = DeviceEnumerator::new().map_err(failed("énumération des sorties"))?;
-        let device = match app_device(&enumerator, &descendants(&processes(), pid)) {
+        let device = match app_device(&enumerator, &descendants(&processes(), pid), None) {
             Some(device) => device,
             None => enumerator.get_default_device(Direction::Render).map_err(failed("sortie par défaut"))?,
         };
         let device_id = device.get_id().map_err(failed("identifiant de la sortie"))?;
-        eprintln!("[fx] sortie : {}", device.get_friendlyname().unwrap_or_else(|_| device_id.clone()));
-
         let mut render = device.get_iaudioclient().map_err(failed("ouverture de la sortie"))?;
-        let sample_rate = render.get_mixformat().map_err(failed("format de la sortie"))?.get_samplespersec();
+        let mix = render.get_mixformat().map_err(failed("format de la sortie"))?;
+        let (sample_rate, channels) = (mix.get_samplespersec(), mix.get_nchannels());
+        eprintln!("[fx] sortie : {} ({channels} canaux, {sample_rate} Hz)", device.get_friendlyname().unwrap_or_else(|_| device_id.clone()));
+        if channels < 2 {
+            // Casque Bluetooth en mode appel, le plus souvent : Windows mélange gauche et droite après le moteur.
+            eprintln!("[fx] cette sortie est mono : le 8D et la largeur stéréo ne peuvent pas s'y entendre");
+        }
         if sample_rate < 8_000 {
             return Err(EngineError::Unsupported(format!("fréquence d'échantillonnage inutilisable : {sample_rate} Hz")));
         }
@@ -398,6 +398,9 @@ impl Session {
         let buffer_frames = render.get_buffer_size().map_err(failed("taille du tampon de sortie"))?;
 
         let mut capture = AudioClient::new_application_loopback_client(pid, true).map_err(|error| {
+            if LOOPBACK_WORKS.load(Ordering::Relaxed) {
+                return failed("ouverture de la capture")(error);
+            }
             EngineError::Unsupported(format!("la capture du son d'une app demande Windows 10 (version 2004) ou plus récent : {error}"))
         })?;
         let listening = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
@@ -407,7 +410,10 @@ impl Session {
 
         render.start_stream().map_err(failed("démarrage de la sortie"))?;
         capture.start_stream().map_err(failed("démarrage de la capture"))?;
+        LOOPBACK_WORKS.store(true, Ordering::Relaxed);
 
+        let default_id = default_device_id(&enumerator);
+        let on_default = default_id.as_ref() == Some(&device_id);
         let mut session = Self {
             pid,
             enumerator,
@@ -424,23 +430,29 @@ impl Session {
             input: Vec::new(),
             output: Vec::new(),
             volume: None,
-            stage: Stage::Dry { loud_since: None, level: 0.0 },
+            takeover: Takeover::new(),
             quiet_waits: 0,
+            silent_frames: 0,
+            default_id,
+            on_default,
             checked_at: Instant::now(),
             volume_watched_at: Instant::now(),
+            // L'app change souvent de sortie juste après le moteur : les premières secondes sont surveillées de près.
+            hurry_until: Instant::now() + OUTPUT_HURRY,
         };
         session.watch_volume();
         Ok(session)
     }
 
-    /// Identifiant de la sortie où l'app joue en ce moment, sinon de la sortie par défaut.
+    /// Identifiant de la sortie où l'app joue en ce moment. En pause, le moteur ne suit la sortie par défaut que s'il y
+    /// était : une sortie choisie pour l'app seule est gardée jusqu'à la reprise.
     fn wanted_device_id(&self) -> Option<String> {
         let tree = descendants(&processes(), self.pid);
-        let device = match app_device(&self.enumerator, &tree) {
-            Some(device) => device,
-            None => self.enumerator.get_default_device(Direction::Render).ok()?,
-        };
-        device.get_id().ok()
+        match app_device(&self.enumerator, &tree, Some(&self.device_id)) {
+            Some(device) => device.get_id().ok(),
+            None if self.on_default => default_device_id(&self.enumerator),
+            None => None,
+        }
     }
 
     fn frames_in(&self, milliseconds: u32) -> u32 {
@@ -462,17 +474,29 @@ impl Session {
             received += read;
         }
         if received > 0 {
+            if self.quiet_waits >= TAIL_AFTER_WAITS {
+                self.hurry();
+            }
             self.quiet_waits = 0;
         } else {
             self.quiet_waits = self.quiet_waits.saturating_add(1);
-            if self.quiet_waits >= TAIL_AFTER_WAITS && matches!(self.stage, Stage::Live { .. }) && !self.chain.settled() {
-                self.ring_out()?;
+            if self.quiet_waits >= TAIL_AFTER_WAITS {
+                if self.takeover.gain().is_some() && !self.chain.settled() {
+                    self.ring_out()?;
+                } else {
+                    self.follow(0.0);
+                }
             }
         }
 
         if self.checked_at.elapsed() >= HOUSEKEEPING {
             self.checked_at = Instant::now();
-            let watch_every = if self.volume.is_some() { VOLUME_WATCH } else { VOLUME_SEARCH };
+            let default_id = default_device_id(&self.enumerator);
+            if default_id.is_some() && default_id != self.default_id {
+                self.default_id = default_id;
+                self.hurry();
+            }
+            let watch_every = if self.volume.is_some() && Instant::now() >= self.hurry_until { VOLUME_WATCH } else { VOLUME_SEARCH };
             if self.volume_watched_at.elapsed() >= watch_every {
                 if self.wanted_device_id().is_some_and(|id| id != self.device_id) {
                     return Ok(Pump::OutputChanged);
@@ -482,6 +506,11 @@ impl Session {
             }
         }
         Ok(Pump::Continue)
+    }
+
+    /// L'app a pu changer de sortie : elle est recherchée chaque seconde pendant un moment.
+    fn hurry(&mut self) {
+        self.hurry_until = Instant::now() + OUTPUT_HURRY;
     }
 
     /// L'app ne joue plus : les queues d'écho et de réverbération finissent de sonner sur une entrée muette.
@@ -500,9 +529,17 @@ impl Session {
         let bytes = frames * FRAME_BYTES;
         let sample = |chunk: &[u8]| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let captured_peak = self.input[..bytes].chunks_exact(size_of::<f32>()).map(|chunk| sample(chunk).abs()).fold(0.0f32, f32::max);
+        if captured_peak == 0.0 {
+            self.silent_frames = self.silent_frames.saturating_add(frames as u32);
+        } else {
+            if self.silent_frames >= self.frames_in(STREAM_GAP_MS) {
+                self.hurry();
+            }
+            self.silent_frames = 0;
+        }
         self.follow(captured_peak);
 
-        let Stage::Live { gain, .. } = self.stage else {
+        let Some(gain) = self.takeover.gain() else {
             // Le son d'origine est encore audible : le moteur n'émet rien, il ne fait que mesurer.
             self.chain.hears(frames, captured_peak);
             self.chain.end(frames, captured_peak, 0.0, started);
@@ -540,52 +577,9 @@ impl Session {
     /// Fait avancer la reprise du son de l'app selon le niveau capté dans ce bloc.
     fn follow(&mut self, captured_peak: f32) {
         let Some(original) = self.volume.as_ref().map(|volume| volume.original) else { return };
-        let now = Instant::now();
-        match &mut self.stage {
-            Stage::Dry { loud_since, level } => {
-                if captured_peak < PROBE_FLOOR {
-                    (*loud_since, *level) = (None, 0.0);
-                    return;
-                }
-                *level = level.max(captured_peak);
-                let since = *loud_since.get_or_insert(now);
-                if now.duration_since(since) >= PROBE_LISTEN {
-                    self.stage = Stage::Probing { before: *level, since: now, after: 0.0 };
-                    self.set_app_volume(ATTENUATION);
-                }
-            }
-            Stage::Probing { before, since, after } => {
-                let elapsed = now.duration_since(*since);
-                if elapsed < PROBE_SETTLE {
-                    return;
-                }
-                *after = after.max(captured_peak);
-                if elapsed >= PROBE_SETTLE + PROBE_MEASURE {
-                    let follows_volume = *after < *before * PROBE_DROP;
-                    self.go_live(original, follows_volume);
-                }
-            }
-            Stage::Live { gain, follows_volume } => {
-                // Un silence pendant la mesure a pu faire croire à une capture atténuée : ce niveau prouve le contraire.
-                if *follows_volume && captured_peak * *gain > COMPENSATED_PEAK_LIMIT {
-                    self.go_live(original, false);
-                }
-            }
-        }
-    }
-
-    fn go_live(&mut self, original: f32, follows_volume: bool) {
-        let gain = if follows_volume { original / ATTENUATION } else { original };
-        self.stage = Stage::Live { gain, follows_volume };
-        self.set_app_volume(self.wanted_volume(original));
-    }
-
-    fn wanted_volume(&self, original: f32) -> f32 {
-        match self.stage {
-            Stage::Dry { .. } => original,
-            Stage::Probing { .. } | Stage::Live { follows_volume: true, .. } => ATTENUATION,
-            // La capture ignore le volume de l'app : le son d'origine peut être coupé tout à fait.
-            Stage::Live { follows_volume: false, .. } => 0.0,
+        if self.takeover.hear(captured_peak, original, Instant::now()) {
+            self.set_app_volume(self.takeover.app_volume(original));
+            eprintln!("[fx] prise en main : {}", self.takeover.describe());
         }
     }
 
@@ -607,7 +601,7 @@ impl Session {
             None => controls.first().and_then(read_volume).filter(|level| *level > LEFTOVER_CEILING).unwrap_or(1.0),
         };
         self.volume = Some(AppVolume { controls, original });
-        self.set_app_volume(self.wanted_volume(original));
+        self.set_app_volume(self.takeover.app_volume(original));
     }
 }
 
