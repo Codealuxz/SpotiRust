@@ -1,18 +1,23 @@
 name: Release
 
-# Pousser un tag V1.2.0 compile Mac, Windows et Linux puis prépare la release en brouillon.
+# Changer la version de app/Cargo.toml sur main compile Mac, Windows et Linux puis prépare la release en brouillon ;
+# le tag est créé par GitHub à sa publication. Pousser soi-même un tag V1.2.0 fait la même chose.
 # Lancé à la main (onglet Actions), il compile seulement : les fichiers sont dans les artefacts du run.
 # Windows sort en deux versions : un installeur (setup.exe) et une version portable (zip à décompresser).
 on:
   push:
+    branches: [main]
     tags: ['V*']
+    # Ne filtre que la branche : GitHub ignore `paths` pour les tags.
+    paths: [app/Cargo.toml, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# Main et tag poussés ensemble passent l'un après l'autre : sinon, chacun créerait son brouillon.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'push' && 'push' || github.ref }}
   cancel-in-progress: false
 
 # App Crossfade publique, sans secret : le même Client ID pour tout le monde.
@@ -24,9 +29,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      build: ${{ steps.read.outputs.build }}
     steps:
       - uses: actions/checkout@v5
       - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -34,9 +42,21 @@ jobs:
             echo "::error::Le tag $GITHUB_REF_NAME ne correspond pas à la version de app/Cargo.toml ($VERSION)."
             exit 1
           fi
+          # Version déjà publiée, ou brouillon déjà prêt pour ce commit : rien à refaire, et surtout rien à écraser.
+          # Publier un brouillon crée son tag, ce qui relance ce workflow : il s'arrête ici.
+          BUILD=true
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            READY="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"V$VERSION\") | select((.draft | not) or .target_commitish == \"$GITHUB_SHA\") | .assets[].name")"
+            if grep -qx 'SHA256SUMS.txt' <<< "$READY"; then
+              BUILD=false
+              echo "::notice::V$VERSION est déjà prête : pas de nouvelle compilation."
+            fi
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
   macos:
     needs: version
+    if: needs.version.outputs.build == 'true'
     # Les Mac Apple Silicon de GitHub manquent souvent (job jamais pris, annulé après 15 min) :
     # on compile pour Apple Silicon depuis un Mac Intel, bien plus disponible.
     runs-on: macos-15-intel
@@ -63,6 +83,7 @@ jobs:
 
   windows:
     needs: version
+    if: needs.version.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -103,6 +124,7 @@ jobs:
 
   linux:
     needs: version
+    if: needs.version.outputs.build == 'true'
     # 24.04 au minimum : le moteur ONNX précompilé (karaoké) demande la glibc 2.38.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -132,12 +154,12 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && needs.version.outputs.build == 'true'
     needs: [version, macos, windows, linux]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: V${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -149,6 +171,7 @@ jobs:
       - run: |
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --target "$GITHUB_SHA" -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" out/* --draft --title "SpotiRust ${{ needs.version.outputs.version }}" --generate-notes -R "$GITHUB_REPOSITORY"
+            gh release create "$TAG" out/* --draft --target "$GITHUB_SHA" --title "SpotiRust ${{ needs.version.outputs.version }}" --generate-notes -R "$GITHUB_REPOSITORY"
           fi
